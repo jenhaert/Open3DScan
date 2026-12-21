@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use super::resolution::ResolutionMode;
 use super::types::{
     AlignMethod, ButtonMappingConfig, CoordAlignAction, DecimateParams, DetectionTuning,
     ExportFormat, HoleFillParams, MeshParams, PrimitiveKind, ScanMode, ScannerId, SceneNodeId,
@@ -138,6 +139,11 @@ pub enum EditCmd {
 /// Surface reconstruction, mesh repair, decimation, and UV texture mapping commands.
 #[derive(Debug, Clone)]
 pub enum MeshCmd {
+    /// Store the shared mesh resolution mode (persisted with scan profiles; displayed
+    /// in the meshing panel and reported with every generated mesh).
+    SetResolution {
+        mode: ResolutionMode,
+    },
     FuseAndMesh {
         source: SceneNodeId,
         params: MeshParams,

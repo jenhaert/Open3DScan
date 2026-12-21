@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use scan_api::resolution::ResolutionMode;
 use scan_api::{ButtonMappingConfig, DetectionTuning, ScannerButtonAction};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -13,6 +14,9 @@ pub struct ScanPreset {
     pub gain: u32,
     pub prune_noise_voxels: bool,
     pub tuning: DetectionTuning,
+    /// Persisted TSDF mesh resolution mode (see `scan_api::resolution`). Older INI
+    /// files without this key fall back to the default fixed resolution.
+    pub mesh_resolution: ResolutionMode,
 }
 
 impl ScanPreset {
@@ -26,6 +30,7 @@ impl ScanPreset {
                 gain: 1000,
                 prune_noise_voxels: true,
                 tuning: DetectionTuning::default(),
+                mesh_resolution: ResolutionMode::Fixed { voxel_mm: 0.5 },
             },
             Self {
                 name: "3D-Scanspray (Matt / Weiß)".into(),
@@ -41,6 +46,7 @@ impl ScanPreset {
                     laser_threshold_offset: 12,
                     live_voxel_mm: 0.3,
                 },
+                mesh_resolution: ResolutionMode::Fixed { voxel_mm: 0.3 },
             },
             Self {
                 name: "Dunkles / Schwarzes Bauteil".into(),
@@ -56,6 +62,7 @@ impl ScanPreset {
                     laser_threshold_offset: 6,
                     live_voxel_mm: 0.5,
                 },
+                mesh_resolution: ResolutionMode::Fixed { voxel_mm: 0.5 },
             },
             Self {
                 name: "Glänzend / Metallisch".into(),
@@ -71,6 +78,7 @@ impl ScanPreset {
                     laser_threshold_offset: 16,
                     live_voxel_mm: 0.4,
                 },
+                mesh_resolution: ResolutionMode::Fixed { voxel_mm: 0.4 },
             },
         ]
     }
@@ -161,6 +169,7 @@ fn load_custom_presets(path: &PathBuf) -> Vec<ScanPreset> {
                     gain: 1000,
                     prune_noise_voxels: true,
                     tuning: DetectionTuning::default(),
+                    mesh_resolution: ResolutionMode::default(),
                 });
             }
             continue;
@@ -216,6 +225,19 @@ fn load_custom_presets(path: &PathBuf) -> Vec<ScanPreset> {
                         p.tuning.live_voxel_mm = n;
                     }
                 }
+                "mesh_resolution" => {
+                    // Encoded as `fixed:<mm>` or `adaptive:<min>:<max>` (mm).
+                    if let Some(rest) = v.strip_prefix("fixed:")
+                        && let Ok(n) = rest.parse()
+                    {
+                        p.mesh_resolution = ResolutionMode::Fixed { voxel_mm: n };
+                    } else if let Some(rest) = v.strip_prefix("adaptive:") {
+                        let mut it = rest.split(':').filter_map(|t| t.trim().parse().ok());
+                        if let (Some(min_mm), Some(max_mm)) = (it.next(), it.next()) {
+                            p.mesh_resolution = ResolutionMode::Adaptive { min_mm, max_mm };
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -255,6 +277,16 @@ fn write_custom_presets(path: &PathBuf, presets: &[ScanPreset]) -> std::io::Resu
             p.tuning.laser_threshold_offset
         ));
         out.push_str(&format!("live_voxel_mm = {:.2}\n", p.tuning.live_voxel_mm));
+        match p.mesh_resolution {
+            ResolutionMode::Fixed { voxel_mm } => {
+                out.push_str(&format!("mesh_resolution = fixed:{voxel_mm:.3}\n"));
+            }
+            ResolutionMode::Adaptive { min_mm, max_mm } => {
+                out.push_str(&format!(
+                    "mesh_resolution = adaptive:{min_mm:.3}:{max_mm:.3}\n"
+                ));
+            }
+        }
     }
     std::fs::write(path, out)
 }

@@ -845,10 +845,10 @@ impl ScannerSession for OrbbecSession {
 
     fn set_laser_enabled(&self, enabled: bool) -> io::Result<()> {
         self.with_xu(|c| {
-            if let Err(e) = c.set_int(PROP_LASER_ENABLE, i32::from(enabled)) {
-                if !e.to_string().contains("status=0x0002") {
-                    return Err(e);
-                }
+            if let Err(e) = c.set_int(PROP_LASER_ENABLE, i32::from(enabled))
+                && !e.to_string().contains("status=0x0002")
+            {
+                return Err(e);
             }
             let _ = c.set_int(PROP_LASER_ENABLE_V14, i32::from(enabled));
             c.set_int(PROP_BLUE_LASER_MODE, i32::from(enabled))

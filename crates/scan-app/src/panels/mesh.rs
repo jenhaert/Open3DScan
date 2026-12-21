@@ -1,14 +1,17 @@
-//! Meshing & Surface Repair inspector: TSDF/Poisson reconstruction with resolution presets,
-//! hole filling, Taubin smoothing, and QEM decimation.
+//! Meshing & Surface Repair inspector: TSDF/Poisson reconstruction with fixed/adaptive
+//! resolution modes and presets, hole filling, Taubin smoothing, and QEM decimation.
 
 use egui::RichText;
+use scan_api::resolution::{
+    MAX_VOXEL_MM, MIN_VOXEL_MM, ResolutionMode, ResolutionPreset, normalize_voxel_mm,
+};
 use scan_api::{DecimateParams, HoleFillParams, MeshCmd, MeshParams, SceneNodeKind, UiCommand};
 
 use super::PanelCtx;
 use crate::theme::TEXT_MUTED;
 use crate::ui_kit::{
-    card, format_count, labeled_slider, primary_button, secondary_button, section_title,
-    segmented_pills, target_badge,
+    card, format_count, labeled_slider, secondary_button, section_title, segmented_pills,
+    target_badge,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,8 +23,18 @@ enum SmoothPreset {
     Custom,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ResolutionModeTag {
+    Fixed,
+    Adaptive,
+}
+
 pub struct MeshPanel {
-    resolution_mm: f32,
+    /// Shared TSDF resolution mode (mirrors `AppStateSnapshot::mesh_resolution`).
+    resolution_mode: ResolutionMode,
+    /// Last `mesh_resolution` seen in a snapshot; lets externally applied changes
+    /// (e.g. scan-preset apply) sync into this panel without fighting local edits.
+    last_seen_snap_resolution: Option<ResolutionMode>,
     watertight: bool,
     poisson_depth: u32,
     max_hole_perimeter_mm: f32,
@@ -36,7 +49,8 @@ pub struct MeshPanel {
 impl Default for MeshPanel {
     fn default() -> Self {
         Self {
-            resolution_mm: 0.5,
+            resolution_mode: ResolutionMode::Fixed { voxel_mm: 0.5 },
+            last_seen_snap_resolution: None,
             watertight: true,
             poisson_depth: 9,
             max_hole_perimeter_mm: 40.0,
@@ -51,7 +65,27 @@ impl Default for MeshPanel {
 }
 
 impl MeshPanel {
+    fn set_resolution_mode(
+        &mut self,
+        ctx: &mut PanelCtx<'_>,
+        mode: ResolutionMode,
+    ) {
+        self.resolution_mode = mode;
+        ctx.commands
+            .push(UiCommand::Mesh(MeshCmd::SetResolution { mode }));
+    }
+
     pub fn ui(&mut self, ui: &mut egui::Ui, ctx: &mut PanelCtx<'_>) {
+        // Adopt externally applied resolution changes (scan-preset apply, project load)
+        // once per snapshot change; local edits flow through commands and match anyway.
+        if self.last_seen_snap_resolution != Some(ctx.snap.mesh_resolution) {
+            if self.last_seen_snap_resolution.is_some()
+                && ctx.snap.mesh_resolution != self.resolution_mode
+            {
+                self.resolution_mode = ctx.snap.mesh_resolution;
+            }
+            self.last_seen_snap_resolution = Some(ctx.snap.mesh_resolution);
+        }
         let active_cloud = ctx
             .snap
             .active_node
@@ -91,42 +125,170 @@ impl MeshPanel {
         card(ui, |ui| {
             section_title(ui, "Surface Reconstruction");
             ui.add_space(3.0);
+
+            // Resolution mode: Fixed vs Adaptive (adaptive fusion not yet implemented).
+            let mut mode_tag = match self.resolution_mode {
+                ResolutionMode::Fixed { .. } => ResolutionModeTag::Fixed,
+                ResolutionMode::Adaptive { .. } => ResolutionModeTag::Adaptive,
+            };
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Mode").size(10.5).color(TEXT_MUTED));
+                if let Some(tag) = segmented_pills(
+                    ui,
+                    mode_tag,
+                    &[
+                        (ResolutionModeTag::Fixed, "Fixed"),
+                        (ResolutionModeTag::Adaptive, "Adaptive"),
+                    ],
+                ) {
+                    mode_tag = tag;
+                    let new_mode = match tag {
+                        ResolutionModeTag::Fixed => {
+                            let voxel_mm = match self.resolution_mode {
+                                ResolutionMode::Fixed { voxel_mm } => voxel_mm,
+                                ResolutionMode::Adaptive { min_mm, .. } => min_mm,
+                            };
+                            ResolutionMode::Fixed { voxel_mm }
+                        }
+                        ResolutionModeTag::Adaptive => match self.resolution_mode {
+                            ResolutionMode::Adaptive { min_mm, max_mm } => {
+                                ResolutionMode::Adaptive { min_mm, max_mm }
+                            }
+                            ResolutionMode::Fixed { voxel_mm } => ResolutionMode::Adaptive {
+                                min_mm: voxel_mm.min(scan_api::resolution::ADAPTIVE_DEFAULT_MIN_MM),
+                                max_mm: voxel_mm.max(scan_api::resolution::ADAPTIVE_DEFAULT_MAX_MM),
+                            },
+                        },
+                    };
+                    self.set_resolution_mode(ctx, new_mode);
+                }
+            });
+            ui.add_space(2.0);
+
+            let mut mode = self.resolution_mode;
+            match mode {
+                ResolutionMode::Fixed { mut voxel_mm } => {
+                    if labeled_slider(
+                        ui,
+                        "Voxel Resolution",
+                        &mut voxel_mm,
+                        MIN_VOXEL_MM..=MAX_VOXEL_MM,
+                        |v| format!("{v:.2} mm"),
+                    ) {
+                        mode = ResolutionMode::Fixed { voxel_mm };
+                        self.set_resolution_mode(ctx, mode);
+                    }
+                    let n = normalize_voxel_mm(voxel_mm);
+                    if n.experimental {
+                        ui.label(
+                            RichText::new(format!(
+                                "⚠ {:.2} mm is experimental: benefit/performance not yet validated",
+                                n.effective_mm
+                            ))
+                            .size(10.2)
+                            .color(TEXT_MUTED),
+                        );
+                    }
+                }
+                ResolutionMode::Adaptive {
+                    mut min_mm,
+                    mut max_mm,
+                } => {
+                    ui.add_space(2.0);
+                    let changed = labeled_slider(
+                        ui,
+                        "Adaptive Min Voxel",
+                        &mut min_mm,
+                        MIN_VOXEL_MM..=MAX_VOXEL_MM,
+                        |v| format!("{v:.2} mm"),
+                    ) || labeled_slider(
+                        ui,
+                        "Adaptive Max Voxel",
+                        &mut max_mm,
+                        MIN_VOXEL_MM..=MAX_VOXEL_MM,
+                        |v| format!("{v:.2} mm"),
+                    );
+                    if changed {
+                        mode = ResolutionMode::Adaptive { min_mm, max_mm };
+                        self.set_resolution_mode(ctx, mode);
+                    }
+                    let range = scan_api::resolution::AdaptiveRange { min_mm, max_mm };
+                    match range.validate() {
+                        Ok(()) => ui.label(
+                            RichText::new("adaptive fusion: not implemented yet — bounds stored only")
+                                .size(10.2)
+                                .color(TEXT_MUTED),
+                        ),
+                        Err(msg) => ui.label(
+                            RichText::new(format!("⚠ {msg}"))
+                                .size(10.2)
+                                .color(egui::Color32::from_rgb(230, 120, 80)),
+                        ),
+                    };
+                }
+            }
+
+            ui.add_space(4.0);
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Presets").size(10.5).color(TEXT_MUTED));
-                for (label, res, depth) in [
-                    ("Fine 0.2", 0.2f32, 10u32),
-                    ("Std 0.5", 0.5, 9),
-                    ("Fast 1.0", 1.0, 8),
-                ] {
+                for (preset, label) in ResolutionPreset::ALL {
+                    let short = match preset {
+                        ResolutionPreset::MaximumPrecision => "Max Prec",
+                        ResolutionPreset::HighDetail => "High Detail",
+                        ResolutionPreset::Standard => "Std",
+                        ResolutionPreset::Fast => "Fast",
+                        ResolutionPreset::LargeObjects => "Large",
+                    };
+                    let r = preset.range();
                     if ui
-                        .small_button(RichText::new(label).monospace().size(10.5))
+                        .small_button(RichText::new(short).monospace().size(10.5))
+                        .on_hover_text(format!(
+                            "{label}: {min:.2}–{max:.2} mm",
+                            min = r.min_mm,
+                            max = r.max_mm
+                        ))
                         .clicked()
                     {
-                        self.resolution_mm = res;
-                        self.poisson_depth = depth;
+                        let new_mode = match self.resolution_mode {
+                            // Fixed uses the precise end of the preset band.
+                            ResolutionMode::Fixed { .. } => {
+                                ResolutionMode::Fixed { voxel_mm: r.min_mm }
+                            }
+                            ResolutionMode::Adaptive { .. } => {
+                                ResolutionMode::Adaptive {
+                                    min_mm: r.min_mm,
+                                    max_mm: r.max_mm,
+                                }
+                            }
+                        };
+                        self.set_resolution_mode(ctx, new_mode);
                     }
                 }
             });
             ui.add_space(4.0);
-            labeled_slider(
-                ui,
-                "Voxel Resolution",
-                &mut self.resolution_mm,
-                0.05..=2.0,
-                |v| format!("{v:.2} mm"),
-            );
-            labeled_slider(ui, "Octree Depth", &mut self.poisson_depth, 6..=11, |v| {
+            let octree_range = 6..=11;
+            labeled_slider(ui, "Octree Depth", &mut self.poisson_depth, octree_range, |v| {
                 format!("{v}")
             });
             ui.checkbox(&mut self.watertight, "Watertight Surface");
             ui.add_space(5.0);
-            if primary_button(ui, "Fuse & Generate Mesh", active_cloud.is_some()).clicked()
+            let adaptive_selected =
+                matches!(self.resolution_mode, ResolutionMode::Adaptive { .. });
+            let fuse = ui
+                .add_enabled(
+                    active_cloud.is_some() && !adaptive_selected,
+                    egui::Button::new(RichText::new("Fuse & Generate Mesh").strong()),
+                )
+                .on_disabled_hover_text(
+                    "Adaptive resolution fusion is not implemented yet — switch to Fixed mode",
+                );
+            if fuse.clicked()
                 && let Some(source) = active_cloud
             {
                 ctx.commands.push(UiCommand::Mesh(MeshCmd::FuseAndMesh {
                     source: source.id,
                     params: MeshParams {
-                        resolution_mm: self.resolution_mm,
+                        resolution: self.resolution_mode,
                         watertight: self.watertight,
                         poisson_depth: self.poisson_depth,
                     },

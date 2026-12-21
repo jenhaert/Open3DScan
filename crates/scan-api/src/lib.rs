@@ -6,9 +6,13 @@
 
 pub mod backend;
 pub mod commands;
+pub mod resolution;
 pub mod types;
 
 pub use backend::{PreviewCamera, ScannerBackend};
+pub use resolution::{
+    AdaptiveRange, NormalizedVoxel, ResolutionMode, ResolutionPreset, normalize_voxel_mm,
+};
 pub use commands::{
     BackendEvent, CaptureCmd, EditCmd, MeshCmd, MetrologyCmd, ProjectCmd, SceneCmd, UiCommand,
 };

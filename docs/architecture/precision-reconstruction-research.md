@@ -16,6 +16,43 @@ Keep the existing workflow and an unmodified baseline available.
 Baseline inspected: development branch `feat/save-dialog-and-tree-context-menu`, commit
 `5c56ad5f180788000b4107dedf35b03344d84995`. Recheck at implementation time.
 
+### Quality-attribute trace (Stage 0, item 1)
+
+Audited on this branch (commit range `39f6c25..`):
+
+1. **Stripe/triangulation → fusion handoff** (`scan-backend/src/fusion_worker.rs`,
+   `IntegrateJob`): only `points`, `normals`, `colors` reach the TSDF. Per-observation
+   fit residuals, saturation flags and correspondence quality are **lost** here; the
+   fusion stage cannot distinguish a precise observation from a weak one.
+2. **Voxel state** (`scan-slam/src/tsdf.rs`, `Voxel`): `weight` (count-like, saturates
+   at 128), `residual_ema` (normalized |Δtsdf|, EMA α=0.2), `obs_frames` (distinct
+   frames), `synthetic` flag, rgb, `last_seen`. These are support/consistency
+   indicators, not calibrated uncertainty.
+3. **Extraction quality** (`extract_cell_vertex`):
+   `quality = coverage × (0.30 + 0.70 × accuracy)` with `coverage = clamp((avg_weight−1)/11)`
+   (assumes unit count weights, saturates at 12) and `accuracy = 1 − residual_mm/0.5`
+   (hard-coded 0.5 mm reference). Heuristic, unversioned semantics; non-uniform
+   weighting changes `weight` semantics (confidence sum, not count) — see
+   `integrate_points_world_weighted` docs.
+4. **In-app consumers**: `TsdfMesh.quality` → `MeshQualityBuffer` → viewport shading +
+   cleanup filter (`min_quality` 0.20) + edit ops. Consistent 0..1 heuristic.
+5. **Export** (`scan-io/src/mesh_export.rs`): PLY writes x/y/z, nx/ny/nz, rgb only —
+   **quality is dropped at export**; STL has no attribute channel anyway.
+
+**Conclusion:** no calibrated measurement uncertainty exists anywhere in the chain; the
+only handoff gap that can be closed without new formats is (1) + (2) via the weighted
+integration API. Export of quality attributes needs `mesh_export.rs` extension (PLY
+`scalar quality` property).
+
+### Resolution domain (central)
+
+As of this branch, all voxel resolutions are normalized through
+`scan_api::resolution::normalize_voxel_mm` (fixed `0.02–2.00 mm`, experimental below
+`0.10 mm`); the historical silent `clamp(1.0, 12.0)` in `ops/mesh.rs` was removed and
+mesh names/logs/metadata now report the effective resolution. Adaptive-resolution
+bounds (`0.20–0.50 mm` default, five presets) are defined, persisted in scan profiles
+and validated, but adaptive fusion itself remains unimplemented (Stage 3 below).
+
 - `crates/scan-slam/src/tsdf.rs` already contains a sparse TSDF, a fixed voxel size,
   accumulated weight, distinct frame observations, residual EMA, synthetic marker-hole flags,
   stale-noise pruning, and filtered Surface Nets extraction. The extracted mesh's vertex quality

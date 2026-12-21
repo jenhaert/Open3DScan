@@ -47,13 +47,17 @@ impl XorShift {
 
 /// Ground-truth signed distance of the solid (negative inside, positive outside).
 type GtSdf = Box<dyn Fn([f64; 3]) -> f64>;
+/// Surface sample: world-space position + outward unit normal.
+type ScanSample = ([f64; 3], [f64; 3]);
+/// Conflict fixtures return two sample sets (clean + offset).
+type ConflictSet = (Fixture, Vec<ScanSample>, Vec<ScanSample>);
 
 struct Fixture {
     #[allow(dead_code)] // informative only; report() receives the name separately
     name: &'static str,
     gt: GtSdf,
     /// True surface points with outward normals over the evaluation support.
-    sampler: Box<dyn Fn() -> Vec<([f64; 3], [f64; 3])>>,
+    sampler: Box<dyn Fn() -> Vec<ScanSample>>,
     /// Vertices outside this region are excluded from metrics (e.g. step-edge zone).
     eval_mask: Box<dyn Fn([f64; 3]) -> bool>,
 }
@@ -175,12 +179,9 @@ fn step_fixture(edge_x: f64, z_low: f64, z_high: f64, half: f64, step: f64) -> F
 
 fn thin_wall_fixture(z0: f64, thickness: f64, half: f64, step: f64) -> Fixture {
     // Solid slab between z0 and z0+thickness; two observed faces.
-    let gt: GtSdf = Box::new(move |p| {
-        let d_low = p[2] - z0;
-        let d_high = p[2] - (z0 + thickness);
-        // signed distance to the slab: outside positive, inside negative
-        d_low.min(d_high).max(d_low.max(d_high).min(0.0).max(-f64::INFINITY)).max(d_low * d_high)
-    });
+    // Signed distance (positive outside): max of the two half-plane distances;
+    // inside the slab both are negative and the max is the nearest-face distance.
+    let gt: GtSdf = Box::new(move |p| (z0 - p[2]).max(p[2] - (z0 + thickness)));
     let sampler = Box::new(move || {
         let mut pts = Vec::new();
         for &z in &[z0, z0 + thickness] {
@@ -213,12 +214,15 @@ struct ScanConfig {
     seed: u64,
 }
 
+/// One integration pass: world-space points, normals, optional per-point sigmas (mm).
+type ObservedPass = (Vec<[f64; 3]>, Vec<[f64; 3]>, Option<Vec<f32>>);
+
 /// Add per-pass normal-direction gaussian noise and optional outliers.
 fn observed_points(
-    clean: &[([f64; 3], [f64; 3])],
+    clean: &[ScanSample],
     cfg: &ScanConfig,
     pass: usize,
-) -> (Vec<[f64; 3]>, Vec<[f64; 3]>, Option<Vec<f32>>) {
+) -> ObservedPass {
     let mut rng = XorShift::new(cfg.seed ^ (pass as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
     let mut pts = Vec::with_capacity(clean.len());
     let mut nrms = Vec::with_capacity(clean.len());
@@ -433,7 +437,7 @@ fn stage0_baseline_noisy_fixtures_rmse_within_budget() {
 
 /// Two conflicting observation groups inside the truncation band: a clean plane and a
 /// plane offset by `conflict_mm` (simulating a misregistered/aliased pass).
-fn conflict_setup() -> (Fixture, Vec<([f64; 3], [f64; 3])>, Vec<([f64; 3], [f64; 3])>) {
+fn conflict_setup() -> ConflictSet {
     let fx = plane_fixture(0.0, 15.0, 1.0);
     let clean = (fx.sampler)();
     let conflicted = clean

@@ -5,8 +5,8 @@ use std::path::PathBuf;
 
 use egui::RichText;
 use scan_api::{
-    ButtonMappingConfig, CaptureCmd, ScanMode, ScanSessionState, ScannerButtonAction, TrackingMode,
-    UiCommand,
+    ButtonMappingConfig, CaptureCmd, MeshCmd, ScanMode, ScanSessionState, ScannerButtonAction,
+    TrackingMode, UiCommand,
 };
 
 use super::PanelCtx;
@@ -235,6 +235,9 @@ impl ScanPanel {
         commands.push(UiCommand::Capture(CaptureCmd::SetDetectionTuning(
             preset.tuning,
         )));
+        commands.push(UiCommand::Mesh(MeshCmd::SetResolution {
+            mode: preset.mesh_resolution,
+        }));
     }
 
     fn show_tuning_window(&mut self, egui_ctx: &egui::Context, ctx: &mut PanelCtx<'_>) {
@@ -429,6 +432,7 @@ impl ScanPanel {
                             gain: dev.gain,
                             prune_noise_voxels: dev.prune_noise_voxels,
                             tuning: dev.tuning,
+                            mesh_resolution: ctx.snap.mesh_resolution,
                         };
                         let saved_name = preset.name.clone();
                         self.presets.save_custom(preset);
@@ -589,10 +593,17 @@ impl ScanPanel {
                     ui,
                     "Live Voxel Size",
                     &mut tuning.live_voxel_mm,
-                    0.2..=2.0,
+                    scan_api::resolution::MIN_VOXEL_MM..=scan_api::resolution::MAX_VOXEL_MM,
                     |v| format!("{v:.2} mm"),
                 ) {
                     tuning_changed = true;
+                }
+                if tuning.live_voxel_mm < scan_api::resolution::EXPERIMENTAL_BELOW_MM {
+                    ui.label(
+                        RichText::new("⚠ < 0.10 mm live fusion is experimental (voxel budget caps apply)")
+                            .size(10.0)
+                            .color(TEXT_MUTED),
+                    );
                 }
                 let mut prune = dev.prune_noise_voxels;
                 if ui.checkbox(&mut prune, "Prune Noise Voxels").changed() {

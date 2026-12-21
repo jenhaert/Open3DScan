@@ -3332,7 +3332,8 @@ impl ScannerBackend for LiveScannerBackend {
                     tuning.marker_threshold_offset = tuning.marker_threshold_offset.clamp(4, 80);
                     tuning.laser_threshold_min = tuning.laser_threshold_min.clamp(8, 120);
                     tuning.laser_threshold_offset = tuning.laser_threshold_offset.clamp(4, 40);
-                    tuning.live_voxel_mm = tuning.live_voxel_mm.clamp(0.2, 2.0);
+                    tuning.live_voxel_mm =
+                        scan_api::resolution::normalize_voxel_mm(tuning.live_voxel_mm).effective_mm;
                     self.state.device.tuning = tuning;
                     self.apply_detection_tuning(tuning);
                 }

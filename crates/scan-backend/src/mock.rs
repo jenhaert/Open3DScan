@@ -563,7 +563,7 @@ mod tests {
         b.send(UiCommand::Mesh(MeshCmd::FuseAndMesh {
             source: cloud_id,
             params: MeshParams {
-                resolution_mm: 5.0,
+                resolution: scan_api::ResolutionMode::Fixed { voxel_mm: 1.0 },
                 ..Default::default()
             },
         }))
@@ -589,5 +589,96 @@ mod tests {
         b.send(UiCommand::Capture(CaptureCmd::SetExposureUs(1500)))
             .unwrap();
         assert!(!b.snapshot().device.auto_exposure);
+    }
+
+    #[test]
+    fn mesh_resolution_state_stores_requested_mode_without_silent_clamping() {
+        let mut b = MockScannerBackend::new();
+
+        // Fine resolution below the historical silent 1.0 mm floor must be stored as-is.
+        b.send(UiCommand::Mesh(MeshCmd::SetResolution {
+            mode: scan_api::ResolutionMode::Fixed { voxel_mm: 0.1 },
+        }))
+        .unwrap();
+        assert_eq!(
+            b.snapshot().mesh_resolution,
+            scan_api::ResolutionMode::Fixed { voxel_mm: 0.1 }
+        );
+
+        // Out-of-range fixed request on FuseAndMesh is clamped with a warning log, and
+        // the mesh name must carry the effective (not the requested) resolution.
+        let cloud_id = b.snapshot().scene[0].id;
+        b.send(UiCommand::Mesh(MeshCmd::FuseAndMesh {
+            source: cloud_id,
+            params: MeshParams {
+                resolution: scan_api::ResolutionMode::Fixed { voxel_mm: 5.0 },
+                ..Default::default()
+            },
+        }))
+        .unwrap();
+        let snap = b.snapshot();
+        let mesh = snap
+            .scene
+            .iter()
+            .find(|n| n.kind == SceneNodeKind::Mesh)
+            .expect("mesh node created");
+        assert!(
+            mesh.name.contains("2.00mm"),
+            "mesh name must report effective resolution, got: {}",
+            mesh.name
+        );
+        assert!(
+            snap.logs
+                .iter()
+                .any(|l| l.level == LogLevel::Warn
+                    && l.message.contains("outside supported")
+                    && l.message.contains("2.00 mm")),
+            "clamped resolution must be reported: {:?}",
+            snap.logs.iter().map(|l| &l.message).collect::<Vec<_>>()
+        );
+
+        // Adaptive fusion is not implemented: refuse explicitly instead of pretending.
+        let err = b
+            .send(UiCommand::Mesh(MeshCmd::FuseAndMesh {
+                source: cloud_id,
+                params: MeshParams {
+                    resolution: scan_api::ResolutionMode::Adaptive {
+                        min_mm: 0.2,
+                        max_mm: 0.5,
+                    },
+                    ..Default::default()
+                },
+            }))
+            .unwrap_err();
+        assert!(
+            err.contains("not implemented"),
+            "adaptive must be refused explicitly, got: {err}"
+        );
+
+        // Invalid adaptive bounds are rejected at SetResolution time.
+        assert!(b
+            .send(UiCommand::Mesh(MeshCmd::SetResolution {
+                mode: scan_api::ResolutionMode::Adaptive {
+                    min_mm: 0.6,
+                    max_mm: 0.5
+                },
+            }))
+            .is_err());
+
+        // Valid adaptive bounds are stored (interfaces prepared, fusion still absent).
+        b.send(UiCommand::Mesh(MeshCmd::SetResolution {
+            mode: scan_api::ResolutionMode::Adaptive {
+                min_mm: 0.2,
+                max_mm: 0.5,
+            },
+        }))
+        .unwrap();
+        assert_eq!(
+            b.snapshot().mesh_resolution,
+            scan_api::ResolutionMode::Adaptive {
+                min_mm: 0.2,
+                max_mm: 0.5
+            }
+        );
     }
 }

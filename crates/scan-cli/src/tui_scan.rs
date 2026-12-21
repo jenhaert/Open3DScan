@@ -964,9 +964,22 @@ pub fn cmd_mesh(args: &[String]) -> Result<(), String> {
 
 fn interactive_mesh_prompt(points_f32: &[[f32; 3]], out_prefix: &Path) -> Result<(), String> {
     println!("\n=== Stage 2: Meshing & Export Settings ===");
-    let voxel_mm: f32 = prompt_line("Mesh resolution / voxel size (mm, 0.05..2.0)", "0.5")
+    let requested_voxel: f32 = prompt_line("Mesh resolution / voxel size (mm, 0.02..2.0)", "0.5")
         .parse()
         .unwrap_or(0.5);
+    let voxel = scan_api::resolution::normalize_voxel_mm(requested_voxel);
+    let voxel_mm = voxel.effective_mm;
+    if voxel.clamped {
+        println!(
+            "  note: requested {:.2} mm outside supported 0.02–2.00 mm — using {voxel_mm:.2} mm",
+            voxel.requested_mm
+        );
+    }
+    if voxel.experimental {
+        println!(
+            "  note: {voxel_mm:.2} mm is experimental (< 0.10 mm): accuracy benefit and performance are not yet validated"
+        );
+    }
     let hole_mm: f32 = prompt_line("Max hole-fill perimeter (mm, 0 = off)", "80.0")
         .parse()
         .unwrap_or(80.0);

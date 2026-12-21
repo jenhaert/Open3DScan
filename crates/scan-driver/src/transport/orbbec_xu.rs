@@ -377,12 +377,11 @@ impl<'a> OrbbecXuClient<'a> {
             PROP_LED_LEVEL,
             PROP_BUTTON_LED,
         ] {
-            if let Err(e) = self.set_int(prop, 0) {
-                if !((prop == PROP_LASER_ENABLE || prop == PROP_LASER_ENABLE_V14)
+            if let Err(e) = self.set_int(prop, 0)
+                && !((prop == PROP_LASER_ENABLE || prop == PROP_LASER_ENABLE_V14)
                     && e.to_string().contains("status=0x0002"))
-                {
-                    failure.get_or_insert(e);
-                }
+            {
+                failure.get_or_insert(e);
             }
         }
         failure.map_or(Ok(()), Err)

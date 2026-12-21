@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use scan_api::{
     AppStateSnapshot, BackendEvent, DetectedMarker, EditCmd, LogEntry, LogLevel, MeshBuffer,
-    PointCloudBuffer, SceneNode, SceneNodeId, SceneNodeKind,
+    PointCloudBuffer, ResolutionMode, SceneNode, SceneNodeId, SceneNodeKind,
 };
 use scan_slam::Pose3;
 
@@ -92,6 +92,9 @@ pub struct SceneStore {
     pub clouds: HashMap<SceneNodeId, Arc<PointCloudBuffer>>,
     pub meshes: HashMap<SceneNodeId, Arc<MeshBuffer>>,
     pub cross_sections: HashMap<SceneNodeId, Vec<[f64; 2]>>,
+    /// Shared TSDF mesh resolution mode (see `scan_api::resolution`). Adaptive fusion
+    /// is not implemented yet: the mode is stored, persisted and displayed only.
+    pub mesh_resolution: ResolutionMode,
     pub next_id: u64,
     undo_stack: Vec<SceneSnapshot>,
     redo_stack: Vec<SceneSnapshot>,

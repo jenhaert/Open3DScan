@@ -371,7 +371,7 @@ impl MultiScanTool {
                 ui,
                 "Merge Voxel Size",
                 &mut self.merge_voxel_mm,
-                0.05..=2.0,
+                scan_api::resolution::MIN_VOXEL_MM..=scan_api::resolution::MAX_VOXEL_MM,
                 |v| format!("{v:.2} mm"),
             );
             let merge_label = if ready {

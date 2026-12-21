@@ -2,6 +2,8 @@
 
 use std::path::PathBuf;
 
+use crate::resolution::ResolutionMode;
+
 /// Stable identifier for a discovered physical or virtual 3D scanner.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ScannerId(pub String);
@@ -282,7 +284,8 @@ pub struct DetectionTuning {
     pub laser_threshold_min: u32,
     /// Local contrast offset (DN, `4..=40`) above row median for laser stripes.
     pub laser_threshold_offset: u32,
-    /// Live TSDF fusion voxel size in mm (`0.2..=2.0`).
+    /// Live TSDF fusion voxel size in mm (`0.02..=2.00` via `scan_api::resolution`;
+    /// values below 0.10 mm are experimental and capped by the voxel memory budget).
     pub live_voxel_mm: f32,
 }
 
@@ -478,8 +481,12 @@ pub enum ShadingMode {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MeshParams {
-    /// Target voxel / point spacing in mm (`0.02..=2.0`).
-    pub resolution_mm: f32,
+    /// Voxel resolution mode for TSDF fusion: fixed 0.02–2.00 mm via
+    /// `scan_api::resolution`, or adaptive bounds (interfaces prepared, fusion not yet
+    /// implemented — backends refuse adaptive requests explicitly instead of silently
+    /// falling back). Mesh names, logs, and metadata must report the *effective*
+    /// resolution, not the requested one.
+    pub resolution: ResolutionMode,
     pub watertight: bool,
     pub poisson_depth: u32,
 }
@@ -487,7 +494,7 @@ pub struct MeshParams {
 impl Default for MeshParams {
     fn default() -> Self {
         Self {
-            resolution_mm: 0.1,
+            resolution: ResolutionMode::Fixed { voxel_mm: 0.1 },
             watertight: true,
             poisson_depth: 9,
         }
@@ -649,6 +656,9 @@ pub struct AppStateSnapshot {
     pub active_node: Option<SceneNodeId>,
     pub selection_tool: SelectionTool,
     pub shading_mode: ShadingMode,
+    /// Shared TSDF mesh resolution mode (see `scan_api::resolution`; adaptive fusion
+    /// is not implemented yet — the mode is persisted and displayed only).
+    pub mesh_resolution: ResolutionMode,
     pub can_undo: bool,
     pub can_redo: bool,
     pub active_job: Option<JobProgress>,

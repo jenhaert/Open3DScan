@@ -3,12 +3,44 @@
 use std::sync::Arc;
 
 use scan_api::{
-    AppStateSnapshot, BackendEvent, LogLevel, MeshBuffer, MeshCmd, SceneNode, SceneNodeKind,
-    ShadingMode,
+    AppStateSnapshot, BackendEvent, LogLevel, MeshBuffer, MeshCmd, ResolutionMode, SceneNode,
+    SceneNodeKind, ShadingMode,
+};
+use scan_api::resolution::{
+    AdaptiveRange, MAX_VOXEL_MM, MIN_VOXEL_MM, NormalizedVoxel, normalize_voxel_mm,
 };
 use scan_slam::{Pose3, TsdfVolume, multiscan};
 
 use super::{SceneStore, compute_bounds, compute_planar_uvs, identity_mat4, push_log};
+
+/// Resolve a fixed-resolution request into the actually used voxel size, reporting
+/// clamp/experimental deviations instead of silently changing the resolution.
+fn resolve_fixed_voxel(state: &mut AppStateSnapshot, events: &mut Vec<BackendEvent>, voxel_mm: f32) -> NormalizedVoxel {
+    let res = normalize_voxel_mm(voxel_mm);
+    if res.clamped {
+        push_log(
+            state,
+            events,
+            LogLevel::Warn,
+            format!(
+                "Requested voxel resolution {:.2} mm outside supported {MIN_VOXEL_MM:.2}–{MAX_VOXEL_MM:.2} mm — using {:.2} mm",
+                res.requested_mm, res.effective_mm
+            ),
+        );
+    }
+    if res.experimental {
+        push_log(
+            state,
+            events,
+            LogLevel::Warn,
+            format!(
+                "Voxel resolution {:.2} mm is experimental (< 0.10 mm): accuracy benefit and performance are not yet validated",
+                res.effective_mm
+            ),
+        );
+    }
+    res
+}
 
 pub fn handle_mesh_cmd(
     store: &mut SceneStore,
@@ -17,6 +49,20 @@ pub fn handle_mesh_cmd(
     cmd: MeshCmd,
 ) -> Result<(), String> {
     match cmd {
+        MeshCmd::SetResolution { mode } => {
+            if let ResolutionMode::Adaptive { min_mm, max_mm } = mode {
+                AdaptiveRange { min_mm, max_mm }.validate()?;
+            }
+            let description = mode.effective_description();
+            store.mesh_resolution = mode;
+            state.mesh_resolution = mode;
+            push_log(
+                state,
+                events,
+                LogLevel::Info,
+                format!("Mesh resolution mode set: {description}"),
+            );
+        }
         MeshCmd::FuseAndMesh { source, params } => {
             let Some(cloud) = store.clouds.get(&source) else {
                 return Err("Source node is not a point cloud".into());
@@ -24,6 +70,16 @@ pub fn handle_mesh_cmd(
             if cloud.positions.is_empty() {
                 return Err("Cannot mesh an empty point cloud".into());
             }
+
+            // Adaptive reconstruction is not implemented yet: refuse explicitly instead
+            // of silently degrading to a fixed resolution (research Stage 3 pending).
+            let ResolutionMode::Fixed { voxel_mm: requested } = params.resolution else {
+                return Err(
+                    "Adaptive resolution fusion is not implemented yet (research branch precision-adaptive-tsdf, Stage 3). Use fixed resolution.".into(),
+                );
+            };
+            let res = resolve_fixed_voxel(state, events, requested);
+            let voxel_mm = res.effective_mm;
 
             let pts64: Vec<[f64; 3]> = cloud
                 .positions
@@ -37,7 +93,7 @@ pub fn handle_mesh_cmd(
                     .map(|n| [n[0] as f64, n[1] as f64, n[2] as f64])
                     .collect()
             } else {
-                multiscan::estimate_normals(&pts64, (params.resolution_mm * 3.0).max(2.0) as f64)
+                multiscan::estimate_normals(&pts64, (voxel_mm * 3.0).max(2.0) as f64)
             };
             let cols: Vec<[u8; 3]> = cloud
                 .colors_rgba
@@ -45,7 +101,6 @@ pub fn handle_mesh_cmd(
                 .map(|c| [c[0], c[1], c[2]])
                 .collect();
 
-            let voxel_mm = params.resolution_mm.clamp(1.0, 12.0);
             let mut tsdf = TsdfVolume::new(voxel_mm);
             tsdf.integrate_points(
                 &pts64,
@@ -89,7 +144,12 @@ pub fn handle_mesh_cmd(
             );
             state.scene.push(SceneNode {
                 id: mesh_id,
-                name: format!("Mesh_{} ({:.2}mm)", mesh_id.0, params.resolution_mm),
+                name: format!(
+                    "Mesh_{} ({:.2}mm{})",
+                    mesh_id.0,
+                    voxel_mm,
+                    if res.experimental { " exp" } else { "" }
+                ),
                 kind: SceneNodeKind::Mesh,
                 visible: true,
                 locked: false,

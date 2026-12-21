@@ -303,6 +303,20 @@ pub(super) fn handle_align_cmd(
             if sources.len() < 2 {
                 return Err("Select at least 2 scans to merge".into());
             }
+            // Central resolution normalization (no silent off-by-default clamps).
+            let res = scan_api::resolution::normalize_voxel_mm(voxel_mm);
+            if res.clamped {
+                push_log(
+                    state,
+                    events,
+                    LogLevel::Warn,
+                    format!(
+                        "Requested merge voxel {:.2} mm outside supported range — using {:.2} mm",
+                        res.requested_mm, res.effective_mm
+                    ),
+                );
+            }
+            let voxel_mm = res.effective_mm;
             type MergeCloud = (Vec<[f64; 3]>, Vec<[f64; 3]>, Vec<[u8; 3]>);
             let mut scan_data: Vec<MergeCloud> = Vec::with_capacity(sources.len());
             let mut merged_markers: Vec<DetectedMarker> = Vec::new();
@@ -368,7 +382,7 @@ pub(super) fn handle_align_cmd(
                 .collect();
 
             let (out_pts, out_nrms, out_cols) =
-                multiscan::merge_point_clouds_with_colors(&refs, voxel_mm.max(0.05) as f64);
+                multiscan::merge_point_clouds_with_colors(&refs, voxel_mm as f64);
             let positions: Vec<[f32; 3]> = out_pts
                 .into_iter()
                 .map(|p| [p[0] as f32, p[1] as f32, p[2] as f32])
