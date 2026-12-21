@@ -25,6 +25,6 @@ pub use tracker::{
     TrackingEvent, TrackingLossReason, TrackingMonitor, TrackingMonitorConfig, TrackingState,
     rotation_align_to_plus_y,
 };
-pub use tsdf::{MarkerHole, TsdfMesh, TsdfVolume};
+pub use tsdf::{FusionWeighting, MarkerHole, TsdfMesh, TsdfVolume, WeightingMode};
 
 pub mod live;

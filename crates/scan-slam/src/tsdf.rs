@@ -53,6 +53,61 @@ pub struct MarkerHole {
     pub inner_diameter_mm: f64,
 }
 
+/// Robust residual-weighting function applied to the metric SDF residual
+/// `r_i = s_obs − s_current` (mm), normalized by its tuning constant
+/// (research branch `research/precision-adaptive-tsdf`, Stage 1 estimator).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum WeightingMode {
+    /// Legacy behaviour: every accepted contribution gets the inverse-variance base
+    /// weight `σ_ref² / (σ_i² + floor)` (1.0 when no sigmas are supplied) without any
+    /// robust residual down-weighting. Only
+    /// `FusionWeighting::UNIFORM` combined with `sigmas_mm = None` reproduces the
+    /// historical unit-weight accumulation exactly.
+    Uniform,
+    /// Huber `w(u) = 1` for `|u| ≤ 1`, else `1/|u|` with `u = r / delta_mm` —
+    /// bounds the influence of conflicting observations without discarding them.
+    Huber { delta_mm: f32 },
+    /// Tukey bisquare `w(u) = (1 − u²)²` for `|u| ≤ 1`, else 0 with `u = r / c_mm` —
+    /// fully rejects observations beyond the tuning constant.
+    Tukey { c_mm: f32 },
+}
+
+/// Weighting policy for [`TsdfVolume::integrate_points_world_weighted`].
+///
+/// The effective per-voxel contribution is
+/// `w_i = robust(r_i / sqrt(σ_i² + floor)) · σ_ref² / (σ_i² + floor)`:
+/// inverse-variance weighting (σ_ref-normalized so that `σ_i = σ_ref` contributes
+/// weight 1.0) bounded by the robust residual factor. With
+/// [`FusionWeighting::UNIFORM`] and no per-point sigmas this reduces to the legacy
+/// unit-weight accumulation.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FusionWeighting {
+    /// Robust residual weighting function.
+    pub mode: WeightingMode,
+    /// Reference standard uncertainty in mm; contributions with `σ_i = σ_ref_mm`
+    /// receive base weight 1.0. Also used when no per-point sigma is supplied.
+    pub sigma_ref_mm: f32,
+    /// Robust scale floor in mm² added to every σ_i² (stand-in for the local-estimate
+    /// variance, which is not yet tracked per voxel; documented as an open item in the
+    /// research proposal). Also prevents division by zero for σ_i → 0.
+    pub sigma_floor_mm2: f32,
+}
+
+impl FusionWeighting {
+    /// Exact legacy unit-weight behaviour (default integration path).
+    pub const UNIFORM: Self = Self {
+        mode: WeightingMode::Uniform,
+        sigma_ref_mm: 1.0,
+        sigma_floor_mm2: 0.0,
+    };
+}
+
+impl Default for FusionWeighting {
+    fn default() -> Self {
+        Self::UNIFORM
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct Voxel {
     sdf: f32,
@@ -427,6 +482,38 @@ impl TsdfVolume {
         colors: Option<&[[u8; 3]]>,
         truncation_voxels: f32,
     ) {
+        self.integrate_points_world_weighted(points, normals, colors, None, truncation_voxels, &FusionWeighting::UNIFORM);
+    }
+
+    /// Integrate world-space oriented points with per-point uncertainty and robust
+    /// residual weighting (research branch `research/precision-adaptive-tsdf`).
+    ///
+    /// This is the uncertainty-aware counterpart of [`Self::integrate_points_world`]:
+    /// every accepted voxel contribution is weighted by
+    /// `w_i = robust(r_i / sqrt(scale_i²)) · σ_ref² / scale_i²` with
+    /// `scale_i² = σ_i² + sigma_floor_mm²` and residual
+    /// `r_i = s_obs − s_current` in millimetres, matching the estimator proposed in
+    /// `docs/architecture/precision-reconstruction-research.md` (Stage 1). The running
+    /// mean is evaluated in metric units and converted back to the normalized
+    /// representation with explicit `± trunc_dist_mm` conversion.
+    ///
+    /// Semantics of `Voxel::weight` change under non-uniform weighting: it becomes a
+    /// bounded confidence sum, **not** a sample count (saturated at 128.0 exactly like
+    /// the unit-weight path). Quality overlays derived from `weight` assume count
+    /// semantics and must be re-versioned before non-uniform modes reach the live path.
+    ///
+    /// With `weighting = FusionWeighting::UNIFORM` and `sigmas_mm = None` this method is
+    /// numerically identical (within float rounding) to [`Self::integrate_points_world`]
+    /// (parity-tested).
+    pub fn integrate_points_world_weighted(
+        &mut self,
+        points: &[[f64; 3]],
+        normals: &[[f64; 3]],
+        colors: Option<&[[u8; 3]]>,
+        sigmas_mm: Option<&[f32]>,
+        truncation_voxels: f32,
+        weighting: &FusionWeighting,
+    ) {
         self.frame_counter = self.frame_counter.wrapping_add(1);
         let frame_id = self.frame_counter;
         let vs = self.voxel_size_mm as f64;
@@ -435,6 +522,9 @@ impl TsdfVolume {
         let inv_trunc = 1.0 / trunc;
         let r_tan2 = (vs * 1.25) * (vs * 1.25);
         let band_steps = (trunc * inv_vs).ceil() as i32;
+        let sigma_ref2 = f64::from(weighting.sigma_ref_mm) * f64::from(weighting.sigma_ref_mm);
+        let sigma_min2 = (f64::from(weighting.sigma_ref_mm) * 1e-3).powi(2);
+        let robust = weighting.mode;
 
         for (idx, (pw, nw)) in points.iter().zip(normals.iter()).enumerate() {
             if !pw[0].is_finite()
@@ -446,6 +536,13 @@ impl TsdfVolume {
             {
                 continue;
             }
+            let sigma_i = sigmas_mm
+                .and_then(|s| s.get(idx))
+                .copied()
+                .filter(|s| s.is_finite() && *s > 0.0)
+                .unwrap_or(weighting.sigma_ref_mm);
+            let scale2 = f64::from(sigma_i).powi(2).max(sigma_min2)
+                + f64::from(weighting.sigma_floor_mm2).max(0.0);
             let col = colors
                 .and_then(|c| c.get(idx))
                 .copied()
@@ -471,7 +568,31 @@ impl TsdfVolume {
                             continue;
                         }
                         let key = [cx + dx, cy + dy, cz + dz];
-                        let tsdf = (signed_d * inv_trunc).clamp(-1.0, 1.0) as f32;
+                        let tsdf = (signed_d * inv_trunc).clamp(-1.0, 1.0);
+                        // Metric-space residual against the current local estimate (mm).
+                        let residual = tsdf * trunc - self.get_voxel(key).map(|v| v.sdf).unwrap_or(0.0) as f64 * trunc;
+                        let w_robust = match robust {
+                            WeightingMode::Uniform => 1.0,
+                            WeightingMode::Huber { delta_mm } => {
+                                let u = residual.abs() / f64::from(delta_mm.max(1e-6));
+                                if u <= 1.0 { 1.0 } else { 1.0 / u }
+                            }
+                            WeightingMode::Tukey { c_mm } => {
+                                let u = residual.abs() / f64::from(c_mm.max(1e-6));
+                                if u <= 1.0 {
+                                    let t = 1.0 - u * u;
+                                    t * t
+                                } else {
+                                    0.0
+                                }
+                            }
+                        };
+                        let w_i = w_robust * sigma_ref2 / scale2;
+                        if w_i <= f64::EPSILON {
+                            // Fully rejected by the robust factor (e.g. Tukey beyond c):
+                            // an explicit zero-weight observation must not touch the estimate.
+                            continue;
+                        }
                         let entry = self.voxel_mut(key);
                         if entry.synthetic {
                             entry.synthetic = false;
@@ -481,13 +602,20 @@ impl TsdfVolume {
                         }
                         let w_old = entry.weight.min(127.0);
                         if w_old >= 1.0 {
-                            let err = (tsdf - entry.sdf).abs();
+                            let err = (tsdf - f64::from(entry.sdf)) as f32;
                             entry.residual_ema = entry.residual_ema * 0.8 + err * 0.2;
                         }
-                        let w_new = w_old + 1.0;
-                        entry.sdf = (entry.sdf * w_old + tsdf) / w_new;
+                        // Bounded accumulation: identical saturation behaviour as the
+                        // unit-weight path (weight plateaus at 128.0).
+                        let w_new = (w_old as f64 + w_i).min(128.0) as f32;
+                        let sdf_mm_new =
+                            (entry.sdf as f64 * trunc * w_old as f64 + tsdf * trunc * w_i)
+                                / f64::from(w_new);
+                        entry.sdf = (sdf_mm_new * inv_trunc) as f32;
+                        let blend_old = (f64::from(w_old) / f64::from(w_new)) as f32;
+                        let blend_new = (w_i / f64::from(w_new)) as f32;
                         for k in 0..3 {
-                            entry.rgb[k] = (entry.rgb[k] * w_old + col[k] as f32) / w_new;
+                            entry.rgb[k] = entry.rgb[k] * blend_old + col[k] as f32 * blend_new;
                         }
                         entry.weight = w_new;
                         if entry.last_seen != frame_id {
