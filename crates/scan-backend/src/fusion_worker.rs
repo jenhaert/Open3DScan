@@ -433,7 +433,9 @@ fn fusion_thread_main(
                             }
                             FusionField::Adaptive(_) => Duration::from_secs(1),
                         };
-                        t.elapsed() >= interval
+                        // Never throttle integration or the final publication.
+                        let ms = crate::current_preview_profile().mesh_ms(interval.as_millis() as u64);
+                        t.elapsed() >= Duration::from_millis(ms)
                     })
                 {
                     let only_dirty_holes = !marker_holes_changed;

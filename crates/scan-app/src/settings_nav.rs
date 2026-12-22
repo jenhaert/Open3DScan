@@ -15,17 +15,19 @@ pub enum Page {
     Hotkeys,
     Scanner,
     Calibration,
+    Performance,
     Gpu,
     System,
 }
 impl Page {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Look,
         Self::Language,
         Self::Navigation,
         Self::Hotkeys,
         Self::Scanner,
         Self::Calibration,
+        Self::Performance,
         Self::Gpu,
         Self::System,
     ];
@@ -45,8 +47,11 @@ impl Page {
             Self::Scanner => {
                 "scanner scanners geräte devices tastenbelegung buttons profil profile belichtung exposure gain verstärkung tracking scanmodus usb raptor"
             }
+            Self::Performance => {
+                "leistung performance vorschau preview hardware notebook workstation schieberegler slider profil profilwahl mesh raw voxel fps"
+            }
             Self::Gpu => {
-                "grafik & gpu graphics & gpu grafikprozessor amd intel nvidia cpu vulkan pipeline adapter berechnung compute 3d scan ansicht renderer"
+                "grafik & gpu graphics & gpu grafikprozessor amd intel nvidia cpu vulkan pipeline adapter berechnung compute 3d scan ansicht renderer kurztest benchmark"
             }
             Self::System => {
                 "systeminfo system info system diagnose diagnostics driver treiber hardware version gpu information"
@@ -101,7 +106,13 @@ mod tests {
         ] {
             assert!(Page::ALL.iter().any(|p| p.matches(q)), "{q}");
         }
+        assert!(
+            Page::ALL.iter().any(|p| p.matches("Leistung")
+                && p.matches("Vorschau")
+                && p.matches("performance"))
+        );
         assert!(Page::Gpu.matches(" NVIDIA "));
+        assert!(Page::Gpu.matches("Kurztest") && Page::Gpu.matches("benchmark"));
         assert!(Page::Look.matches("größe"));
         assert!(Page::Language.matches("language"));
         assert!(!Page::Language.matches("driver"));

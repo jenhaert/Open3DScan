@@ -868,13 +868,18 @@ impl eframe::App for RaptorStudioApp {
         // 7. Non-blocking floating toast notifications
         paint_toasts(ui.ctx(), &self.toasts);
 
-        // Full-rate polling while scanning/armed/toasting; 4 Hz background polling when idle
+        // Profile-paced live UI; input and notifications remain responsive; 4 Hz background polling when idle
         if matches!(
             snap.device.session_state,
             ScanSessionState::Scanning | ScanSessionState::Paused
         ) || !self.toasts.is_empty()
         {
-            ui.ctx().request_repaint();
+            let delay = scan_backend::current_preview_profile().delay_ms;
+            if delay == 0 || !self.toasts.is_empty() {
+                ui.ctx().request_repaint();
+            } else {
+                ui.ctx().request_repaint_after(Duration::from_millis(delay));
+            }
         } else {
             ui.ctx().request_repaint_after(Duration::from_millis(250));
         }

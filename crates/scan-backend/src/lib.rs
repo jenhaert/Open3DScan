@@ -14,6 +14,17 @@ mod performance;
 mod surface;
 pub mod worker;
 
+/// Presentation only. Default keeps CLI and non-Studio clients at native cadence.
+static PREVIEW_LEVEL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(5);
+
+pub fn set_preview_profile(p: scan_api::preview_profile::Profile) {
+    PREVIEW_LEVEL.store(p.level, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn current_preview_profile() -> scan_api::preview_profile::Profile {
+    scan_api::preview_profile::profile(PREVIEW_LEVEL.load(std::sync::atomic::Ordering::Relaxed), 5)
+}
+
 pub use live::LiveScannerBackend;
 pub use mock::MockScannerBackend;
 pub use scan_api::*;

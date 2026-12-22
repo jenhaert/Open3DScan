@@ -31,6 +31,7 @@ pub struct Preferences {
     pub design: Design,
     pub scale: f32,
     pub compact: bool,
+    pub performance: u8,
     pub controls: Controls,
 }
 
@@ -43,6 +44,7 @@ impl Default for Preferences {
             design: Design::default(),
             scale: 1.0,
             compact: false,
+            performance: 0,
             controls: Controls::default(),
         }
     }
@@ -83,6 +85,9 @@ impl Preferences {
                 ("design", "contrast") => prefs.design = Design::Contrast,
                 ("design", "graphite") => prefs.design = Design::Graphite,
                 ("scale", v) => prefs.scale = v.parse().unwrap_or(1.0),
+                ("performance", v) => {
+                    prefs.performance = v.parse().ok().filter(|n: &u8| *n <= 5).unwrap_or(0)
+                }
                 ("compact", v) => prefs.compact = v == "true",
                 _ => {}
             }
@@ -110,12 +115,13 @@ impl Preferences {
             Design::Graphite => "graphite",
         };
         format!(
-            "render={}\ncompute={}\nlanguage={}\ndesign={design}\nscale={}\ncompact={}\n{}",
+            "render={}\ncompute={}\nlanguage={}\ndesign={design}\nscale={}\ncompact={}\nperformance={}\n{}",
             device_name(&prefs.render),
             device_name(&prefs.compute),
             prefs.text("de", "en"),
             prefs.scale,
             prefs.compact,
+            prefs.performance,
             prefs.controls.serialize(),
         )
     }
@@ -203,6 +209,19 @@ mod tests {
     }
 
     #[test]
+    fn performance_round_trip_and_default() {
+        assert!(
+            Preferences::default()
+                .serialize()
+                .contains("performance=0\n")
+        );
+        for i in 1..=5 {
+            let s = format!("performance={i}\n");
+            assert!(Preferences::parse(&s).serialize().contains(&s));
+        }
+        assert_eq!(Preferences::parse("performance=66"), Preferences::default());
+    }
+    #[test]
     fn save_replaces_file_without_changing_old_readers() {
         let dir = std::env::temp_dir().join(format!("scan-prefs-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
@@ -218,6 +237,7 @@ mod tests {
             design: Design::Graphite,
             scale: 1.25,
             compact: true,
+            performance: 4,
             controls: Controls::parse("navigation=right,middle,-2\nhotkey.open=Ctrl+P"),
         };
         prefs.save_to(&path).unwrap();

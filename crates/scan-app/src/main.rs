@@ -7,6 +7,8 @@ mod preferences;
 mod controls;
 mod calibration_library;
 mod scanner_settings;
+mod quick_test;
+mod performance_profile;
 mod settings;
 mod settings_nav;
 pub mod theme;

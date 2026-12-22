@@ -150,6 +150,7 @@ impl ViewportPane {
         };
 
         let ppp = ui.ctx().pixels_per_point();
+        let ppp = ppp * f32::from(scan_backend::current_preview_profile().scale) / 100.;
         let px_w = (rect.width() * ppp).round().max(1.0) as u32;
         let px_h = (rect.height() * ppp).round().max(1.0) as u32;
         if renderer.resize(&rs.device, px_w, px_h) {

@@ -17,6 +17,8 @@ pub struct Settings {
     pub open: bool,
     page: Page,
     query: String,
+    hardware: crate::performance_profile::Hardware,
+    quick_test: crate::quick_test::QuickTest,
     devices: Vec<DeviceInfo>,
     render: Option<wgpu::AdapterInfo>,
     error: Option<String>,
@@ -57,6 +59,9 @@ impl Settings {
     pub fn new(ctx: &egui::Context, state: Option<&egui_wgpu::RenderState>) -> Self {
         let p = Preferences::load();
         apply(ctx, &p);
+        let render=state.map(|s|s.adapter.get_info());
+        let hardware=crate::performance_profile::Hardware::detect(render.as_ref());
+        hardware.apply(p.performance);
         let mut this = Self {
             saved: p.clone(),
             launch_calibration: false,
@@ -65,10 +70,12 @@ impl Settings {
             startup: p.clone(),
             draft: p,
             open: false,
-            page: Page::Gpu,
+            page: Page::Performance,
             query: String::new(),
+            quick_test: Default::default(),
             devices: vec![],
-            render: state.map(|s| s.adapter.get_info()),
+            render,
+            hardware,
             error: None,
         };
         if std::env::args().any(|a| a == "--navigation-settings") {
@@ -179,6 +186,7 @@ impl Settings {
             Page::Hotkeys => "Hotkeys",
             Page::Calibration => t("Kalibrierung", "Calibration"),
             Page::Scanner => t("Scanner", "Scanners"),
+            Page::Performance => t("Leistung", "Performance"),
             Page::Gpu => t("Grafik & GPU", "Graphics & GPU"),
             Page::System => t("Systeminfo", "System info"),
         };
@@ -192,7 +200,7 @@ impl Settings {
                     let mut group=None;
                     for p in Page::ALL.into_iter().filter(|p|p.matches(&self.query)) {
                         if !self.page.matches(&self.query){self.page=p;}
-                        let key=matches!(p,Page::Scanner|Page::Calibration|Page::Gpu|Page::System);
+                        let key=matches!(p,Page::Scanner|Page::Calibration|Page::Performance|Page::Gpu|Page::System);
                         if group!=Some(key){ui.add_space(12.);ui.small(if key{t("HARDWARE","HARDWARE")}else{t("OBERFLÄCHE","INTERFACE")});group=Some(key);}
                         let active=p==self.page;
                         if ui.add_sized([side-8.,29.],egui::Button::selectable(active,caption(p))).clicked(){self.page=p;}
@@ -223,6 +231,7 @@ impl Settings {
                     Page::Hotkeys=>crate::controls::hotkeys(ui,&mut self.draft.controls,de),
                     Page::Calibration=>{ if self.library.page(ui,snap,de,self.saved==self.draft && !self.scanners.dirty()){ self.launch_calibration=true;close=true;} },
                     Page::Scanner=>self.scanners.show(ui,snap,commands,de),
+                    Page::Performance=>self.hardware.show(ui,&mut self.draft.performance,de),
                     Page::Gpu=>{
                         let r=self.render.as_ref();
                         adapter(ui,"render",t("3D-Ansicht","3D viewport"),&mut self.draft.render,&self.devices,false,de);
@@ -234,6 +243,7 @@ impl Settings {
                         ui.add_space(8.);ui.weak(t("Vulkan für unterstützte Rechenschritte. USB, Bilddekodierung und adaptive TSDF laufen auf der CPU.","Vulkan for supported stages. USB, image decoding and adaptive TSDF run on CPU."));
                         ui.add_space(9.);
                         if self.draft.render!=self.startup.render || self.draft.compute!=self.startup.compute {ui.colored_label(STATUS_YELLOW,t("GPU-Wechsel nach Speichern und Neustart.","Save and restart to switch GPUs."));}else{ui.small(t("GPU-Änderungen erfordern einen Neustart.","GPU changes require a restart."));}
+                        self.quick_test.show(ui,&self.devices,snap,&mut self.draft,de);
                     },
                     Page::System=>{
                         ui.label(crate::launch::version());ui.separator();
@@ -254,7 +264,7 @@ impl Settings {
             if self.page == Page::Scanner {
                 ui.small(t("Lokal pro Gerät", "Local to each device"));
             }
-            if matches!(self.page, Page::Look | Page::Gpu | Page::Language)
+            if matches!(self.page, Page::Look | Page::Gpu | Page::Performance | Page::Language)
                 && ui.button(t("Standardwerte", "Defaults")).clicked()
             {
                 let defaults = Preferences::default();
@@ -265,6 +275,7 @@ impl Settings {
                         self.draft.scale = defaults.scale;
                         self.draft.compact = defaults.compact;
                     }
+                    Page::Performance => self.draft.performance = defaults.performance,
                     Page::Gpu => {
                         self.draft.render = defaults.render;
                         self.draft.compute = defaults.compute;
@@ -305,6 +316,7 @@ impl Settings {
                         Ok(()) => {
                             self.saved = self.draft.clone();
                             apply(ctx, &self.saved);
+                            self.hardware.apply(self.saved.performance);
                             self.error = None;
                             close = ok;
                         }

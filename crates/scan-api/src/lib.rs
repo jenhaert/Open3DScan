@@ -7,6 +7,7 @@
 pub mod backend;
 pub mod commands;
 pub mod memory;
+pub mod preview_profile;
 pub mod reconstruction;
 pub mod resolution;
 pub mod scanner_profile;
