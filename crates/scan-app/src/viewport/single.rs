@@ -54,7 +54,9 @@ impl ViewportWidget {
         let shift_held = ui.input(|i| i.modifiers.shift);
         let scanner_pose_active = snap.scanner_pose.is_some_and(|sp| sp.attach_viewport);
 
-        let user_moved_camera = self.main_pane.handle_camera_input(ui, &response);
+        let user_moved_camera = self
+            .main_pane
+            .handle_camera_input(ui, &response, selection_active);
         if user_moved_camera {
             self.clear_active_stroke();
         } else if response.dragged_by(egui::PointerButton::Primary)
@@ -93,9 +95,7 @@ impl ViewportWidget {
         }
 
         // Follow scanner pose during Armed/Scanning; detach on Pause/Stop or user orbit.
-        let user_dragging = response.dragged_by(egui::PointerButton::Primary)
-            || response.dragged_by(egui::PointerButton::Middle)
-            || response.dragged_by(egui::PointerButton::Secondary);
+        let user_dragging = response.dragged();
         if self.follow_scan
             && let Some(sp) = snap.scanner_pose
             && sp.attach_viewport
@@ -514,20 +514,23 @@ impl ViewportWidget {
 
         let banner_msg = match pick_mode {
             SinglePickMode::FloorThreePoint => format!(
-                "FLOOR PLANE PICK ({}/3) — click 3 floor points or markers (Esc to cancel)",
+                "FLOOR PLANE PICK ({}/3) — click 3 floor points or markers",
                 interaction.floor_pick_points.len()
             ),
             SinglePickMode::SelectMarkers => format!(
-                "MARKER SELECTION ({} selected) — click 3D markers to toggle (Esc to finish)",
+                "MARKER SELECTION ({} selected) — click 3D markers to toggle",
                 interaction.selected_markers.len()
             ),
             SinglePickMode::CoordThreePoint => format!(
-                "BASE PLANE PICK ({}/3) — click 3 points or markers for X-Z plane (Esc to cancel)",
+                "BASE PLANE PICK ({}/3) — click 3 points or markers for X-Z plane",
                 interaction.coord_pick_points.len()
             ),
             SinglePickMode::None => String::new(),
         };
         if !banner_msg.is_empty() {
+            let banner_msg = crate::controls::hint(
+                painter.ctx(), &banner_msg, &[crate::controls::Action::Cancel],
+            );
             paint_info_banner(painter, rect, &banner_msg, ACCENT_CYAN);
         }
     }

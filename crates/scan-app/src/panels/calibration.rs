@@ -16,12 +16,9 @@ use scan_backend::calibration_worker::{
     CalibrationWorker, CalibrationWorkerCmd, CalibrationWizardSnapshot, GUIDED_POSES,
 };
 use scan_cal::board::CalibrationBoard;
-use scan_cal::cal_store::{
-    SavedCalibrationOverride, default_cbr1_qr_path, load_driver_override,
-    set_driver_override_active,
-};
+use scan_cal::cal_store::default_cbr1_qr_path;
 
-use super::PanelCtx;
+
 use crate::theme::{
     ACCENT_CYAN, BORDER_CRISP, STATUS_GREEN, STATUS_RED, STATUS_YELLOW, TEXT_MUTED, TEXT_SECONDARY,
     WELL_BG,
@@ -41,9 +38,7 @@ pub struct CalibrationWizard {
     preview_rot_quarters: u8,
     preview_flip_h: bool,
     refine_stereo: bool,
-    cached_driver_id: String,
-    cached_override: Option<SavedCalibrationOverride>,
-    override_needs_refresh: bool,
+    target: Option<scan_api::ScannerId>,
     idle_buttons_suspended: bool,
 }
 
@@ -69,9 +64,7 @@ impl Default for CalibrationWizard {
             preview_rot_quarters: 1,
             preview_flip_h: false,
             refine_stereo: false,
-            cached_driver_id: String::new(),
-            cached_override: None,
-            override_needs_refresh: true,
+            target:None,
             idle_buttons_suspended: false,
         }
     }
@@ -104,108 +97,19 @@ fn save_qr_text_to_config(payload: &str) {
 }
 
 impl CalibrationWizard {
-    /// Refresh cached host-side calibration override status for `driver_id`.
-    pub fn refresh_override_cache(&mut self, driver_id: &str) {
-        if self.override_needs_refresh || self.cached_driver_id != driver_id {
-            self.cached_driver_id = driver_id.to_string();
-            self.override_needs_refresh = false;
-            self.cached_override = if driver_id.is_empty() {
-                None
-            } else {
-                load_driver_override(driver_id).ok().flatten()
-            };
-        }
+    pub fn begin(&mut self, s:&scan_api::AppStateSnapshot){
+        if crate::calibration_library::can_open(s){self.target=s.device.active_scanner_id.clone();self.open=true;}
     }
-
-    /// Compact Calibration status bar & quick switcher rendered inside `ScanPanel`.
-    pub fn show_scan_panel_controls(&mut self, ui: &mut egui::Ui, ctx: &mut PanelCtx<'_>) {
-        let dev = &ctx.snap.device;
-        let driver_id = dev.driver_id.clone();
-        self.refresh_override_cache(&driver_id);
-
-        let is_idle = !matches!(
-            dev.session_state,
-            ScanSessionState::Scanning | ScanSessionState::Paused
-        );
-
-        ui.add_space(4.0);
-        ui.separator();
-        ui.add_space(3.0);
-
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Calibration").size(11.0).color(TEXT_MUTED));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let (badge_text, badge_color) = match &self.cached_override {
-                    Some(ov) if ov.active => (
-                        format!("CBR1 · {:.3} mm", ov.laser_depth_rms_mm),
-                        STATUS_GREEN,
-                    ),
-                    Some(_) => ("Factory (Flash)".into(), TEXT_SECONDARY),
-                    None => ("Factory (Flash)".into(), TEXT_MUTED),
-                };
-                status_pill(ui, &badge_text, badge_color);
-            });
-        });
-
-        ui.add_space(3.0);
-
-        if let Some(ov) = self.cached_override.clone() {
-            ui.horizontal(|ui| {
-                ui.add_enabled_ui(is_idle, |ui| {
-                    let fac_sel = !ov.active;
-                    let cus_sel = ov.active;
-                    if ui
-                        .selectable_label(fac_sel, RichText::new("Factory").size(11.0))
-                        .on_hover_text("Use original read-only scanner flash calibration")
-                        .clicked()
-                        && ov.active
-                    {
-                        if set_driver_override_active(&driver_id, false).is_ok() {
-                            self.override_needs_refresh = true;
-                            ctx.commands
-                                .push(UiCommand::Capture(CaptureCmd::RefreshDevice));
-                        }
-                    }
-                    if ui
-                        .selectable_label(cus_sel, RichText::new("Custom CBR1").size(11.0))
-                        .on_hover_text(format!(
-                            "Use host-side CBR1 calibration (board {}, {} poses)",
-                            ov.board_serial, ov.pose_count
-                        ))
-                        .clicked()
-                        && !ov.active
-                    {
-                        if set_driver_override_active(&driver_id, true).is_ok() {
-                            self.override_needs_refresh = true;
-                            ctx.commands
-                                .push(UiCommand::Capture(CaptureCmd::RefreshDevice));
-                        }
-                    }
-                });
-            });
-            ui.add_space(3.0);
-        }
-
-        let btn_resp = secondary_button(ui, "Calibrate (CBR1)…", is_idle && dev.connected);
-        let tip = if !is_idle {
-            "Disarm or stop scanning first to open the Calibration Wizard"
-        } else {
-            "Open guided CBR1 9-pose calibration & factory health check (read-only flash)"
-        };
-        if btn_resp.on_hover_text(tip).clicked() {
-            self.open = true;
-        }
-    }
-
     /// Render the CBR1 Calibration Wizard in its own dedicated OS window when `self.open` is true.
-    pub fn show_window(&mut self, egui_ctx: &egui::Context, ctx: &mut PanelCtx<'_>) {
+    pub fn show_window(&mut self, egui_ctx: &egui::Context, state:&scan_api::AppStateSnapshot,commands:&mut Vec<UiCommand>) {
+        if self.open && (self.target!=state.device.active_scanner_id || !crate::calibration_library::can_open(state)) { self.open=false; }
         if !self.open {
             if let Some(mut w) = self.worker.take() {
                 w.stop();
             }
             if self.idle_buttons_suspended {
                 self.idle_buttons_suspended = false;
-                ctx.commands
+                commands
                     .push(UiCommand::Capture(CaptureCmd::SetIdleButtonsSuspended(false)));
             }
             return;
@@ -215,13 +119,13 @@ impl CalibrationWizard {
         // pressing Start on the Raptor never launches a background scan.
         if !self.idle_buttons_suspended {
             self.idle_buttons_suspended = true;
-            ctx.commands
+            commands
                 .push(UiCommand::Capture(CaptureCmd::SetIdleButtonsSuspended(true)));
         }
 
         let mut open = self.open;
         let is_idle = !matches!(
-            ctx.snap.device.session_state,
+            state.device.session_state,
             ScanSessionState::Scanning | ScanSessionState::Paused
         );
 
@@ -230,7 +134,7 @@ impl CalibrationWizard {
             egui_ctx.request_repaint_after(Duration::from_millis(33));
         }
 
-        let mut trigger_reload_device = false;
+
 
         let vp_id = egui::ViewportId::from_hash_of("cbr1_calibration_window");
         let vp_builder = egui::ViewportBuilder::default()
@@ -309,13 +213,14 @@ impl CalibrationWizard {
 
                 ui.add_space(6.0);
 
+                ui.small(format!("{} · {}",state.device.product_name,self.target.as_ref().unwrap()));
                 // Connection / Session Control Strip
                 ui.horizontal(|ui| {
                     if self.worker.is_none() {
-                        let can_start = self.parsed_board.is_some() && is_idle;
-                        if primary_button(ui, "Start Calibration Camera", can_start).clicked() {
+                        let can_start = open && self.parsed_board.is_some() && is_idle;
+                        if primary_button(ui, "Start Calibration Camera · Laser", can_start).clicked() {
                             if let Some(ref board) = self.parsed_board {
-                                self.worker = Some(CalibrationWorker::start(board.clone()));
+                                self.worker = Some(CalibrationWorker::start(board.clone(),self.target.clone().expect("bound wizard")));
                             }
                         }
                         if !is_idle {
@@ -357,7 +262,7 @@ impl CalibrationWizard {
                     self.show_right_workflow_column(
                         &mut cols[1],
                         snap.as_ref(),
-                        &mut trigger_reload_device,
+
                     );
                 });
             });
@@ -369,16 +274,15 @@ impl CalibrationWizard {
             }
             if self.idle_buttons_suspended {
                 self.idle_buttons_suspended = false;
-                ctx.commands
+                commands
                     .push(UiCommand::Capture(CaptureCmd::SetIdleButtonsSuspended(false)));
             }
         }
         self.open = open;
 
-        if trigger_reload_device {
-            self.override_needs_refresh = true;
-            ctx.commands
-                .push(UiCommand::Capture(CaptureCmd::RefreshDevice));
+        // A queued Save is not a successful write. Refresh after closing the worker only.
+        if !open && state.device.active_scanner_id==self.target {
+            commands.push(UiCommand::Capture(CaptureCmd::RefreshDevice));
         }
     }
 
@@ -758,7 +662,7 @@ impl CalibrationWizard {
         &mut self,
         ui: &mut egui::Ui,
         snap: Option<&CalibrationWizardSnapshot>,
-        trigger_reload_device: &mut bool,
+
     ) {
         egui::ScrollArea::vertical()
             .id_salt("cbr1_wizard_right_scroll")
@@ -1049,14 +953,14 @@ impl CalibrationWizard {
                         if primary_button(
                             ui,
                             "Save & Activate Custom Calibration",
-                            rep.safety_passed,
+                            rep.safety_passed && s.saved_override_path.is_none(),
                         )
                         .clicked()
                         {
                             if let Some(ref w) = self.worker {
                                 w.send(CalibrationWorkerCmd::SaveAndActivateOverride);
                             }
-                            *trigger_reload_device = true;
+
                         }
                         if let Some(ref saved) = s.saved_override_path {
                             ui.add_space(4.0);

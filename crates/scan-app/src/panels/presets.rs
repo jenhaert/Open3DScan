@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 
 use scan_api::resolution::ResolutionMode;
-use scan_api::{ButtonMappingConfig, DetectionTuning, NoiseFilter, ScannerButtonAction};
+use scan_api::{DetectionTuning, NoiseFilter};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PresetRam {
@@ -436,103 +436,4 @@ mod tests {
         assert!(text.contains("noise_filter = classic\n"));
         assert!(!text.contains("fusion_ram"));
     }
-}
-
-fn button_config_path() -> PathBuf {
-    presets_file_path().with_file_name("button_config.ini")
-}
-
-pub fn load_button_config() -> ButtonMappingConfig {
-    let mut cfg = ButtonMappingConfig::default();
-    let Ok(text) = std::fs::read_to_string(button_config_path()) else {
-        return cfg;
-    };
-    for raw in text.lines() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if let Some((k, v)) = line.split_once('=') {
-            let k = k.trim();
-            let v = v.trim();
-            match k {
-                "center_short" => {
-                    if let Some(a) = ScannerButtonAction::from_key(v) {
-                        cfg.center_short = a;
-                    }
-                }
-                "center_long" => {
-                    if let Some(a) = ScannerButtonAction::from_key(v) {
-                        cfg.center_long = a;
-                    }
-                }
-                "brightness_up" => {
-                    if let Some(a) = ScannerButtonAction::from_key(v) {
-                        cfg.brightness_up = a;
-                    }
-                }
-                "brightness_down" => {
-                    if let Some(a) = ScannerButtonAction::from_key(v) {
-                        cfg.brightness_down = a;
-                    }
-                }
-                "zoom_in" => {
-                    if let Some(a) = ScannerButtonAction::from_key(v) {
-                        cfg.zoom_in = a;
-                    }
-                }
-                "zoom_out" => {
-                    if let Some(a) = ScannerButtonAction::from_key(v) {
-                        cfg.zoom_out = a;
-                    }
-                }
-                "exposure_step_us" => {
-                    if let Ok(n) = v.parse::<u32>() {
-                        cfg.exposure_step_us = n.clamp(50, 1000);
-                    }
-                }
-                "center_double_press_stop" => {
-                    if let Ok(b) = v.parse() {
-                        cfg.center_double_press_stop = b;
-                    }
-                }
-                "double_press_ms" => {
-                    if let Ok(n) = v.parse::<u32>() {
-                        cfg.double_press_ms = n.clamp(250, 1000);
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    cfg
-}
-
-pub fn save_button_config(cfg: &ButtonMappingConfig) {
-    let path = button_config_path();
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let out = format!(
-        "# Open3DScan Raptor physical button bindings\n\
-center_short = {}\n\
-center_long = {}\n\
-brightness_up = {}\n\
-brightness_down = {}\n\
-zoom_in = {}\n\
-zoom_out = {}\n\
-exposure_step_us = {}\n\
-center_double_press_stop = {}\n\
-double_press_ms = {}\n",
-        cfg.center_short.as_key(),
-        cfg.center_long.as_key(),
-        cfg.brightness_up.as_key(),
-        cfg.brightness_down.as_key(),
-        cfg.zoom_in.as_key(),
-        cfg.zoom_out.as_key(),
-        cfg.exposure_step_us,
-        cfg.center_double_press_stop,
-        cfg.double_press_ms,
-    );
-    let _ = std::fs::write(path, out);
 }

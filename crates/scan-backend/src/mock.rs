@@ -85,6 +85,18 @@ impl MockScannerBackend {
             ae: AutoExposureController::new(),
         };
 
+        let d = &mut backend.state.device;
+        let info = scan_api::DiscoveredScannerInfo {
+            id: scan_api::ScannerId("mock:raptor".into()),
+            driver_id: d.driver_id.clone(),
+            product_name: d.product_name.clone(),
+            usb_speed_mbps: d.usb_speed_mbps.clone(),
+            verified: false,
+            capabilities: d.capabilities.clone(),
+        };
+        d.active_scanner_id = Some(info.id.clone());
+        super::live::apply_initial_profile(&mut backend.state, &mut backend.events, &info);
+        backend.state.available_scanners.push(info);
         backend.seed_demo_scene();
         backend
     }
@@ -228,13 +240,22 @@ impl ScannerBackend for MockScannerBackend {
                     );
                 }
                 CaptureCmd::SelectScanner(id) => {
-                    self.state.device.active_scanner_id = Some(id.clone());
+                    if self.state.device.session_state != ScanSessionState::Ready
+                        || self.state.device.active_scanner_id.as_ref() != Some(&id)
+                    {
+                        return Err("Mock scanner unavailable or busy".into());
+                    }
                     push_log(
                         &mut self.state,
                         &mut self.events,
                         LogLevel::Info,
                         format!("Selected mock scanner {id}"),
                     );
+                }
+                CaptureCmd::ReloadScannerProfile(id) => {
+                    let info = self.state.available_scanners.first().ok_or("No mock scanner")?;
+                    super::live::reload_scanner_profile(&mut self.state.device, info, &id)?;
+                    self.ae.reset();
                 }
                 CaptureCmd::SetScanMode(mode) => {
                     self.state.device.scan_mode = mode;
@@ -598,6 +619,17 @@ mod tests {
     use scan_api::{MeshCmd, MeshParams};
 
     #[test]
+    fn scanner_profile_mock_has_its_own_stable_identity() {
+        let mut b = MockScannerBackend::new();
+        let id = b.state.device.active_scanner_id.clone().unwrap();
+        assert_eq!(b.state.available_scanners[0].id, id);
+        assert!(b.send(UiCommand::Capture(CaptureCmd::SelectScanner(
+            scan_api::ScannerId("unknown".into()),
+        ))).is_err());
+        assert_eq!(b.state.device.active_scanner_id, Some(id));
+    }
+
+    #[test]
     fn delete_scan_clears_fusion_state_and_is_undoable() {
         let mut b = MockScannerBackend::new();
         let id = b.state.scene[0].id;
@@ -654,6 +686,9 @@ mod tests {
     #[test]
     fn mock_auto_exposure_drives_slider_feedback() {
         let mut b = MockScannerBackend::new();
+        // Keep the AE fixture independent of saved mock mode, gain and exposure.
+        scan_api::scanner_profile::ScannerProfile::from_device(&DeviceStatus::default())
+            .apply(&mut b.state.device);
         assert!(b.snapshot().device.auto_exposure);
         let before = b.snapshot().device.exposure_us;
         // ~10 s of simulated scene time: brightness sweeps across the AE deadband.

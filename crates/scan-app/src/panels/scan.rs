@@ -5,13 +5,13 @@ use std::path::PathBuf;
 
 use egui::RichText;
 use scan_api::{
-    ButtonMappingConfig, CaptureCmd, MeshCmd, ScanMode, ScanSessionState, ScannerButtonAction,
+    CaptureCmd, MeshCmd, ScanMode, ScanSessionState,
     TrackingMode, UiCommand,
 };
 
 use super::PanelCtx;
-use super::calibration::CalibrationWizard;
-use super::presets::{PresetRam, PresetStore, ScanPreset, load_button_config, save_button_config};
+
+use super::presets::{PresetRam, PresetStore, ScanPreset};
 use crate::icons::Icon;
 use crate::theme::{STATUS_GREEN, STATUS_RED, STATUS_YELLOW, TEXT_MUTED, TEXT_SECONDARY};
 use crate::ui_kit::{
@@ -40,11 +40,10 @@ pub struct ScanPanel {
     selected_preset: usize,
     new_preset_name: String,
     tuning_window_open: bool,
-    buttons_window_open: bool,
-    button_config: ButtonMappingConfig,
-    button_config_synced: bool,
+    pub(crate) request_settings: bool,
+    last_profile_mode: Option<(Option<scan_api::ScannerId>,ScanMode, TrackingMode, bool)>,
     photo_units: bool,
-    calibration_wizard: CalibrationWizard,
+    pub(crate) calibrations: crate::calibration_library::Library,
     live_resolution_draft: Option<(scan_api::ResolutionMode, bool)>,
 }
 
@@ -191,6 +190,34 @@ fn format_gain(gain: u32, gain_min: u32, photo_units: bool) -> String {
     format!("ISO {iso} ({factor:.1}×)")
 }
 
+#[cfg(test)]
+mod profile_sync_tests {
+    use super::*;
+
+    #[test]
+    fn binning_and_color_mapping_preserve_profile_tracking() {
+        for tracking in [TrackingMode::Texture, TrackingMode::Geometry] {
+            let mut panel = ScanPanel {
+                primary_mode: PrimaryScanMode::Nir,
+                last_profile_mode: Some((None, ScanMode::NirStructuredLight, tracking, false)),
+                use_markers: false,
+                ..Default::default()
+            };
+            panel.nir_binned = true;
+            for color in [false, true] {
+                panel.color_mapping = color;
+                let mut commands = vec![];
+                panel.emit_mode_commands(&mut commands);
+                assert!(matches!(commands.as_slice(), [
+                    UiCommand::Capture(CaptureCmd::SetScanMode(ScanMode::NirBinned)),
+                    UiCommand::Capture(CaptureCmd::SetTrackingMode(mode)),
+                    UiCommand::Capture(CaptureCmd::SetColorMapping(mapping)),
+                ] if *mode == tracking && *mapping == color));
+            }
+        }
+    }
+}
+
 impl Default for ScanPanel {
     fn default() -> Self {
         Self {
@@ -207,11 +234,10 @@ impl Default for ScanPanel {
             selected_preset: 0,
             new_preset_name: String::new(),
             tuning_window_open: false,
-            buttons_window_open: false,
-            button_config: load_button_config(),
-            button_config_synced: false,
+            request_settings: false,
+            last_profile_mode: None,
             photo_units: true,
-            calibration_wizard: CalibrationWizard::default(),
+            calibrations: Default::default(),
             live_resolution_draft: None,
         }
     }
@@ -237,121 +263,7 @@ impl ScanPanel {
         }));
     }
 
-    fn show_buttons_window(&mut self, egui_ctx: &egui::Context, ctx: &mut PanelCtx<'_>) {
-        if !self.button_config_synced {
-            self.button_config_synced = true;
-            ctx.commands
-                .push(UiCommand::Capture(CaptureCmd::SetButtonConfig(
-                    self.button_config,
-                )));
-        }
-        if !self.buttons_window_open {
-            return;
-        }
-        let mut open = self.buttons_window_open;
-        egui::Window::new("Raptor Buttons — Geräteeinstellungen")
-            .open(&mut open)
-            .resizable(true)
-            .default_width(360.0)
-            .show(egui_ctx, |ui| {
-                section_title(ui, "Raptor Physical Buttons");
-                    ui.label(
-                        RichText::new(
-                            "Center Long Press uses the Raptor firmware's built-in hold trigger (~1.5–2 s, HID action=2).",
-                        )
-                        .size(10.5)
-                        .color(TEXT_MUTED),
-                    );
-                    ui.add_space(6.0);
 
-                    let mut cfg = self.button_config;
-                    let mut changed = false;
-
-                    let mut combo_row = |ui: &mut egui::Ui,
-                                         id: &str,
-                                         label: &str,
-                                         val: &mut ScannerButtonAction| {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(label).size(11.5));
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    egui::ComboBox::from_id_salt(id)
-                                        .width(175.0)
-                                        .selected_text(val.label())
-                                        .show_ui(ui, |ui| {
-                                            for act in ScannerButtonAction::ALL {
-                                                if ui
-                                                    .selectable_value(val, act, act.label())
-                                                    .clicked()
-                                                {
-                                                    changed = true;
-                                                }
-                                            }
-                                        });
-                                },
-                            );
-                        });
-                    };
-
-                    combo_row(ui, "btn_center_short", "Center (Short Press)", &mut cfg.center_short);
-                    combo_row(ui, "btn_center_long", "Center (Long Press)", &mut cfg.center_long);
-                    ui.separator();
-                    combo_row(ui, "btn_bright_up", "Brightness + (Up)", &mut cfg.brightness_up);
-                    combo_row(ui, "btn_bright_dn", "Brightness − (Down)", &mut cfg.brightness_down);
-                    combo_row(ui, "btn_zoom_in", "Zoom + (Left/Right)", &mut cfg.zoom_in);
-                    combo_row(ui, "btn_zoom_out", "Zoom − (Left/Right)", &mut cfg.zoom_out);
-
-                    ui.separator();
-                    if labeled_slider(
-                        ui,
-                        "Exposure Button Step",
-                        &mut cfg.exposure_step_us,
-                        50..=1000,
-                        |v| format!("{v} µs"),
-                    ) {
-                        changed = true;
-                    }
-                    ui.add_space(4.0);
-                    if ui
-                        .checkbox(
-                            &mut cfg.center_double_press_stop,
-                            "Double-Press Center → Stop Scan",
-                        )
-                        .on_hover_text(
-                            "Alternative to hardware Long Press: press Center twice quickly to stop & finish the scan",
-                        )
-                        .changed()
-                    {
-                        changed = true;
-                    }
-                    ui.add_enabled_ui(cfg.center_double_press_stop, |ui| {
-                        if labeled_slider(
-                            ui,
-                            "Double-Press Window",
-                            &mut cfg.double_press_ms,
-                            250..=1000,
-                            |v| format!("{v} ms"),
-                        ) {
-                            changed = true;
-                        }
-                    });
-
-                    ui.add_space(6.0);
-                    if secondary_button(ui, "Reset Button Defaults", true).clicked() {
-                        cfg = ButtonMappingConfig::default();
-                        changed = true;
-                    }
-
-                    if changed {
-                        self.button_config = cfg;
-                        save_button_config(&cfg);
-                        ctx.commands
-                            .push(UiCommand::Capture(CaptureCmd::SetButtonConfig(cfg)));
-                    }
-            });
-            self.buttons_window_open = open;
-        }
 
         fn show_tuning_window(&mut self, egui_ctx: &egui::Context, ctx: &mut PanelCtx<'_>) {
             if !self.tuning_window_open {
@@ -636,7 +548,7 @@ impl ScanPanel {
         let color_mapping = self.primary_mode == PrimaryScanMode::Nir && self.color_mapping;
         let tracking_mode = if self.use_markers {
             TrackingMode::Marker
-        } else if color_mapping {
+        } else if matches!(self.last_profile_mode, Some((_, _, TrackingMode::Texture, _))) {
             TrackingMode::Texture
         } else {
             TrackingMode::Geometry
@@ -652,6 +564,17 @@ impl ScanPanel {
     pub fn ui(&mut self, ui: &mut egui::Ui, ctx: &mut PanelCtx<'_>) {
         let dev = &ctx.snap.device;
 
+        let current=(dev.active_scanner_id.clone(),dev.scan_mode,dev.tracking_mode,dev.color_mapping);
+        if self.last_profile_mode.as_ref()!=Some(&current){
+            self.primary_mode=if matches!(dev.scan_mode, ScanMode::NirStructuredLight|ScanMode::NirBinned){PrimaryScanMode::Nir}else{PrimaryScanMode::BlueLight};
+            self.use_markers=dev.tracking_mode==TrackingMode::Marker;
+            self.cross_lines=dev.scan_mode==ScanMode::BlueLaserCrossLines;
+            self.nir_binned=dev.scan_mode==ScanMode::NirBinned;
+            self.color_mapping=dev.color_mapping;
+            self.last_exposure_sent=None;
+            self.last_gain_sent=None;
+            self.last_profile_mode=Some(current);
+        }
         if dev.session_state == ScanSessionState::Scanning
             && let scan_api::ResolutionMode::Adaptive { max_mm, .. } = dev.live_resolution {
             let (label, size) = if dev.detail_active { ("DETAIL", max_mm * 0.5) }
@@ -673,11 +596,11 @@ impl ScanPanel {
                         ui,
                         Icon::Settings,
                         TEXT_MUTED,
-                        "Geräteeinstellungen: Raptor-Buttons konfigurieren",
+                        if matches!(dev.session_state,ScanSessionState::Scanning|ScanSessionState::Paused){"Zum Konfigurieren Aufnahme beenden"}else{"Scanner: Grundeinstellungen und Tastenbelegung"},
                     )
                     .clicked()
                     {
-                        self.buttons_window_open = true;
+                        self.request_settings = true;
                     }
                     if icon_button(ui, Icon::Refresh, TEXT_MUTED, "Refresh USB scanner").clicked() {
                         ctx.commands
@@ -792,7 +715,7 @@ impl ScanPanel {
                 });
             }
 
-            self.calibration_wizard.show_scan_panel_controls(ui, ctx);
+            self.calibrations.picker(ui,ctx.snap,ctx.commands);
         });
 
         ui.add_space(8.0);
@@ -1054,7 +977,7 @@ impl ScanPanel {
             }
         });
 
-        self.show_buttons_window(ui.ctx(), ctx);
+
         self.show_tuning_window(ui.ctx(), ctx);
 
         ui.add_space(8.0);
@@ -1275,6 +1198,6 @@ impl ScanPanel {
             },
         );
 
-        self.calibration_wizard.show_window(ui.ctx(), ctx);
+
     }
 }

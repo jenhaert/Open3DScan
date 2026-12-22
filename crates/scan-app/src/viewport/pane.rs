@@ -65,20 +65,28 @@ impl ViewportPane {
         }
     }
 
-    /// Standard CAD camera navigation: Scroll = Zoom, MMB = Orbit (Shift+MMB or RMB = Pan).
     /// Returns `true` if the user moved the camera.
-    pub fn handle_camera_input(&mut self, ui: &egui::Ui, response: &Response) -> bool {
+    pub fn handle_camera_input(
+        &mut self,
+        ui: &egui::Ui,
+        response: &Response,
+        selection_active: bool,
+    ) -> bool {
+        let navigation = crate::controls::Navigation::current(ui.ctx(), selection_active);
+        if selection_active && response.dragged_by(egui::PointerButton::Primary) {
+            return false;
+        }
         let shift_held = ui.input(|i| i.modifiers.shift);
         let mut moved = false;
 
         if response.hovered() {
             let scroll = ui.input(|i| i.smooth_scroll_delta.y);
             if scroll.abs() > 0.0 {
-                self.zoom(scroll);
+                self.zoom(scroll * navigation.zoom);
                 moved = true;
             }
         }
-        if response.dragged_by(egui::PointerButton::Middle) {
+        if response.dragged_by(navigation.orbit) {
             let d = response.drag_delta();
             if d.length_sq() > 0.0 {
                 if shift_held {
@@ -88,7 +96,7 @@ impl ViewportPane {
                 }
                 moved = true;
             }
-        } else if response.dragged_by(egui::PointerButton::Secondary) {
+        } else if response.dragged_by(navigation.pan) {
             let d = response.drag_delta();
             if d.length_sq() > 0.0 {
                 self.camera.pan(d.x, d.y);
@@ -267,5 +275,66 @@ fn build_marker_render_item(
         inner_radius_ratio: inner_r / outer_r,
         inner_color: inner_col,
         curvature: [m.curvature[0], m.curvature[1], m.curvature[2], 0.0],
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::controls::{Controls, apply};
+    use egui::{Event, Modifiers, PointerButton, Sense, pos2, vec2};
+
+    #[test]
+    fn remapped_drag_respects_selection_and_shift_pan() {
+        let drag = |selection, shift, button| {
+            let ctx = egui::Context::default();
+            apply(&ctx, &Controls::parse("navigation=left,right,-2"));
+            let mut pane = ViewportPane::new_lazy();
+            let pos = pos2(40., 40.);
+            let modifiers = Modifiers {
+                shift,
+                ..Default::default()
+            };
+            for events in [
+                vec![Event::PointerMoved(pos)],
+                vec![Event::PointerButton {
+                    pos,
+                    button,
+                    pressed: true,
+                    modifiers,
+                }],
+                vec![Event::PointerMoved(pos + vec2(30., 5.))],
+            ] {
+                let input = egui::RawInput {
+                    events: std::iter::once(Event::ModifiersChanged(modifiers)).chain(events).collect(),
+                    ..Default::default()
+                };
+                let _ = ctx.run_ui(input, |ui| {
+                    let (_, response) =
+                        ui.allocate_exact_size(vec2(180., 180.), Sense::click_and_drag());
+                    pane.handle_camera_input(ui, &response, selection);
+                });
+            }
+            pane.camera
+        };
+        let original = OrbitCamera::default();
+        let reserved = drag(true, false, PointerButton::Primary);
+        assert_eq!(reserved.orientation, original.orientation);
+        assert_eq!(reserved.target, original.target);
+        assert_ne!(
+            drag(false, false, PointerButton::Primary).orientation,
+            original.orientation
+        );
+        assert_ne!(
+            drag(true, false, PointerButton::Middle).orientation,
+            original.orientation
+        );
+        assert_ne!(
+            drag(false, true, PointerButton::Primary).target,
+            original.target
+        );
+        assert_ne!(
+            drag(true, false, PointerButton::Secondary).target,
+            original.target
+        );
     }
 }

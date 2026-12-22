@@ -26,6 +26,8 @@ pub enum UiCommand {
 pub enum CaptureCmd {
     RefreshDevice,
     SelectScanner(ScannerId),
+    /// Read local preferences only for the already active, disarmed scanner.
+    ReloadScannerProfile(ScannerId),
     SetScanMode(ScanMode),
     SetTrackingMode(TrackingMode),
     SetColorMapping(bool),

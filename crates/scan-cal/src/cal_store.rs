@@ -4,6 +4,11 @@
 //! (`ir1_to_ir2`) and 7 blue-laser planes alongside validation summary metadata in a human-readable
 //! text file, and applies them on top of the factory flash [`ScannerCalibration`] when active.
 
+mod versions;
+pub use versions::{
+    list_versions, save_version, select_version, selected_override, selected_version,
+};
+
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -114,120 +119,137 @@ impl SavedCalibrationOverride {
 
     /// Parse from text serialized by [`Self::to_text`].
     pub fn from_text(text: &str) -> Result<Self, String> {
-        let mut driver_id = String::new();
-        let mut board_serial = String::new();
-        let mut active = true;
-        let mut created_unix_s = 0u64;
-        let mut pose_count = 0usize;
-        let mut cmm_rms_3d_mm = 0.0f64;
-        let mut factory_cmm_rms_3d_mm = 0.0f64;
-        let mut laser_depth_rms_mm = 0.0f64;
-        let mut factory_laser_depth_rms_mm = 0.0f64;
-        let mut scale_error_180mm_mm = 0.0f64;
-        let mut r_opt: Option<[[f64; 3]; 3]> = None;
-        let mut t_opt: Option<[f64; 3]> = None;
-        let mut laser_planes: Vec<LaserPlane> = Vec::new();
-
-        for raw_line in text.lines() {
-            let line = raw_line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
+        fn numbers<const N: usize>(value: &str) -> Result<[f64; N], String> {
+            let mut fields = value.split_whitespace();
+            let mut out = [0.; N];
+            for x in &mut out {
+                *x = fields
+                    .next()
+                    .ok_or("Missing coefficient")?
+                    .parse()
+                    .map_err(|_| "Invalid coefficient")?;
             }
-            let Some((k, v)) = line.split_once('=') else {
-                continue;
-            };
-            let k = k.trim();
-            let v = v.trim();
-            match k {
-                "version" => {
-                    if v != "1" {
-                        return Err(format!("Unsupported calibration override version '{v}'"));
-                    }
-                }
-                "driver_id" => driver_id = v.to_string(),
-                "board_serial" => board_serial = v.to_string(),
-                "active" => active = v == "true" || v == "1",
-                "created_unix_s" => created_unix_s = v.parse().unwrap_or(0),
-                "pose_count" => pose_count = v.parse().unwrap_or(0),
-                "cmm_rms_3d_mm" => cmm_rms_3d_mm = v.parse().unwrap_or(0.0),
-                "factory_cmm_rms_3d_mm" => factory_cmm_rms_3d_mm = v.parse().unwrap_or(0.0),
-                "laser_depth_rms_mm" => laser_depth_rms_mm = v.parse().unwrap_or(0.0),
-                "factory_laser_depth_rms_mm" => factory_laser_depth_rms_mm = v.parse().unwrap_or(0.0),
-                "scale_error_180mm_mm" => scale_error_180mm_mm = v.parse().unwrap_or(0.0),
-                "ir1_to_ir2_r" => {
-                    let nums: Vec<f64> = v
-                        .split_whitespace()
-                        .map(|s| s.parse::<f64>())
-                        .collect::<Result<_, _>>()
-                        .map_err(|e| format!("invalid ir1_to_ir2_r: {e}"))?;
-                    if nums.len() != 9 || nums.iter().any(|x| !x.is_finite()) {
-                        return Err("ir1_to_ir2_r requires 9 finite floats".into());
-                    }
-                    r_opt = Some([
-                        [nums[0], nums[1], nums[2]],
-                        [nums[3], nums[4], nums[5]],
-                        [nums[6], nums[7], nums[8]],
-                    ]);
-                }
-                "ir1_to_ir2_t" => {
-                    let nums: Vec<f64> = v
-                        .split_whitespace()
-                        .map(|s| s.parse::<f64>())
-                        .collect::<Result<_, _>>()
-                        .map_err(|e| format!("invalid ir1_to_ir2_t: {e}"))?;
-                    if nums.len() != 3 || nums.iter().any(|x| !x.is_finite()) {
-                        return Err("ir1_to_ir2_t requires 3 finite floats".into());
-                    }
-                    t_opt = Some([nums[0], nums[1], nums[2]]);
-                }
-                other if other.starts_with("laser_plane_") => {
-                    let idx: u8 = other
-                        .trim_start_matches("laser_plane_")
-                        .parse()
-                        .map_err(|e| format!("invalid plane index in {other}: {e}"))?;
-                    let nums: Vec<f64> = v
-                        .split_whitespace()
-                        .map(|s| s.parse::<f64>())
-                        .collect::<Result<_, _>>()
-                        .map_err(|e| format!("invalid {other}: {e}"))?;
-                    if nums.len() != 5 || nums.iter().any(|x| !x.is_finite()) {
-                        return Err(format!("{other} requires 5 finite floats"));
-                    }
-                    laser_planes.push(LaserPlane {
-                        index: idx,
-                        a: nums[0],
-                        b: nums[1],
-                        c: nums[2],
-                        d: nums[3],
-                        cy2: nums[4],
-                    });
-                }
-                _ => {}
+            if fields.next().is_some() {
+                return Err("Extra coefficient".into());
+            }
+            Ok(out)
+        }
+        let mut fields = std::collections::HashMap::new();
+        for line in text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        {
+            let (key, value) = line.split_once('=').ok_or("Malformed calibration entry")?;
+            if fields.insert(key, value).is_some() {
+                return Err(format!("Duplicate {key}"));
             }
         }
-
-        let rotation = r_opt.ok_or("Missing ir1_to_ir2_r in calibration override")?;
-        let translation = t_opt.ok_or("Missing ir1_to_ir2_t in calibration override")?;
-        laser_planes.sort_unstable_by_key(|p| p.index);
-
-        Ok(Self {
-            driver_id,
-            board_serial,
-            active,
-            created_unix_s,
-            pose_count,
-            cmm_rms_3d_mm,
-            factory_cmm_rms_3d_mm,
-            laser_depth_rms_mm,
-            factory_laser_depth_rms_mm,
-            scale_error_180mm_mm,
+        let mut take = |key: &str| fields.remove(key).ok_or_else(|| format!("Missing {key}"));
+        if take("version")? != "1" {
+            return Err("Unsupported calibration version".into());
+        }
+        let [a, b, c, d, e, f, g, h, i] = numbers(take("ir1_to_ir2_r")?)?;
+        let mut laser_planes = Vec::new();
+        for index in 0..7 {
+            let [a, b, c, d, cy2] = numbers(take(&format!("laser_plane_{index}"))?)?;
+            laser_planes.push(LaserPlane {
+                index,
+                a,
+                b,
+                c,
+                d,
+                cy2,
+            });
+        }
+        let value = Self {
+            driver_id: take("driver_id")?.into(),
+            board_serial: take("board_serial")?.into(),
+            active: take("active")?.parse().map_err(|_| "Invalid active flag")?,
+            created_unix_s: take("created_unix_s")?
+                .parse()
+                .map_err(|_| "Invalid timestamp")?,
+            pose_count: take("pose_count")?
+                .parse()
+                .map_err(|_| "Invalid pose count")?,
+            cmm_rms_3d_mm: take("cmm_rms_3d_mm")?
+                .parse()
+                .map_err(|_| "Invalid CMM RMS")?,
+            factory_cmm_rms_3d_mm: take("factory_cmm_rms_3d_mm")?
+                .parse()
+                .map_err(|_| "Invalid factory CMM RMS")?,
+            laser_depth_rms_mm: take("laser_depth_rms_mm")?
+                .parse()
+                .map_err(|_| "Invalid laser RMS")?,
+            factory_laser_depth_rms_mm: take("factory_laser_depth_rms_mm")?
+                .parse()
+                .map_err(|_| "Invalid factory laser RMS")?,
+            scale_error_180mm_mm: take("scale_error_180mm_mm")?
+                .parse()
+                .map_err(|_| "Invalid scale error")?,
             ir1_to_ir2: RigidTransform {
-                rotation,
-                translation,
+                rotation: [[a, b, c], [d, e, f], [g, h, i]],
+                translation: numbers(take("ir1_to_ir2_t")?)?,
             },
             laser_planes,
-        })
+        };
+        if !fields.is_empty() {
+            return Err("Unknown calibration field".into());
+        }
+        value.validate()?;
+        Ok(value)
     }
+
+    fn validate(&self) -> Result<(), String> {
+        if !valid_label(&self.driver_id)
+            || !valid_label(&self.board_serial)
+            || self.created_unix_s == 0
+            || self.pose_count == 0
+            || !self.scale_error_180mm_mm.is_finite()
+            || [
+                self.cmm_rms_3d_mm,
+                self.factory_cmm_rms_3d_mm,
+                self.laser_depth_rms_mm,
+                self.factory_laser_depth_rms_mm,
+            ]
+            .iter()
+            .any(|v| !v.is_finite() || *v < 0.)
+        {
+            return Err("Invalid CBR1 metadata".into());
+        }
+        let [x, y, z] = self.ir1_to_ir2.translation;
+        let baseline = x.hypot(y).hypot(z);
+        let r = self.ir1_to_ir2.rotation;
+        let [[a, b, c], [d, e, f], [g, h, i]] = r;
+        let det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
+        if !baseline.is_finite()
+            || baseline <= 0.
+            || !det.is_finite()
+            || (det - 1.).abs() > 1e-4
+            || r.iter().enumerate().any(|(i, row)| {
+                r.iter().enumerate().any(|(j, other)| {
+                    let dot = row.iter().zip(other).map(|(x, y)| x * y).sum::<f64>();
+                    (dot - if i == j { 1. } else { 0. }).abs() > 1e-4
+                })
+            })
+        {
+            return Err("Invalid CBR1 stereo transform".into());
+        }
+        if self.laser_planes.len() != 7
+            || self.laser_planes.iter().enumerate().any(|(i, p)| {
+                p.index as usize != i
+                    || ![p.a, p.b, p.c, p.d, p.cy2].iter().all(|v| v.is_finite())
+                    || (p.a.hypot(p.b).hypot(p.c) - 1.).abs() > 1e-4
+            })
+        {
+            return Err("Expected seven valid CBR1 planes".into());
+        }
+        Ok(())
+    }
+}
+
+fn valid_label(s: &str) -> bool {
+    !s.is_empty() && s.trim() == s && !s.contains(char::is_control)
 }
 
 /// Default config directory `~/.config/open3dscan/calibrations`.
@@ -269,6 +291,7 @@ pub fn load_override_from_path(path: &Path) -> Result<Option<SavedCalibrationOve
 
 /// Save a calibration override atomically to `path` (creating parent directories if needed).
 pub fn save_override_to_path(path: &Path, ov: &SavedCalibrationOverride) -> Result<(), String> {
+    ov.validate()?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("Failed to create {}: {e}", parent.display()))?;
@@ -316,8 +339,60 @@ mod tests {
     use crate::model::{BrownDistortion, CameraIntrinsics, ImuCalibration, StereoFrameMapping};
 
     #[test]
-    fn roundtrips_calibration_override_text_and_applies_to_factory() {
-        let ov = SavedCalibrationOverride {
+    fn cbr1_versions_are_device_bound_and_immutable() {
+        if std::env::var_os("CBR1_ISOLATED").is_none() {
+            let root = std::env::temp_dir().join(format!("cbr1-{}", std::process::id()));
+            std::fs::create_dir(&root).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("cbr1_versions_are_device_bound_and_immutable")
+                .env("CBR1_ISOLATED", "1")
+                .env("HOME", &root)
+                .env("XDG_CONFIG_HOME", &root)
+                .status()
+                .unwrap();
+            std::fs::remove_dir_all(root).unwrap();
+            assert!(status.success());
+            return;
+        }
+        let mut ov = sample();
+        let d = ov.driver_id.clone();
+        let d = d.as_str();
+        let s = "usb:1234:abcd:a/b";
+        save_driver_override(&ov).unwrap();
+        assert_eq!(selected_version(d, s).unwrap(), None);
+        assert!(save_version("usb:1234:abcd:bus001:dev005", &ov).is_err());
+        let first = save_version(s, &ov).unwrap();
+        let bytes = std::fs::read(&first).unwrap();
+        let id = selected_version(d, s).unwrap().unwrap();
+        let second = save_version(s, &ov).unwrap();
+        let id2 = selected_version(d, s).unwrap().unwrap();
+        assert_ne!(id, id2);
+        let versions = list_versions(d, s).unwrap();
+        assert_eq!(versions.len(), 2);
+        assert_eq!(versions[0].0, id2);
+        assert!(versions[0].1.active);
+        assert!(!versions[1].1.active);
+        assert!(list_versions("other", s).unwrap().is_empty());
+        assert!(select_version(d, "usb:1234:abcd:a_b", Some(&id)).is_err());
+        assert!(select_version(d, s, Some("../active")).is_err());
+        assert_eq!(selected_version(d, s).unwrap().unwrap(), id2);
+        select_version(d, s, None).unwrap();
+        assert_eq!(selected_version(d, s).unwrap(), None);
+        select_version(d, s, Some(&id)).unwrap();
+        assert_eq!(std::fs::read(&first).unwrap(), bytes);
+        ov.laser_planes.pop();
+        assert!(save_version(s, &ov).is_err());
+        std::fs::write(&second, "broken").unwrap();
+        assert!(select_version(d, s, Some(&id2)).is_err());
+        assert_eq!(selected_version(d, s).unwrap().unwrap(), id);
+        std::fs::write(&first, "broken").unwrap();
+        assert!(selected_version(d, s).is_err());
+        select_version(d, s, None).unwrap();
+        assert_eq!(selected_version(d, s).unwrap(), None);
+    }
+
+    fn sample() -> SavedCalibrationOverride {
+        SavedCalibrationOverride {
             driver_id: "creality-raptor".into(),
             board_serial: "BCDH741002Y".into(),
             active: true,
@@ -337,10 +412,31 @@ mod tests {
                 translation: [-129.812345, 0.123456, 20.654321],
             },
             laser_planes: (0..7u8)
-                .map(|p| LaserPlane::with_curvature(p, 1.0, -0.004, 0.30 - 0.06 * p as f64, -66.5, -1e-5))
+                .map(|p| {
+                    LaserPlane::with_curvature(p, 1.0, -0.004, 0.30 - 0.06 * p as f64, -66.5, -1e-5)
+                })
                 .collect(),
-        };
+        }
+    }
 
+    #[test]
+    fn rejects_corrupt_cbr1() {
+        let good = sample().to_text();
+        for bad in [
+            good.replace("pose_count=9", "pose_count=bad"),
+            good.replace("version=1", ""),
+            good.replace("laser_plane_1", "laser_plane_0"),
+            good.replace("0.021500000", "NaN"),
+            good.replace("0.951056516295", "0.0"),
+            format!("{good}active=false\n"),
+        ] {
+            assert!(SavedCalibrationOverride::from_text(&bad).is_err());
+        }
+    }
+
+    #[test]
+    fn roundtrips_calibration_override_text_and_applies_to_factory() {
+        let ov = sample();
         let text = ov.to_text();
         let parsed = SavedCalibrationOverride::from_text(&text).expect("round-trip parse");
         assert_eq!(parsed.driver_id, ov.driver_id);

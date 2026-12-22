@@ -8,7 +8,8 @@
 //!   (when supported by the driver's capabilities).
 
 use std::sync::Arc;
-use scan_api::{LiveAdaptiveStats, ResolutionMode};
+use scan_api::scanner_profile::ScannerProfile;
+use scan_api::{DeviceStatus, DiscoveredScannerInfo, LiveAdaptiveStats, ResolutionMode};
 use scan_slam::tsdf::live_adaptive::LiveAdaptiveConfig;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
@@ -53,6 +54,42 @@ use super::performance::{Performance, Stage};
 
 const PREVIEW_W: u32 = 320;
 const PREVIEW_H: u32 = 200;
+
+pub(super) fn apply_initial_profile(
+    state: &mut AppStateSnapshot,
+    events: &mut Vec<BackendEvent>,
+    info: &DiscoveredScannerInfo,
+) {
+    let profile = match ScannerProfile::load(info) {
+        Ok(Some(profile)) => profile,
+        Ok(None) => ScannerProfile::defaults(info),
+        Err(error) => {
+            push_log(state, events, LogLevel::Warn, format!("Scanner profile: {error}; using defaults"));
+            ScannerProfile::defaults(info)
+        }
+    };
+    profile.apply(&mut state.device);
+}
+
+pub(super) fn reload_scanner_profile(
+    device: &mut DeviceStatus,
+    info: &DiscoveredScannerInfo,
+    id: &ScannerId,
+) -> Result<(), String> {
+    if !device.connected || device.session_state != ScanSessionState::Ready
+        || device.active_scanner_id.as_ref() != Some(id)
+        || &info.id != id || device.driver_id != info.driver_id
+    {
+        return Err("Scanner profile requires the active, disarmed scanner".into());
+    }
+    let profile = ScannerProfile::load(info)?
+        .ok_or_else(|| format!("No saved profile for scanner '{id}'"))?;
+    if profile.mode != device.scan_mode {
+        device.factory_calibration_text.clear();
+    }
+    profile.apply(device);
+    Ok(())
+}
 
 /// Gravity-consistency check for a candidate optical-frame camera pose given a precomputed
 /// IMU gravity-up prior `(cam_up_opt, world_up_opt, min_cos_angle)`. Free function so
@@ -429,6 +466,21 @@ impl LiveScannerBackend {
     }
 
     fn activate_discovered(&mut self, dev: DiscoveredScanner) {
+        let changed = self.state.device.active_scanner_id.as_ref() != Some(&dev.info.id)
+            || self.state.device.driver_id != dev.info.driver_id;
+        if changed {
+            self.last_button_seq = None;
+            self.last_center_press = None;
+            let d = &mut self.state.device;
+            d.white_led_level = 0;
+            d.led_level = 0;
+            d.color_mapping = false;
+            d.laser_power = DeviceStatus::default().laser_power;
+            if !self.emitter_shutdown_unconfirmed {
+                d.laser_enabled = false;
+            }
+            self.pending_auto_expose_once = false;
+        }
         self.state.device.connected = true;
         self.state.device.active_scanner_id = Some(dev.info.id.clone());
         self.state.device.driver_id = dev.info.driver_id.clone();
@@ -441,25 +493,17 @@ impl LiveScannerBackend {
         self.state.device.detail_active = false;
         self.state.device.session_state = ScanSessionState::Ready;
 
-        if !dev
-            .info
-            .capabilities
-            .supported_modes
-            .contains(&self.state.device.scan_mode)
-            && let Some(&first_mode) = dev.info.capabilities.supported_modes.first()
-        {
-            self.state.device.scan_mode = first_mode;
+        if changed {
+            apply_initial_profile(&mut self.state, &mut self.events, &dev.info);
+        } else {
+            // Revalidate unsaved edits against refreshed capabilities, not the file.
+            ScannerProfile::from_device(&self.state.device)
+                .validated(&dev.info)
+                .apply(&mut self.state.device);
         }
-        self.state
-            .device
-            .capabilities
-            .apply_mode_distance_bounds(self.state.device.scan_mode);
-        let (exp_min, exp_max) = dev.info.capabilities.exposure_range_us;
-        self.state.device.exposure_us = self.state.device.exposure_us.clamp(exp_min, exp_max);
-        let (gain_min, gain_max) = dev.info.capabilities.gain_range;
-        self.state.device.gain = self.state.device.gain.clamp(gain_min, gain_max);
 
         self.calibration = None;
+        self.state.device.factory_calibration_text.clear();
         self.calibration_records.clear();
         if let Some(driver) = self.registry.driver_for(&dev.info.driver_id)
             && let Ok((cal, records)) = driver.load_calibration(&dev, self.state.device.scan_mode)
@@ -487,6 +531,21 @@ impl LiveScannerBackend {
         push_log(&mut self.state, &mut self.events, LogLevel::Info, msg);
     }
 
+    fn calibration_geometry(cal: &ScannerCalibration) -> String {
+        use std::fmt::Write;
+        let t = cal.ir1_to_ir2.translation;
+        let mut out = format!("IR1 → IR2: T = {t:?} mm · |T| = {:.6} mm\nR = {:?}\n",
+            t[0].hypot(t[1]).hypot(t[2]), cal.ir1_to_ir2.rotation);
+        if !cal.laser_planes.is_empty() {
+            out.push_str("Laser: ax + by + cz + d + cy2·y² = 0 (IR1, mm)\n");
+            for p in &cal.laser_planes {
+                let _ = writeln!(out, "#{} a={} b={} c={} d={} mm cy2={} mm⁻¹",
+                    p.index, p.a, p.b, p.c, p.d, p.cy2);
+            }
+        }
+        out
+    }
+
     fn apply_host_cal_override(
         driver_id: &str,
         mode: ScanMode,
@@ -494,11 +553,28 @@ impl LiveScannerBackend {
         state: &mut AppStateSnapshot,
         events: &mut Vec<BackendEvent>,
     ) -> ScannerCalibration {
-        if mode != ScanMode::BlueLaser7Line {
-            return factory;
+        use std::fmt::Write;
+        let mut text = format!("Factory · {mode:?}\n");
+        for (name, k) in [("IR1", factory.ir1_intrinsics), ("IR2", factory.ir2_intrinsics), ("RGB", factory.rgb_intrinsics)] {
+            if k.width > 0 && k.height > 0 && k.fx > 0. && k.fy > 0. {
+                let _ = writeln!(text, "{name}: {}×{} px · fx={} fy={} cx={} cy={} px",
+                    k.width, k.height, k.fx, k.fy, k.cx, k.cy);
+            }
         }
-        match scan_cal::cal_store::load_driver_override(driver_id) {
-            Ok(Some(ov)) if ov.active => {
+        text.push_str(&Self::calibration_geometry(&factory));
+        state.device.factory_calibration_text = text;
+        let selection = match &state.device.active_scanner_id {
+            Some(id) if mode == ScanMode::BlueLaser7Line && state.device.driver_id == driver_id
+                && state.available_scanners.iter().filter(|d| d.id == *id).count() <= 1 => {
+                scan_cal::cal_store::selected_override(driver_id, &id.0)
+            }
+            _ => Ok(None),
+        };
+        match selection {
+            Ok(Some((id, ov))) => {
+                let applied = ov.apply_to_factory(&factory);
+                let _ = write!(state.device.factory_calibration_text, "Effective · CBR1 {id}\n{}",
+                    Self::calibration_geometry(&applied));
                 push_log(
                     state,
                     events,
@@ -512,9 +588,9 @@ impl LiveScannerBackend {
                         ov.factory_laser_depth_rms_mm
                     ),
                 );
-                ov.apply_to_factory(&factory)
+                return applied;
             }
-            Ok(_) => factory,
+            Ok(_) => (),
             Err(e) => {
                 push_log(
                     state,
@@ -522,12 +598,16 @@ impl LiveScannerBackend {
                     LogLevel::Warn,
                     format!("Ignoring invalid host calibration override for {driver_id}: {e}"),
                 );
-                factory
             }
         }
+        state.device.factory_calibration_text.push_str("Effective · Factory");
+        factory
     }
 
     fn select_scanner(&mut self, id: &ScannerId) -> Result<(), String> {
+        if self.idle_buttons_suspended {
+            return Err("Finish calibration before accessing the scanner".into());
+        }
         if self.session.is_some() {
             return Err("Stop scanning before switching scanners".into());
         }
@@ -542,15 +622,40 @@ impl LiveScannerBackend {
     }
 
     fn refresh_device(&mut self) -> Result<(), String> {
+        if self.idle_buttons_suspended {
+            return Err("Finish calibration before accessing the scanner".into());
+        }
         if self.session.is_some() {
             return Err("Stop scanning before refreshing the device".into());
         }
-        self.calibration = None;
-        self.calibration_records.clear();
         let found = self
             .registry
             .discover_all()
             .map_err(|e| format!("USB discovery failed: {e}"))?;
+        self.update_discovery(found, true);
+        Ok(())
+    }
+
+    fn update_discovery(&mut self, found: Vec<DiscoveredScanner>, force: bool) {
+        if self.idle_buttons_suspended { return; }
+        if !force
+            && self.state.device.connected != found.is_empty()
+            && found.len() == self.discovered.len()
+            && found.iter().all(|new| {
+                self.discovered.iter().any(|old| {
+                    old.info == new.info
+                        && old.usb.bus_num == new.usb.bus_num
+                        && old.usb.dev_num == new.usb.dev_num
+                        && old.hidraw_path == new.hidraw_path
+                        && old.cameras == new.cameras
+                })
+            })
+        {
+            return;
+        }
+        self.calibration = None;
+        self.state.device.factory_calibration_text.clear();
+        self.calibration_records.clear();
         self.state.available_scanners = found.iter().map(|d| d.info.clone()).collect();
         self.discovered = found;
 
@@ -570,6 +675,8 @@ impl LiveScannerBackend {
             self.emitter_shutdown_unconfirmed = false;
             self.state.device.laser_enabled = false;
             self.state.device.connected = false;
+            self.last_button_seq = None;
+            self.last_center_press = None;
             self.state.device.active_scanner_id = None;
             self.state.device.detail_active = false;
             self.state.device.session_state = ScanSessionState::Disconnected;
@@ -580,11 +687,10 @@ impl LiveScannerBackend {
                 LogLevel::Warn,
                 "No supported 3D scanner detected on USB",
             );
-            return Ok(());
+            return;
         };
 
         self.activate_discovered(dev);
-        Ok(())
     }
 
     fn open_idle_hid(&mut self) {
@@ -922,6 +1028,9 @@ impl LiveScannerBackend {
     /// Arm the scanner in standby mode (`start_armed = true`): V4L2 preview and HID buttons
     /// come online in illuminated aiming preview; the physical button starts accumulation.
     fn arm_scanner(&mut self) -> Result<(), String> {
+        if self.idle_buttons_suspended {
+            return Err("Finish calibration before accessing the scanner".into());
+        }
         if self.capture_finish.is_some() { return Err("The previous capture files are still being finalized".into()); }
         if self.emitter_shutdown_unconfirmed {
             return Err("Emitter shutdown unconfirmed; safely disconnect the scanner before rearming".into());
@@ -967,9 +1076,14 @@ impl LiveScannerBackend {
         profile.tsdf.max_voxels = scan_api::max_voxels_for_ram_mb(self.state.device.volume_budget_mb);
         profile.tsdf.prune_noise_voxels = self.state.device.prune_noise_voxels;
         if self.compute_ctx.is_none() {
-            self.compute_ctx = Some(Arc::new(pollster::block_on(ComputeContext::new_vulkan())?));
+            self.compute_ctx = match pollster::block_on(ComputeContext::new_live()) {
+                Ok(ctx) => ctx.map(Arc::new),
+                Err(reason) => {
+                    push_log(&mut self.state, &mut self.events, LogLevel::Warn, reason);
+                    None
+                }
+            };
         }
-        let ctx = Arc::clone(self.compute_ctx.as_ref().unwrap());
         let tuning = self.state.device.tuning;
         let mut profile = profile;
         profile.markers.retro.threshold_min_dn = tuning.marker_threshold_min;
@@ -986,7 +1100,10 @@ impl LiveScannerBackend {
             .max(tuning.laser_threshold_min);
         profile.stripes.threshold_offset = tuning.laser_threshold_offset;
         profile.tsdf.voxel_size_mm = voxel_mm;
-        self.pipeline = DepthPipeline::vulkan(ctx, profile.clone());
+        self.pipeline = match &self.compute_ctx {
+            Some(ctx) => DepthPipeline::vulkan(Arc::clone(ctx), profile.clone()),
+            None => DepthPipeline::cpu_reference(profile.clone()),
+        };
 
         let cfg = self.session_config(dev.info.capabilities.has_rgb, dev.info.capabilities.has_imu, true);
 
@@ -1729,6 +1846,13 @@ impl LiveScannerBackend {
             UiCommand::Capture(c) => match c {
                 CaptureCmd::RefreshDevice => self.refresh_device()?,
                 CaptureCmd::SelectScanner(id) => self.select_scanner(&id)?,
+                CaptureCmd::ReloadScannerProfile(id) => {
+                    if self.session.is_some() || self.emitter_shutdown_unconfirmed {
+                        return Err("Disarm the scanner before loading its profile".into());
+                    }
+                    let dev = self.device.as_ref().ok_or("No active scanner")?;
+                    reload_scanner_profile(&mut self.state.device, &dev.info, &id)?;
+                }
                 CaptureCmd::SetScanMode(mode) => {
                     if self.session.is_some() {
                         return Err("Stop scanning before changing mode".into());
@@ -1744,6 +1868,9 @@ impl LiveScannerBackend {
                             "Scan mode {mode:?} is not supported by {}",
                             self.state.device.product_name
                         ));
+                    }
+                    if self.state.device.scan_mode != mode {
+                        self.state.device.factory_calibration_text.clear();
                     }
                     self.state.device.scan_mode = mode;
                     self.state
@@ -4619,15 +4746,10 @@ impl ScannerBackend for LiveScannerBackend {
         if self.session.is_none() {
             self.poll_idle_buttons();
             self.usb_poll_accum += dt_secs;
-            if self.usb_poll_accum >= 1.5 {
+            if !self.idle_buttons_suspended && self.usb_poll_accum >= 1.5 {
                 self.usb_poll_accum = 0.0;
                 if let Ok(found) = self.registry.discover_all() {
-                    let present = !found.is_empty();
-                    if present != self.state.device.connected
-                        || found.len() != self.discovered.len()
-                    {
-                        let _ = self.refresh_device();
-                    }
+                    self.update_discovery(found, false);
                 }
             }
         } else {
@@ -5293,7 +5415,12 @@ mod reconstruction_tests {
         b.process_pair(pair(120_000));
         assert_eq!(b.state.device.tracking_health, TrackingHealth::Locked);
         b.send(UiCommand::Capture(CaptureCmd::StopScan)).unwrap();
+        // Stop queues the final mesh. Wait behind it on the fixed-volume worker
+        // before polling both the fusion timings and the separate final reply.
+        b.fusion.flush_final();
+        assert!(b.fusion.share_volume().is_some());
         b.poll_fusion_updates();
+        b.poll_final_surface();
         assert!(b.fusion.voxel_count() > 0);
         assert!(!b.store.clouds[&id].positions.is_empty());
         let report = b
@@ -5793,6 +5920,244 @@ mod scheduling_tests {
         assert_eq!(b.state.device.session_state, ScanSessionState::Ready);
         assert_eq!(b.final_surface.as_ref().map(|(node, _)| *node), Some(id));
         assert!(b.arm_scanner().unwrap_err().contains("still finishing its surface"));
+    }
+
+    #[test]
+    fn cbr1_switch_and_disconnect_clear_button_history() {
+        let mut b = LiveScannerBackend::offline();
+        let mut dev = b.registry.discover_from_usb(&[raptor_without_cameras()]).remove(0);
+        b.activate_discovered(dev.clone());
+        b.last_button_seq = Some(42);
+        b.last_center_press = Some(Instant::now());
+        b.activate_discovered(dev.clone());
+        assert_eq!(b.last_button_seq, Some(42));
+        dev.info.id = ScannerId("test:other".into());
+        b.activate_discovered(dev);
+        assert!(b.last_button_seq.is_none() && b.last_center_press.is_none());
+        b.last_button_seq = Some(42);
+        b.last_center_press = Some(Instant::now());
+        b.update_discovery(vec![], true);
+        assert!(b.last_button_seq.is_none() && b.last_center_press.is_none());
+    }
+
+    #[test]
+    fn cbr1_wizard_locks_device() {
+        let mut b = LiveScannerBackend::offline();
+        let found = b.registry.discover_from_usb(&[raptor_without_cameras()]);
+        let id = found[0].info.id.clone();
+        b.update_discovery(found, true);
+        b.send(UiCommand::Capture(CaptureCmd::SetIdleButtonsSuspended(true))).unwrap();
+        assert!(b.select_scanner(&id).is_err());
+        b.update_discovery(vec![], true);
+        assert_eq!(b.state.device.active_scanner_id.as_ref(), Some(&id));
+        assert!(b.arm_scanner().unwrap_err().contains("calibration"));
+        b.send(UiCommand::Capture(CaptureCmd::SetIdleButtonsSuspended(false))).unwrap();
+        b.select_scanner(&id).unwrap();
+    }
+
+    #[test]
+    fn cbr1_wizard_requires_unique_requested_serial() {
+        let b = LiveScannerBackend::offline();
+        let mut usb = raptor_without_cameras();
+        let mut devices = b.registry.discover_from_usb(&[usb.clone()]);
+        let missing = devices[0].info.id.clone();
+        usb.serial = Some("target".into());
+        devices.extend(b.registry.discover_from_usb(&[usb]));
+        let target = devices[1].info.id.clone();
+        use crate::calibration_worker::wizard_target;
+        assert_eq!(wizard_target(devices.clone(), &target).unwrap().info.id, target);
+        assert!(wizard_target(devices.clone(), &missing).is_err());
+        assert!(wizard_target(devices.clone(), &ScannerId("gone".into())).is_err());
+        devices.push(devices[1].clone());
+        assert!(wizard_target(devices, &target).is_err());
+    }
+
+    #[test]
+    fn cbr1_factory_and_effective_values_follow_mode_and_selection() {
+        use scan_cal::cal_store::*;
+        if std::env::var_os("CBR1_LIVE_TEST").is_none() {
+            let root = std::env::temp_dir().join(format!("cbr1-live-{}", std::process::id()));
+            std::fs::create_dir(&root).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("cbr1_factory_and_effective_values").env("CBR1_LIVE_TEST", "1")
+                .env("HOME", &root).env("XDG_CONFIG_HOME", &root).status().unwrap();
+            std::fs::remove_dir_all(root).unwrap();
+            assert!(status.success());
+            return;
+        }
+        let mut b = LiveScannerBackend::offline();
+        let driver = "creality-raptor";
+        let scanner = "usb:1234:abcd:test";
+        b.state.device.active_scanner_id = Some(ScannerId(scanner.into()));
+        let k = scan_cal::CameraIntrinsics { width:1280, height:800, fx:1032.5, fy:1001., cx:620., cy:401. };
+        let factory = ScannerCalibration {
+            ir1_intrinsics:k, ir2_intrinsics:k, rgb_intrinsics:k, ir1_distortion:Default::default(),
+            ir2_distortion:Default::default(), rgb_distortion:Default::default(),
+            ir1_to_ir2:scan_cal::RigidTransform { translation:[-130.,0.,0.], ..Default::default() },
+            ir1_to_rgb:Default::default(), imu:Default::default(), frame_mapping:Default::default(),
+            laser_planes:(0..7).map(|i| scan_cal::LaserPlane::new(i,1.,0.,0.,-50.)).collect(),
+        };
+        let ov = SavedCalibrationOverride {
+            driver_id:driver.into(), board_serial:"board".into(), active:true, created_unix_s:1, pose_count:9,
+            cmm_rms_3d_mm:0.02, factory_cmm_rms_3d_mm:0.03, laser_depth_rms_mm:0.04,
+            factory_laser_depth_rms_mm:0.1, scale_error_180mm_mm:0., laser_planes:factory.laser_planes.clone(),
+            ir1_to_ir2:scan_cal::RigidTransform { translation:[-129.,0.,0.], ..Default::default() },
+        };
+        let apply = |b:&mut LiveScannerBackend, mode| LiveScannerBackend::apply_host_cal_override(
+            driver, mode, factory.clone(), &mut b.state, &mut b.events);
+        save_driver_override(&ov).unwrap();
+        assert_eq!(apply(&mut b, ScanMode::BlueLaser7Line), factory);
+        use scan_cal::calibrate_solve::{CalibrationMetrics, CalibrationSolveReport};
+        let metrics = CalibrationMetrics {
+            pose_count:9, total_dot_obs:342, cmm_rms_3d_mm:0.02, cmm_max_3d_mm:0.04,
+            mean_scale_error_180mm_mm:0., stereo_reproj_rms_px:0.1, model_reproj_rms_px:0.1,
+            depth_span_mm:150., laser_sample_count:500, laser_offset_rms_mm:0.01,
+            laser_depth_rms_mm:0.04, per_plane:vec![],
+        };
+        let mut wizard = crate::calibration_worker::CalibrationWizardSnapshot {
+            driver_id:driver.into(), board_serial:"board".into(),
+            solve_report:Some(CalibrationSolveReport {
+                calibrated:ov.apply_to_factory(&factory), factory_metrics:metrics.clone(), calibrated_metrics:metrics,
+                holdout_factory_metrics:None, holdout_calibrated_metrics:None,
+                baseline_factory_mm:130., baseline_calibrated_mm:129., baseline_delta_mm:-1.,
+                stereo_rotation_delta_deg:0., planes_updated:[true;7], safety_passed:false,
+                gate_failures:vec![], warnings:vec![],
+            }), ..Default::default()
+        };
+        let target = ScannerId(scanner.into());
+        wizard.save_and_activate(&target);
+        assert!(wizard.last_error.is_some());
+        assert!(list_versions(driver, scanner).unwrap().is_empty());
+        wizard.solve_report.as_mut().unwrap().safety_passed = true;
+        wizard.save_and_activate(&target);
+        assert!(wizard.last_error.is_none());
+        assert!(std::path::Path::new(wizard.saved_override_path.as_ref().unwrap()).is_file());
+        wizard.save_and_activate(&target);
+        assert_eq!(list_versions(driver, scanner).unwrap().len(), 1);
+        for mode in [ScanMode::BlueLaserCrossLines, ScanMode::NirStructuredLight, ScanMode::NirBinned] {
+            assert_eq!(apply(&mut b, mode), factory);
+        }
+        assert_eq!(apply(&mut b, ScanMode::BlueLaser7Line).ir1_to_ir2, ov.ir1_to_ir2);
+        for label in ["BlueLaser7Line", "1032.5", "px", "mm", "-130", "-129", "CBR1"] {
+            assert!(b.state.device.factory_calibration_text.contains(label), "{label}");
+        }
+        select_version(driver, scanner, None).unwrap();
+        assert_eq!(apply(&mut b, ScanMode::BlueLaser7Line), factory);
+        assert!(!b.state.device.factory_calibration_text.contains("-129"));
+        b.update_discovery(vec![], true);
+        assert!(b.state.device.factory_calibration_text.is_empty());
+    }
+
+    #[test]
+    fn scanner_profile_switch_resets_settings_but_refresh_preserves_edits() {
+        let mut b = LiveScannerBackend::offline();
+        let mut dev = b.registry.discover_from_usb(&[raptor_without_cameras()]).remove(0);
+        dev.info.id = ScannerId("test:profile:a".into());
+        b.activate_discovered(dev.clone());
+        b.state.device.exposure_us = 1500;
+        b.state.device.auto_exposure = false;
+        b.state.device.white_led_level = 3;
+        b.state.device.color_mapping = true;
+        b.activate_discovered(dev.clone());
+        assert_eq!(b.state.device.exposure_us, 1500);
+        assert!(!b.state.device.auto_exposure);
+        dev.info.id = ScannerId("test:profile:b".into());
+        b.activate_discovered(dev);
+        assert!(b.state.device.auto_exposure);
+        assert_ne!(b.state.device.exposure_us, 1500);
+        assert_eq!(b.state.device.white_led_level, 0);
+        assert!(!b.state.device.color_mapping);
+    }
+
+    #[test]
+    fn scanner_profile_hotplug_replaces_device_at_same_count() {
+        let mut b = LiveScannerBackend::offline();
+        let mut found = b.registry.discover_from_usb(&[raptor_without_cameras()]);
+        b.update_discovery(found.clone(), false);
+        found[0].info.id = ScannerId("test:replacement".into());
+        let replacement = found[0].info.clone();
+        b.update_discovery(found, false);
+        assert_eq!(b.state.device.active_scanner_id.as_ref(), Some(&replacement.id));
+        assert_eq!(b.state.available_scanners, vec![replacement]);
+    }
+
+    #[test]
+    fn scanner_profile_reload_rejects_stale_and_armed_targets_without_activation() {
+        let mut b = LiveScannerBackend::offline();
+        let found = b.registry.discover_from_usb(&[raptor_without_cameras()]);
+        let id = found[0].info.id.clone();
+        b.update_discovery(found, false);
+        b.state.device.exposure_us = 1620;
+        let logs = b.state.logs.len();
+        let reload = |id| UiCommand::Capture(CaptureCmd::ReloadScannerProfile(id));
+        assert!(b.send(reload(ScannerId("stale".into()))).is_err());
+        assert_eq!(b.state.device.active_scanner_id.as_ref(), Some(&id));
+        b.state.device.session_state = ScanSessionState::Paused;
+        assert!(b.send(reload(id)).is_err());
+        assert_eq!(b.state.device.session_state, ScanSessionState::Paused);
+        assert_eq!(b.state.device.exposure_us, 1620);
+        assert_eq!(b.state.logs.len(), logs);
+    }
+
+    #[test]
+    fn scanner_profile_local_file_activation_and_reload() {
+        // Isolate real profile I/O without changing the environment of parallel tests.
+        let root = std::env::temp_dir().join(format!("backend-profiles-{}", std::process::id()));
+        if std::env::var_os("SCAN_BACKEND_PROFILE_CHILD").is_none() {
+            std::fs::create_dir(&root).unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env("SCAN_BACKEND_PROFILE_CHILD", &root)
+                .env("XDG_CONFIG_HOME", &root)
+                .env("HOME", &root)
+                .status().unwrap();
+            std::fs::remove_dir_all(root).unwrap();
+            assert!(status.success());
+            return;
+        }
+        let dir = std::env::var_os("SCAN_BACKEND_PROFILE_CHILD").unwrap();
+        assert_eq!(std::env::var_os("XDG_CONFIG_HOME").as_ref(), Some(&dir));
+        assert_eq!(std::env::var_os("HOME").as_ref(), Some(&dir));
+        let mut b = LiveScannerBackend::offline();
+        let found = b.registry.discover_from_usb(&[raptor_without_cameras()]);
+        let info = found[0].info.clone();
+        let mut profile = ScannerProfile::from_device(&b.state.device);
+        profile.mode = ScanMode::NirStructuredLight;
+        profile.auto_exposure = false;
+        profile.exposure_us = 1420;
+        profile.buttons.double_press_ms = 710;
+        profile.save(&info).unwrap();
+        b.update_discovery(found, false);
+        assert_eq!(b.state.device.scan_mode, profile.mode);
+        assert_eq!(b.state.device.exposure_us, 1420);
+        assert_eq!(b.state.device.button_config.double_press_ms, 710);
+        profile.exposure_us = 1830;
+        profile.save(&info).unwrap();
+        let logs = b.state.logs.len();
+        let reload = UiCommand::Capture(CaptureCmd::ReloadScannerProfile(info.id));
+        b.state.device.session_state = ScanSessionState::Paused;
+        assert!(b.send(reload.clone()).is_err());
+        assert_eq!(b.state.device.exposure_us, 1420);
+        b.state.device.session_state = ScanSessionState::Ready;
+        b.send(reload).unwrap();
+        assert_eq!(b.state.device.exposure_us, 1830);
+        assert_eq!(b.state.logs.len(), logs);
+        assert_eq!(b.state.device.session_state, ScanSessionState::Ready);
+        assert!(b.session.is_none() && !b.state.device.laser_enabled);
+
+        let mock_info = crate::MockScannerBackend::new().snapshot().available_scanners.remove(0);
+        profile.save(&mock_info).unwrap();
+        let mut mock = crate::MockScannerBackend::new();
+        assert_eq!(mock.snapshot().device.exposure_us, 1830);
+        profile.exposure_us = 1820;
+        profile.save(&mock_info).unwrap();
+        let reload = UiCommand::Capture(CaptureCmd::ReloadScannerProfile(mock_info.id));
+        assert!(b.send(reload.clone()).is_err());
+        assert_eq!(b.state.device.exposure_us, 1830);
+        mock.send(reload.clone()).unwrap();
+        assert_eq!(mock.snapshot().device.exposure_us, 1820);
+        mock.send(UiCommand::Capture(CaptureCmd::StartScan)).unwrap();
+        assert!(mock.send(reload).is_err());
     }
 
     #[test]

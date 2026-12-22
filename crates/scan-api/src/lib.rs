@@ -9,6 +9,7 @@ pub mod commands;
 pub mod memory;
 pub mod reconstruction;
 pub mod resolution;
+pub mod scanner_profile;
 pub mod types;
 
 pub use backend::{PreviewCamera, ScannerBackend};

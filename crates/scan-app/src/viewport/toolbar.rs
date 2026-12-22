@@ -6,6 +6,7 @@ use scan_api::{
 };
 
 use super::ViewportWidget;
+use crate::controls::{Action, hint};
 use crate::icons::Icon;
 use crate::theme::{ACCENT_CYAN, STATUS_RED, TEXT_MUTED};
 use crate::ui_kit::{format_count, glass_frame, icon_toggle_button};
@@ -187,7 +188,7 @@ impl ViewportWidget {
                                         false,
                                         ACCENT_CYAN,
                                     )
-                                    .on_hover_text("Undo last edit (Ctrl+Z)")
+                                    .on_hover_ui(|ui| { ui.label(hint(ui.ctx(), "Undo last edit", &[Action::Undo])); })
                                     .clicked()
                                     {
                                         commands.push(UiCommand::Scene(SceneCmd::Undo));
@@ -201,7 +202,7 @@ impl ViewportWidget {
                                         false,
                                         ACCENT_CYAN,
                                     )
-                                    .on_hover_text("Redo last edit (Ctrl+Shift+Z / Ctrl+Y)")
+                                    .on_hover_ui(|ui| { ui.label(hint(ui.ctx(), "Redo last edit", &[Action::Redo, Action::RedoAlt])); })
                                     .clicked()
                                     {
                                         commands.push(UiCommand::Scene(SceneCmd::Redo));
@@ -252,7 +253,7 @@ impl ViewportWidget {
                             }
                             ui.separator();
                             if icon_toggle_button(ui, Icon::Grid, "", self.show_grid, ACCENT_CYAN)
-                                .on_hover_text("Toggle Grid (G)")
+                                .on_hover_ui(|ui| { ui.label(hint(ui.ctx(), "Toggle Grid", &[Action::Grid])); })
                                 .clicked()
                             {
                                 self.show_grid = !self.show_grid;
@@ -287,9 +288,9 @@ impl ViewportWidget {
                                 "Free Cam"
                             };
                             let follow_tip = if self.follow_scan {
-                                "Attached to scanner camera — click or press C to detach (or orbit/pan/zoom)"
+                                "Attached to scanner camera — click to detach (or orbit/pan/zoom)"
                             } else {
-                                "Detached free camera — click or press C to attach to scanner camera"
+                                "Detached free camera — click to attach to scanner camera"
                             };
                             if icon_toggle_button(
                                 ui,
@@ -298,7 +299,7 @@ impl ViewportWidget {
                                 self.follow_scan,
                                 ACCENT_CYAN,
                             )
-                            .on_hover_text(follow_tip)
+                            .on_hover_ui(|ui| { ui.label(hint(ui.ctx(), follow_tip, &[Action::Follow])); })
                             .clicked()
                             {
                                 self.follow_scan = !self.follow_scan;
@@ -323,7 +324,7 @@ impl ViewportWidget {
                             }
                             ui.separator();
                             if icon_toggle_button(ui, Icon::Focus, "Fit", false, ACCENT_CYAN)
-                                .on_hover_text("Frame Active Node (F)")
+                                .on_hover_ui(|ui| { ui.label(hint(ui.ctx(), "Frame Active Node", &[Action::Fit])); })
                                 .clicked()
                                 && let Some(id) = snap.active_node
                             {
@@ -331,7 +332,7 @@ impl ViewportWidget {
                             }
                             if ui
                                 .small_button(RichText::new("Reset").size(11.0))
-                                .on_hover_text("Reset Camera (R)")
+                                .on_hover_ui(|ui| { ui.label(hint(ui.ctx(), "Reset Camera", &[Action::Reset])); })
                                 .clicked()
                             {
                                 self.reset_camera(snap);

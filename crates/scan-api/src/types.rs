@@ -356,6 +356,8 @@ pub struct DeviceStatus {
     pub live_voxels: Option<LiveVoxelPreview>,
     pub connected: bool,
     pub active_scanner_id: Option<ScannerId>,
+    /// Loaded mode, factory geometry and any applied CBR1 differences. Empty if unavailable.
+    pub factory_calibration_text: String,
     pub driver_id: String,
     pub product_name: String,
     pub firmware_version: String,
@@ -421,6 +423,7 @@ impl Default for DeviceStatus {
         Self {
             connected: false,
             active_scanner_id: None,
+            factory_calibration_text: String::new(),
             driver_id: "creality-raptor".into(),
             product_name: "CR-Scan Raptor".into(),
             firmware_version: "—".into(),

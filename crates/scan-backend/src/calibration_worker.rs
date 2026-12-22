@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use scan_api::{ScanMode, TrackingMode};
 use scan_cal::board::CalibrationBoard;
-use scan_cal::cal_store::{SavedCalibrationOverride, save_driver_override};
+use scan_cal::cal_store::{SavedCalibrationOverride, save_version};
 use scan_cal::calibrate_solve::{
     CalibrationPoseCapture, CalibrationSolveConfig, CalibrationSolveReport, PoseDotObservation,
     PoseLaserObservation, solve_cbr1_calibration,
@@ -205,6 +205,36 @@ pub struct CalibrationWizardSnapshot {
     pub saved_override_path: Option<String>,
 }
 
+impl CalibrationWizardSnapshot {
+    fn invalidate_solution(&mut self) {
+        self.solve_report = None;
+        self.saved_override_path = None;
+    }
+
+    pub(super) fn save_and_activate(&mut self, id: &scan_api::ScannerId) {
+        if self.saved_override_path.is_some() {
+            return; // A second queued click is not another calibration.
+        }
+        let Some(report) = self.solve_report.as_ref() else {
+            self.last_error = Some("Solve the current captures before saving".into());
+            return;
+        };
+        if !report.safety_passed || !report.gate_failures.is_empty() {
+            self.last_error = Some("Cannot activate calibration: safety gates did not pass".into());
+            return;
+        }
+        let ov = SavedCalibrationOverride::from_report(&self.driver_id, &self.board_serial, report, true);
+        match save_version(&id.0, &ov) {
+            Ok(path) => {
+                self.last_error = None;
+                self.status_message = format!("Saved & activated: {}", path.display());
+                self.saved_override_path = Some(path.display().to_string());
+            }
+            Err(e) => self.last_error = Some(e),
+        }
+    }
+}
+
 impl Default for CalibrationWizardSnapshot {
     fn default() -> Self {
         Self {
@@ -265,7 +295,7 @@ pub struct CalibrationWorker {
 
 impl CalibrationWorker {
     /// Start a live read-only CBR1 calibration session for `board`.
-    pub fn start(board: CalibrationBoard) -> Self {
+    pub fn start(board: CalibrationBoard, id: scan_api::ScannerId) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let stop_flag = Arc::new(AtomicBool::new(false));
         let mut init = CalibrationWizardSnapshot::default();
@@ -277,7 +307,7 @@ impl CalibrationWorker {
         let stop_clone = Arc::clone(&stop_flag);
         let handle = thread::Builder::new()
             .name("cbr1-calib-worker".into())
-            .spawn(move || worker_main(board, cmd_rx, snap_clone, stop_clone))
+            .spawn(move || worker_main(board, id, cmd_rx, snap_clone, stop_clone))
             .expect("failed to spawn cbr1-calib-worker");
 
         Self {
@@ -297,8 +327,8 @@ impl CalibrationWorker {
     }
 
     pub fn stop(&mut self) {
-        self.stop_flag.store(true, Ordering::Release);
         let _ = self.cmd_tx.send(CalibrationWorkerCmd::Stop);
+        self.stop_flag.store(true, Ordering::Release);
         if let Some(h) = self.handle.take() {
             let _ = h.join();
         }
@@ -468,24 +498,40 @@ fn capture_instant_genlocked_pose(
     Ok((capture, summary, laser_eval))
 }
 
+pub(super) fn wizard_target(
+    devices: Vec<scan_driver::DiscoveredScanner>,
+    id: &scan_api::ScannerId,
+) -> Result<scan_driver::DiscoveredScanner, String> {
+    let mut matching = devices.into_iter().filter(|d| d.info.id == *id);
+    let dev = matching.next().ok_or_else(|| format!("Scanner {id} disconnected"))?;
+    if matching.next().is_some() || dev.usb.serial.as_deref().is_none_or(|v| v.trim().is_empty())
+        || dev.usb.stable_id() != id.0 || (id.0.contains(":bus") && id.0.contains(":dev"))
+    {
+        return Err("CBR1 needs a unique scanner serial number".into());
+    }
+    if !dev.info.verified || dev.info.driver_id != "creality-raptor"
+        || !dev.info.capabilities.supported_modes.contains(&ScanMode::BlueLaser7Line)
+    {
+        return Err("CBR1 requires a verified 7-line Raptor".into());
+    }
+    Ok(dev)
+}
+
 fn worker_main(
     board: CalibrationBoard,
+    id: scan_api::ScannerId,
     cmd_rx: mpsc::Receiver<CalibrationWorkerCmd>,
     snapshot: Arc<Mutex<CalibrationWizardSnapshot>>,
     stop_flag: Arc<AtomicBool>,
 ) {
     let registry = ScannerRegistry::with_builtin_drivers();
-    let dev = match registry.discover_all().map(|v| v.into_iter().next()) {
-        Ok(Some(d)) => d,
-        Ok(None) => {
-            let mut s = snapshot.lock().unwrap();
-            s.last_error = Some("No supported 3D scanner detected on USB".into());
-            s.status_message = "Disconnected".into();
-            return;
-        }
+    let dev = match registry.discover_all().map_err(|e| format!("USB discovery failed: {e}"))
+        .and_then(|devices| wizard_target(devices, &id))
+    {
+        Ok(dev) => dev,
         Err(e) => {
             let mut s = snapshot.lock().unwrap();
-            s.last_error = Some(format!("USB discovery failed: {e}"));
+            s.last_error = Some(e);
             s.status_message = "Disconnected".into();
             return;
         }
@@ -517,7 +563,7 @@ fn worker_main(
         start_armed: false,
         ..Default::default()
     };
-    let mut session = match driver.start_session(&dev, cfg) {
+    let mut session = match driver.start_session_cancellable(&dev, cfg, Arc::clone(&stop_flag)) {
         Ok(s) => s,
         Err(e) => {
             let mut s = snapshot.lock().unwrap();
@@ -549,7 +595,6 @@ fn worker_main(
     let mut stability_acc = 0.0f32;
     let mut last_capture_at = Instant::now() - Duration::from_secs(2);
     let mut prev_centroid: Option<[f64; 2]> = None;
-    let mut last_solve_report: Option<CalibrationSolveReport> = None;
     let mut last_preview_time = Instant::now() - Duration::from_millis(100);
     let mut last_frame: Option<(u32, u32, Vec<u8>, Vec<u8>)> = None;
     let mut smooth_dist_mm: Option<f64> = None;
@@ -559,16 +604,16 @@ fn worker_main(
     // Per-dot visual hold-over cache for the live preview overlay only (never affects solver data).
     let mut preview_dot_hold: [Option<([f32; 3], u8)>; 38] = [None; 38];
 
-    while !stop_flag.load(Ordering::Acquire) {
+    // Once streaming, honor FIFO order: Stop must not overtake a queued Save.
+    // The atomic flag independently cancels driver startup and hardware I/O.
+    'stream: loop {
+        let stopping = stop_flag.load(Ordering::Acquire);
         // Process UI commands
         let mut do_capture_now = false;
         let mut do_quick_health = false;
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
-                CalibrationWorkerCmd::Stop => {
-                    stop_flag.store(true, Ordering::Release);
-                    break;
-                }
+                CalibrationWorkerCmd::Stop => break 'stream,
                 CalibrationWorkerCmd::SetExposureUs(us) => {
                     exposure_us = us.clamp(350, 9000);
                     let _ = session.set_exposure_us(exposure_us);
@@ -599,20 +644,17 @@ fn worker_main(
                         captured_data[idx] = None;
                         let mut s = snapshot.lock().unwrap();
                         s.captured_slots[idx] = None;
-                        s.solve_report = None;
-                        last_solve_report = None;
+                        s.invalidate_solution();
                     }
                 }
                 CalibrationWorkerCmd::ClearAllSlots => {
                     captured_data = Default::default();
                     active_slot = 0;
                     stability_acc = 0.0;
-                    last_solve_report = None;
                     let mut s = snapshot.lock().unwrap();
                     s.captured_slots = Default::default();
                     s.active_slot = 0;
-                    s.solve_report = None;
-                    s.saved_override_path = None;
+                    s.invalidate_solution();
                 }
                 CalibrationWorkerCmd::CaptureActiveSlotNow => {
                     do_capture_now = true;
@@ -627,6 +669,7 @@ fn worker_main(
                         .collect();
                     {
                         let mut s = snapshot.lock().unwrap();
+                        s.invalidate_solution();
                         s.solving = true;
                         s.last_error = None;
                         s.status_message = format!("Solving calibration over {} poses…", poses.len());
@@ -638,7 +681,6 @@ fn worker_main(
                     match solve_cbr1_calibration(&factory_cal, &board, &poses, &cfg) {
                         Ok(report) => {
                             let passed = report.safety_passed;
-                            last_solve_report = Some(report.clone());
                             let mut s = snapshot.lock().unwrap();
                             s.solving = false;
                             s.solve_report = Some(report);
@@ -657,34 +699,11 @@ fn worker_main(
                     }
                 }
                 CalibrationWorkerCmd::SaveAndActivateOverride => {
-                    if let Some(ref rep) = last_solve_report {
-                        if !rep.safety_passed {
-                            snapshot.lock().unwrap().last_error =
-                                Some("Cannot activate calibration: safety gates did not pass".into());
-                        } else {
-                            let ov = SavedCalibrationOverride::from_report(
-                                &dev.info.driver_id,
-                                &board.serial,
-                                rep,
-                                true,
-                            );
-                            match save_driver_override(&ov) {
-                                Ok(path) => {
-                                    let pstr = path.display().to_string();
-                                    let mut s = snapshot.lock().unwrap();
-                                    s.saved_override_path = Some(pstr.clone());
-                                    s.status_message = format!("Saved & activated: {pstr}");
-                                }
-                                Err(e) => {
-                                    snapshot.lock().unwrap().last_error = Some(e);
-                                }
-                            }
-                        }
-                    }
+                    snapshot.lock().unwrap().save_and_activate(&id);
                 }
             }
         }
-        if stop_flag.load(Ordering::Acquire) {
+        if stopping {
             break;
         }
 
@@ -749,9 +768,8 @@ fn worker_main(
                         s.captured_slots[done_slot] = Some(sum);
                         s.active_slot = active_slot;
                         s.stability_progress = 0.0;
-                        s.solve_report = None;
+                        s.invalidate_solution();
                         s.last_error = None;
-                        last_solve_report = None;
                         s.status_message = format!("Captured {}!", spec.label);
                     }
                     Err(e) => {
@@ -987,9 +1005,8 @@ fn worker_main(
                     s.captured_slots[target_slot] = Some(sum);
                     s.active_slot = active_slot;
                     s.stability_progress = 0.0;
-                    s.solve_report = None;
+                    s.invalidate_solution();
                     s.last_error = None;
-                    last_solve_report = None;
                     s.status_message = format!("✓ Captured {}!", spec.label);
                 }
                 Err(e) => {
