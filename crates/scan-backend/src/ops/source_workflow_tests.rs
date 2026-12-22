@@ -865,6 +865,63 @@ fn retained_goal_mesh_follows_repeated_rigid_alignment_and_cut() {
 }
 
 #[test]
+fn multiscan_alignment_is_atomic_when_last_scan_has_no_markers() {
+    let mut store = SceneStore::new();
+    let mut state = AppStateSnapshot::default();
+    let mut events = Vec::new();
+    let a = plane(&mut store, &mut state);
+    let b = plane(&mut store, &mut state);
+    let c = plane(&mut store, &mut state);
+    let markers = |dx: f32| {
+        [[0., 0., 0.], [35., 4., 2.], [12., 48., -5.], [62., 55., 18.]]
+            .into_iter()
+            .map(|[x, y, z]| scan_api::DetectedMarker {
+                position_mm: [x + dx, y, z],
+                image_uv: [0.; 2],
+                normal: [0., 0., 1.],
+                curvature: [0.; 3],
+                distance_mm: 300.,
+                diameter_mm: 6.,
+                visible: true,
+            })
+            .collect::<Vec<_>>()
+    };
+    Arc::make_mut(store.clouds.get_mut(&a).unwrap()).markers = markers(0.);
+    Arc::make_mut(store.clouds.get_mut(&b).unwrap()).markers = markers(40.);
+    state.scene.iter_mut().find(|n| n.id == b).unwrap().visible = false;
+    let before = store.clouds[&b].clone();
+    let align = || EditCmd::AlignScans {
+        sources: vec![a, b, c],
+        method: scan_api::AlignMethod::MarkerBased,
+    };
+    let error = handle_edit_cmd(&mut store, &mut state, &mut events, align()).unwrap_err();
+    assert!(error.contains(">= 3 markers"), "{error}");
+    assert!(
+        Arc::ptr_eq(&before, &store.clouds[&b]),
+        "partial alignment changed B"
+    );
+    assert!(!state.scene.iter().find(|n| n.id == b).unwrap().visible);
+    assert!(store.volume_poses.is_empty() && events.is_empty() && !state.can_undo);
+
+    Arc::make_mut(store.clouds.get_mut(&c).unwrap()).markers = markers(80.);
+    for duplicate in [a, b] {
+        let repeated = EditCmd::AlignScans {
+            sources: vec![a, b, duplicate],
+            method: scan_api::AlignMethod::MarkerBased,
+        };
+        assert!(handle_edit_cmd(&mut store, &mut state, &mut events, repeated).is_err());
+        assert!(Arc::ptr_eq(&before, &store.clouds[&b]));
+        assert!(store.volume_poses.is_empty() && events.is_empty() && !state.can_undo);
+    }
+    handle_edit_cmd(&mut store, &mut state, &mut events, align()).unwrap();
+    assert_ne!(before.positions, store.clouds[&b].positions);
+    assert!(store.volume_poses.contains_key(&c));
+    assert!(store.undo(&mut state, &mut events));
+    assert!(Arc::ptr_eq(&before, &store.clouds[&b]));
+    assert!(store.volume_poses.is_empty() && !state.can_undo);
+}
+
+#[test]
 fn merging_keeps_retained_quality_and_premerge_cuts() {
     let mut store = SceneStore::new();
     let mut state = AppStateSnapshot::default();

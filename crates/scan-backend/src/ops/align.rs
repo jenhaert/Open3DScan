@@ -120,10 +120,17 @@ pub(super) fn handle_align_cmd(
             let ref_id = sources[0];
             let (ref_pts, ref_nrms, ref_markers) = extract_cloud_for_align(store, ref_id)?;
             let ref_sub = subsample_pts_nrms(&ref_pts, &ref_nrms, 6000);
-            let mut aligned_count = 0usize;
+            // A failed command creates no undo entry. Solve every pose against
+            // the unchanged reference before publishing any scene changes.
+            let mut planned = Vec::with_capacity(sources.len() - 1);
+            let mut seen = std::collections::HashSet::from([ref_id]);
             let mut total_rms = 0.0f64;
 
             for &mov_id in &sources[1..] {
+                if !seen.insert(mov_id) {
+                    return Err("Select each scan only once for alignment".into());
+                }
+                store.require_editable_result(mov_id)?;
                 let (mov_pts, _mov_nrms, mov_markers) = extract_cloud_for_align(store, mov_id)?;
                 let mov_sub = subsample_pts(&mov_pts, 4000);
                 let icp_cfg = match method {
@@ -196,12 +203,17 @@ pub(super) fn handle_align_cmd(
                     AlignMethod::ManualThreePoint => unreachable!(),
                 };
 
-                apply_pose_to_node(store, state, events, mov_id, &res.pose)?;
+                planned.push((mov_id, res.pose));
+                total_rms += res.rms_mm;
+            }
+            // All targets are distinct, present and editable. Applying a pose
+            // changes neither node membership nor archive ownership.
+            let aligned_count = planned.len();
+            for (mov_id, pose) in planned {
+                apply_pose_to_node(store, state, events, mov_id, &pose)?;
                 if let Some(n) = state.scene.iter_mut().find(|n| n.id == mov_id) {
                     n.visible = true;
                 }
-                aligned_count += 1;
-                total_rms += res.rms_mm;
             }
             if let Some(n) = state.scene.iter_mut().find(|n| n.id == ref_id) {
                 n.visible = true;

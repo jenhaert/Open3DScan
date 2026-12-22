@@ -1,5 +1,8 @@
 # Retained TSDF reconstruction sources
 
+See the [non-destructive multi-scan and mesh history proposal](non-destructive-mesh-history.md)
+for the distinction between retained sources and a persistent, editable merge graph.
+
 ## Coordinate and ownership invariants
 
 - A scan-time TSDF remains in its original fusion coordinates. Alignment bakes the visible cloud into scene coordinates and composes a separate rigid `volume_poses` transform; it never reintegrates or moves the original voxels.
