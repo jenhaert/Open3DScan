@@ -218,6 +218,7 @@ pub struct LiveScannerBackend {
     /// object in the volume.
     last_marker_fit_weak: bool,
     is_armed_preview: bool,
+    stereo_after_us: i64,
     imu: ImuIntegrator,
     last_imu_ts_us: Option<u64>,
     ref_imu_rot: Option<[[f64; 3]; 3]>,
@@ -376,6 +377,7 @@ impl LiveScannerBackend {
             empty_laser_window: None,
             last_marker_fit_weak: false,
             is_armed_preview: false,
+            stereo_after_us: 0,
             imu: ImuIntegrator::default(),
             last_imu_ts_us: None,
             ref_imu_rot: None,
@@ -1028,6 +1030,16 @@ impl LiveScannerBackend {
     /// Arm the scanner in standby mode (`start_armed = true`): V4L2 preview and HID buttons
     /// come online in illuminated aiming preview; the physical button starts accumulation.
     fn arm_scanner(&mut self) -> Result<(), String> {
+        let result = self.try_arm_scanner();
+        // Calibration, cancellation and recording setup can all fail after HID release.
+        if result.is_err() && self.session.is_none() && self.idle_hid.is_none()
+            && !self.emitter_shutdown_unconfirmed && !self.idle_buttons_suspended {
+            self.open_idle_hid();
+        }
+        result
+    }
+
+    fn try_arm_scanner(&mut self) -> Result<(), String> {
         if self.idle_buttons_suspended {
             return Err("Finish calibration before accessing the scanner".into());
         }
@@ -1039,11 +1051,16 @@ impl LiveScannerBackend {
             return Err("The previous scan is still finishing its surface".into());
         }
         if self.session.is_some() {
+            let message = if self.state.device.waiting_for_stereo {
+                "Vorschau aktiv – warte auf ein neues IR1/IR2-Bildpaar."
+            } else {
+                "Scanner is ARMED — press the physical Start button on the scanner to scan"
+            };
             push_log(
                 &mut self.state,
                 &mut self.events,
                 LogLevel::Info,
-                "Scanner is ARMED — press the physical Start button on the scanner to scan",
+                message,
             );
             return Ok(());
         }
@@ -1123,7 +1140,6 @@ impl LiveScannerBackend {
         let sess = match driver.start_session_cancellable(&dev, cfg, cancelled) {
             Ok(sess) => sess,
             Err(e) => {
-                self.open_idle_hid();
                 return Err(format!("Arm scanner failed: {e}"));
             }
         };
@@ -1189,6 +1205,7 @@ impl LiveScannerBackend {
         self.ir1_tracks = BlobTrackSet::new();
         self.ir2_tracks = BlobTrackSet::new();
         self.is_armed_preview = true;
+        self.wait_for_stereo(monotonic_us());
         self.imu = ImuIntegrator::default();
         self.last_imu_ts_us = None;
         self.ref_imu_rot = None;
@@ -1267,7 +1284,7 @@ impl LiveScannerBackend {
             &mut self.state,
             &mut self.events,
             LogLevel::Info,
-            "Scanner ARMED — press the physical Start button on the scanner to begin scanning",
+            "Vorschau aktiv – warte auf ein neues IR1/IR2-Bildpaar.",
         );
         Ok(())
     }
@@ -1406,7 +1423,21 @@ impl LiveScannerBackend {
         Ok(())
     }
 
+    fn wait_for_stereo(&mut self, now_us: i64) {
+        self.stereo_after_us = now_us;
+        self.state.device.waiting_for_stereo = true;
+    }
+
+    fn confirm_stereo(&mut self, ir1_us: i64, ir2_us: i64) {
+        if self.state.device.waiting_for_stereo && ir1_us.min(ir2_us) >= self.stereo_after_us {
+            self.state.device.waiting_for_stereo = false;
+            push_log(&mut self.state, &mut self.events, LogLevel::Info,
+                "IR1/IR2 bereit – Scan kann gestartet werden.");
+        }
+    }
+
     fn clear_stream_preview_state(&mut self) {
+        self.state.device.waiting_for_stereo = false;
         self.memory_baseline = None;
         self.fixed_required_mib = 0;
         self.state.device.memory_blocked = self.state.device.volume_budget_mb == 0;
@@ -1449,6 +1480,11 @@ impl LiveScannerBackend {
             let Some(sess) = &self.session else {
                 return;
             };
+            if self.state.device.waiting_for_stereo {
+                push_log(&mut self.state, &mut self.events, LogLevel::Warn,
+                    "Start noch nicht möglich: IR1/IR2-Bildpaar fehlt. Nach Freigabe erneut drücken.");
+                return;
+            }
             if let Err(e) = sess.set_emitters_active(true) {
                 push_log(
                     &mut self.state,
@@ -1488,7 +1524,7 @@ impl LiveScannerBackend {
                 ScanMode::BlueLaser7Line | ScanMode::BlueLaserCrossLines
             );
             let mut resume_note = String::new();
-            if !armed_pose_fresh {
+            if !armed_pose_fresh && self.state.device.tracking_mode == TrackingMode::Marker {
                 resume_note = " — Position wird gesucht: Scanner ruhig auf die Marker richten (Ring pulsierend grün). Die Start-Taste pausiert jetzt — nicht drücken!".to_string();
             }
             push_log(
@@ -2853,6 +2889,7 @@ impl LiveScannerBackend {
         if timestamp_us < settle_until {
             return;
         }
+        let ir2_us = timestamp_us;
         if self.active_preview_camera() == PreviewCamera::Ir2 {
             self.ir2_preview = Some(downsample_gray_to_rgba(
                 &gray8,
@@ -2909,6 +2946,7 @@ impl LiveScannerBackend {
                     }
                 }
             }
+            self.confirm_stereo(timestamp_us, ir2_us);
             self.fps_frames += 1;
             self.process_ir1_frame(width, height, &gray8, timestamp_us, is_laser_frame);
         }
@@ -3006,6 +3044,7 @@ impl LiveScannerBackend {
                 self.attach_record_sink();
                 self.record_session_event(SessionPhase::Resume, SessionReason::Error);
                 self.capture_after_us = 0;
+                if !was_scanning { self.wait_for_stereo(monotonic_us()); }
                 push_log(
                     &mut self.state,
                     &mut self.events,
@@ -4659,6 +4698,8 @@ fn downsample_gray_to_rgba(
 }
 
 mod wrap;
+#[cfg(test)]
+mod markerless_replay;
 use wrap::detect_ir1_horizontal_wrap;
 
 fn downsample_rgb_to_rgba(
@@ -4767,6 +4808,9 @@ impl ScannerBackend for LiveScannerBackend {
                 push_log(&mut self.state, &mut self.events, LogLevel::Error, error);
             }
             if let Some(error) = health.fatal_error {
+                let error = if self.state.device.waiting_for_stereo && error.contains("camera frames for 3 seconds") {
+                    format!("Kein stabiles IR1/IR2-Bildpaar. Scanner nach dem Stop neu verbinden. {error}")
+                } else { error };
                 self.capture_failure = Some(error.clone());
                 if let Some(mut sess) = self.session.take() {
                     sess.stop();
@@ -4950,6 +4994,26 @@ mod capture_rc_tests {
         fn health(&self) -> scan_driver::SessionHealth { scan_driver::SessionHealth { fatal_error:self.disconnected.then(||"fake device disconnected".into()), ..Default::default() } }
         fn stop(&mut self) {}
     }
+    #[test]
+    fn stale_startup_pair_cannot_enable_scan_without_new_ir1() {
+        let mut b = LiveScannerBackend::offline();
+        b.session = Some(Box::new(FakeSession { sink: Default::default(), disconnected: false }));
+        b.state.device.session_state = ScanSessionState::Paused;
+        b.is_armed_preview = true;
+        b.wait_for_stereo(100_000);
+        b.confirm_stereo(99_999, 100_001);
+        b.toggle_physical_start_pause();
+        assert_eq!(b.state.device.session_state, ScanSessionState::Paused);
+        assert!(b.state.device.waiting_for_stereo);
+        b.confirm_stereo(120_000, 119_999);
+        assert!(!b.state.device.waiting_for_stereo);
+        b.toggle_physical_start_pause();
+        assert_eq!(b.state.device.session_state, ScanSessionState::Scanning);
+        b.wait_for_stereo(140_000);
+        b.clear_stream_preview_state();
+        assert!(!b.state.device.waiting_for_stereo);
+    }
+
     #[test]
     fn fatal_after_resume_supersedes_pending_pause_surface() {
         let mut b = LiveScannerBackend::offline();

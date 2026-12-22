@@ -60,6 +60,21 @@ fn mesh_stage_is_accessible_for_surviving_results_without_cloud() {
     ));
 }
 
+#[test]
+fn markerless_tracking_loss_renders_utf8_status() {
+    let ctx=egui::Context::default();
+    let mut snap=AppStateSnapshot::default();
+    snap.device.session_state=ScanSessionState::Scanning;
+    snap.device.tracking_mode=TrackingMode::Geometry;
+    snap.device.tracking_health=TrackingHealth::Lost;
+    let message="Tracking: Registrierung verloren (400 Punkte). Zur letzten erfassten Fläche zurückkehren.";
+    snap.logs.push(LogEntry{level:LogLevel::Warn,message:message.into()});
+    let creation=eframe::CreationContext::_new_kittest(ctx.clone());
+    let mut app=RaptorStudioApp::new(&creation,Box::new(SnapshotBackend(Arc::new(Mutex::new(snap)),Default::default())),WindowState::default(),None);
+    let text=app_frame(&mut app,&ctx);
+    assert!(text.contains(&format!("{}…",message.chars().take(72).collect::<String>())),"{text}");
+}
+
 fn app_frame(app: &mut RaptorStudioApp, ctx: &egui::Context) -> String {
     app_frame_events(app, ctx, vec![])
         .into_iter()

@@ -667,7 +667,7 @@ impl ScanPanel {
             let has_scans = !ctx.snap.scene.is_empty();
 
             if armed {
-                status_pill(ui, "ARMED — Press Start on Scanner", STATUS_YELLOW);
+                status_pill(ui, if dev.waiting_for_stereo { "Warte auf IR1 / IR2 …" } else { "ARMED — Press Start on Scanner" }, STATUS_YELLOW);
                 ui.add_space(5.0);
             } else if scanning {
                 status_pill(ui, "SCANNING — Press Button to Pause", STATUS_GREEN);
@@ -683,7 +683,7 @@ impl ScanPanel {
                 } else {
                     (
                         "Arm Scanner",
-                        "Starts camera preview & hardware buttons with laser OFF; press physical Start on Raptor to scan",
+                        "Starts illuminated aiming preview; wait for IR1/IR2 before pressing Start",
                     )
                 };
                 if primary_button(ui, label, ready && dev.connected)
@@ -702,7 +702,7 @@ impl ScanPanel {
                             ctx.commands.push(UiCommand::Capture(CaptureCmd::StopScan));
                         }
                     } else {
-                        if primary_button(&mut cols[0], "▶ Scan starten", armed).clicked() {
+                        if primary_button(&mut cols[0], "▶ Scan starten", armed && !dev.waiting_for_stereo).clicked() {
                             // Same semantics as the physical scanner Start button: begin
                             // scanning (armed) / resume (paused) without grabbing the scanner.
                             ctx.commands

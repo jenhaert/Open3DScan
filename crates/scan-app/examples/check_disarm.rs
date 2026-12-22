@@ -50,6 +50,7 @@ fn main() -> Result<(), String> {
         backend.send(UiCommand::Capture(CaptureCmd::StartScan))?;
         let arm = Instant::now();
         while backend.snapshot().device.session_state != ScanSessionState::Paused
+            || backend.snapshot().device.waiting_for_stereo
             || video_fds() == 0
         {
             if arm.elapsed() > Duration::from_secs(8) {

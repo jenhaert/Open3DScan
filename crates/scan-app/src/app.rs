@@ -652,10 +652,10 @@ impl eframe::App for RaptorStudioApp {
                         };
                         let (dot_r, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
                         ui.painter().circle_filled(dot_r.center(), 3.0, dot_col);
-                        let preview = if last.message.len() > 72 {
-                            format!("{}…", &last.message[..72])
-                        } else {
-                            last.message.clone()
+                        // Width is in characters, not UTF-8 bytes (e.g. „Fläche“).
+                        let preview = match last.message.char_indices().nth(72) {
+                            Some((end, _)) => format!("{}…", &last.message[..end]),
+                            None => last.message.clone(),
                         };
                         if ui
                             .add(
