@@ -41,6 +41,9 @@ use crate::ui_kit::{
 };
 use crate::viewport::ViewportWidget;
 use crate::window_state::WindowState;
+#[cfg(test)]
+#[path = "app_variant_tests.rs"]
+mod app_variant_tests;
 
 struct Toast {
     level: LogLevel,
@@ -141,6 +144,7 @@ impl RaptorStudioApp {
                     });
                 }
                 BackendEvent::ToastError(m) => {
+                    self.mesh_panel.backend_error(&m);
                     eprintln!("[ERROR] {m}");
                     self.toasts.push(Toast {
                         level: LogLevel::Error,
@@ -167,7 +171,8 @@ impl RaptorStudioApp {
     fn stage_enabled(stage: WorkflowStage, has_cloud: bool, has_mesh: bool, has_any: bool) -> bool {
         match stage {
             WorkflowStage::Scan => true,
-            WorkflowStage::Edit | WorkflowStage::Mesh => has_cloud,
+            WorkflowStage::Edit => has_cloud,
+            WorkflowStage::Mesh => has_cloud || has_mesh,
             WorkflowStage::Align => has_cloud || has_mesh,
             WorkflowStage::Texture => has_mesh,
             WorkflowStage::Metrology | WorkflowStage::Export => has_any,
@@ -177,10 +182,11 @@ impl RaptorStudioApp {
     fn stage_disabled_reason(stage: WorkflowStage) -> &'static str {
         match stage {
             WorkflowStage::Scan => "",
-            WorkflowStage::Edit | WorkflowStage::Align | WorkflowStage::Mesh => {
+            WorkflowStage::Edit | WorkflowStage::Align => {
                 "Requires at least one non-empty point cloud"
             }
             WorkflowStage::Texture => "Requires a generated mesh",
+            WorkflowStage::Mesh => "Requires a point cloud or a saved result mesh",
             WorkflowStage::Metrology | WorkflowStage::Export => "Requires at least one scene node",
         }
     }
@@ -419,6 +425,7 @@ impl eframe::App for RaptorStudioApp {
         self.backend.tick(dt);
         self.drain_events();
         let snap = self.backend.snapshot();
+        self.mesh_panel.sync_snapshot(&snap);
 
         let has_cloud = snap
             .scene
@@ -611,13 +618,16 @@ impl eframe::App for RaptorStudioApp {
                                 .strong()
                                 .color(ACCENT_CYAN),
                         );
-                        let frac = job.fraction.unwrap_or(0.5);
-                        ui.add(
-                            egui::ProgressBar::new(frac)
-                                .desired_width(140.0)
-                                .desired_height(13.0)
-                                .show_percentage(),
-                        );
+                        if let Some(frac) = job.fraction {
+                            ui.add(
+                                egui::ProgressBar::new(frac)
+                                    .desired_width(140.0)
+                                    .desired_height(13.0)
+                                    .show_percentage(),
+                            );
+                        } else {
+                            ui.spinner();
+                        }
                     } else if let Some(last) = snap.logs.last() {
                         let dot_col = match last.level {
                             LogLevel::Info => ACCENT_CYAN,
@@ -815,7 +825,13 @@ impl eframe::App for RaptorStudioApp {
         }
 
         for cmd in commands {
-            if let Err(err) = self.backend.send(cmd) {
+            let show = match &cmd {
+                UiCommand::Scene(SceneCmd::ShowArchivedVariant(request)) => Some(*request),
+                _ => None,
+            };
+            let result = self.backend.send(cmd);
+            self.mesh_panel.show_send_result(show, &result);
+            if let Err(err) = result {
                 eprintln!("[ERROR] {err}");
                 self.toasts.push(Toast {
                     level: LogLevel::Error,

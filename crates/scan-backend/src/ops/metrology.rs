@@ -69,6 +69,7 @@ pub fn handle_metrology_cmd(
             }
         }
         MetrologyCmd::DatumAlign321 { target } => {
+            store.require_editable_result(target)?;
             let pose =
                 metrology::datum_align_321([0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 0.0])
                     .ok_or_else(|| "3-2-1 datum frame degenerate".to_string())?;
@@ -83,6 +84,7 @@ pub fn handle_metrology_cmd(
             );
         }
         MetrologyCmd::ComputeDeviationMap { scan, reference: _ } => {
+            store.require_editable_result(scan)?;
             let pts64 = collect_node_points64(store, scan)
                 .ok_or_else(|| "Scan node has no geometry".to_string())?;
             let (devs, stats) =

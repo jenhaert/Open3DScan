@@ -1,17 +1,31 @@
-//! Meshing & Surface Repair inspector: TSDF/Poisson reconstruction with fixed/adaptive
-//! resolution modes and presets, hole filling, Taubin smoothing, and QEM decimation.
+//! Meshing & Surface Repair inspector — TSDF-first, goal-directed.
+//!
+//! Primary control is an interactive radar diagram over eight target axes
+//! (Kantenschärfe, Flächenglättung, Gratunterdrückung, Detailerhalt,
+//! Maß-/Formtreue, Rundungen, Konturschließung, Vereinfachung). The goals derive
+//! the concrete algorithm recipe (extraction method, quality-adaptive smoothing,
+//! burr suppression, edge sharpening, hole filling, decimation). Reconstruction
+//! runs directly on the retained scan-time TSDF volume, including an edit mask
+//! for deleted point cloud regions, and produces a colored deviation analysis
+//! against the original scan surface. The previous technical controls live on
+//! unchanged in the collapsible expert mode.
 
-use egui::RichText;
-use scan_api::resolution::{
-    MAX_VOXEL_MM, MIN_VOXEL_MM, ResolutionMode, ResolutionPreset, normalize_voxel_mm,
+use egui::{Color32, Pos2, RichText, Sense, Stroke, Vec2};
+
+use scan_api::resolution::{normalize_voxel_mm, ResolutionMode, MAX_VOXEL_MM, MIN_VOXEL_MM};
+use scan_api::{
+    DecimateParams, HoleFillParams, MeshCmd, MeshGoals, MeshOutputTopology, MeshParams,
+    ReconstructionMethod, SceneNodeKind, UiCommand,
 };
-use scan_api::{DecimateParams, HoleFillParams, MeshCmd, MeshParams, SceneNodeKind, UiCommand};
 
 use super::PanelCtx;
-use crate::theme::TEXT_MUTED;
+pub(crate) mod variants;
+use crate::theme::{
+    ACCENT_CYAN, BORDER_SUBTLE, STATUS_GREEN, STATUS_RED, STATUS_YELLOW, TEXT_MUTED, TEXT_SECONDARY,
+};
 use crate::ui_kit::{
-    card, format_count, labeled_slider, secondary_button, section_title, segmented_pills,
-    target_badge,
+    card, collapsible_card, format_count, labeled_slider, metric_tile_colored, primary_button,
+    secondary_button, section_title, segmented_pills, target_badge,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,17 +38,36 @@ enum SmoothPreset {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GoalPreset {
+    Metrology,
+    Balanced,
+    Organic,
+    Preview,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ResolutionModeTag {
     Fixed,
     Adaptive,
 }
 
 pub struct MeshPanel {
-    /// Shared TSDF resolution mode (mirrors `AppStateSnapshot::mesh_resolution`).
+    #[cfg(feature = "experimental-t14")]
+    measured_dialog: super::file_dialog::AsyncFileDialog<(u64, ResolutionMode)>,
+    variants: variants::SavedVariants,
+    analysis_reference: Option<scan_api::SceneNodeId>,
+    reference_epoch: Option<u64>,
+    goals: MeshGoals,
+    preset: GoalPreset,
+    topology: MeshOutputTopology,
+    method: ReconstructionMethod,
+    /// Shared TSDF resolution mode (mirrors `AppStateSnapshot::mesh_resolution`,
+    /// routed through `scan_api::resolution`).
     resolution_mode: ResolutionMode,
     /// Last `mesh_resolution` seen in a snapshot; lets externally applied changes
-    /// (e.g. scan-preset apply) sync into this panel without fighting local edits.
+    /// (project load) override the local selector.
     last_seen_snap_resolution: Option<ResolutionMode>,
+    // --- Expert mode (previous technical controls) ---
     watertight: bool,
     poisson_depth: u32,
     max_hole_perimeter_mm: f32,
@@ -49,6 +82,15 @@ pub struct MeshPanel {
 impl Default for MeshPanel {
     fn default() -> Self {
         Self {
+            #[cfg(feature = "experimental-t14")]
+            measured_dialog: Default::default(),
+            variants: variants::SavedVariants::default(),
+            analysis_reference: None,
+            reference_epoch: None,
+            goals: MeshGoals::default(),
+            preset: GoalPreset::Balanced,
+            topology: MeshOutputTopology::Triangles,
+            method: ReconstructionMethod::SurfaceNets,
             resolution_mode: ResolutionMode::Fixed { voxel_mm: 0.5 },
             last_seen_snap_resolution: None,
             watertight: true,
@@ -64,43 +106,303 @@ impl Default for MeshPanel {
     }
 }
 
+/// Keep the numeric field editable for exact sub-millimetre sizes.
+fn voxel_size_input(ui: &mut egui::Ui, label: &str, value: &mut f32) -> bool {
+    ui.horizontal_wrapped(|ui| {
+        ui.label(label);
+        ui.spacing_mut().slider_width = 100.0;
+        ui.add(egui::Slider::new(value, MIN_VOXEL_MM..=MAX_VOXEL_MM)
+            .suffix(" mm").fixed_decimals(3)).changed()
+    }).inner
+}
+
+/// Interactive eight-axis goal radar with draggable handles.
+fn goal_radar(ui: &mut egui::Ui, goals: &mut MeshGoals) {
+    let size = Vec2::new(ui.available_width(), 224.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
+    let painter = ui.painter_at(rect);
+    let center = Pos2::new(rect.center().x, rect.center().y + 4.0);
+    let radius = (rect.height() * 0.5 - 30.0).max(40.0);
+    let accent_dim =
+        Color32::from_rgba_unmultiplied(ACCENT_CYAN.r(), ACCENT_CYAN.g(), ACCENT_CYAN.b(), 36);
+
+    let axis_dir = |k: usize| -> Vec2 {
+        let a = -std::f32::consts::FRAC_PI_2 + k as f32 * (std::f32::consts::TAU / 8.0);
+        Vec2::new(a.cos(), a.sin())
+    };
+    let point_at =
+        |k: usize, v: f32| -> Pos2 { center + axis_dir(k) * (radius * (0.10 + 0.90 * v)) };
+
+    // Guide rings at 25/50/75/100 %.
+    for &f in &[0.25_f32, 0.5, 0.75, 1.0] {
+        let pts: Vec<Pos2> = (0..8)
+            .map(|k| center + axis_dir(k) * (radius * f))
+            .collect();
+        painter.add(egui::Shape::convex_polygon(
+            pts,
+            Color32::TRANSPARENT,
+            Stroke::new(1.0, BORDER_SUBTLE),
+        ));
+    }
+    // Spokes + axis labels.
+    for k in 0..8 {
+        painter.line_segment(
+            [center, center + axis_dir(k) * radius],
+            Stroke::new(1.0, BORDER_SUBTLE),
+        );
+        let lp = center + axis_dir(k) * (radius + 15.0);
+        painter.text(
+            lp,
+            egui::Align2::CENTER_CENTER,
+            MeshGoals::axis_short(k),
+            egui::FontId::proportional(10.5),
+            TEXT_SECONDARY,
+        );
+    }
+
+    // Value polygon + draggable handles.
+    let pts: Vec<Pos2> = (0..8).map(|k| point_at(k, goals.get(k))).collect();
+    painter.add(egui::Shape::convex_polygon(
+        pts.clone(),
+        accent_dim,
+        Stroke::new(1.6, ACCENT_CYAN),
+    ));
+    for hp in &pts {
+        painter.circle_filled(*hp, 3.6, Color32::WHITE);
+        painter.circle_stroke(*hp, 3.6, Stroke::new(1.2, ACCENT_CYAN));
+    }
+
+    // Drag: assign the pointer's radial value to the nearest axis.
+    if let Some(p) = resp.interact_pointer_pos()
+        && resp.dragged()
+    {
+        let d = p - center;
+        let ang = d.angle();
+        let mut best_k = 0usize;
+        let mut best_diff = f32::MAX;
+        for k in 0..8 {
+            let a = -std::f32::consts::FRAC_PI_2 + k as f32 * (std::f32::consts::TAU / 8.0);
+            let mut diff = (ang - a).abs();
+            if diff > std::f32::consts::PI {
+                diff = std::f32::consts::TAU - diff;
+            }
+            if diff < best_diff {
+                best_diff = diff;
+                best_k = k;
+            }
+        }
+        let v = ((d.length() / radius) - 0.10) / 0.90;
+        goals.set(best_k, v);
+    }
+    resp.on_hover_cursor(egui::CursorIcon::Crosshair)
+        .on_hover_text("Zielprofil ziehen: Regler zur gewünschten Achse ziehen");
+}
+
+fn dev_color(mm: f32) -> Color32 {
+    let a = mm.abs();
+    if a < 0.05 {
+        STATUS_GREEN
+    } else if a < 0.15 {
+        STATUS_YELLOW
+    } else {
+        STATUS_RED
+    }
+}
+
+fn source_cloud(snap: &scan_api::AppStateSnapshot) -> Option<&scan_api::SceneNode> {
+    snap.active_node.and_then(|id| {
+        snap.scene
+            .iter()
+            .find(|n| n.id == id && n.kind == SceneNodeKind::PointCloud)
+    })
+}
+
 impl MeshPanel {
-    fn set_resolution_mode(
-        &mut self,
-        ctx: &mut PanelCtx<'_>,
-        mode: ResolutionMode,
-    ) {
-        self.resolution_mode = mode;
-        ctx.commands
-            .push(UiCommand::Mesh(MeshCmd::SetResolution { mode }));
+    /// Called after every application snapshot, including while this panel is hidden.
+    pub fn sync_snapshot(&mut self, snap: &scan_api::AppStateSnapshot) {
+        self.variants.sync_snapshot(snap);
+        if self.reference_epoch != Some(snap.project_epoch)
+            || self.last_seen_snap_resolution != Some(snap.mesh_resolution)
+        {
+            self.resolution_mode = snap.mesh_resolution;
+            self.last_seen_snap_resolution = Some(snap.mesh_resolution);
+        }
+        if self.reference_epoch.is_some_and(|epoch| epoch != snap.project_epoch)
+            || self.analysis_reference.is_some_and(|id| !snap.scene.iter().any(|n| n.id == id && n.kind == SceneNodeKind::PointCloud)) {
+            self.analysis_reference = None;
+        }
+        self.reference_epoch = Some(snap.project_epoch);
+    }
+
+    pub fn backend_error(&mut self, message: &str) {
+        self.variants.fail_pending(message);
+    }
+
+    pub fn show_send_result(&mut self, request: Option<scan_api::ArchivedVariantShow>, result: &Result<(), String>) {
+        self.variants.send_result(request, result);
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, ctx: &mut PanelCtx<'_>) {
-        // Adopt externally applied resolution changes (scan-preset apply, project load)
-        // once per snapshot change; local edits flow through commands and match anyway.
-        if self.last_seen_snap_resolution != Some(ctx.snap.mesh_resolution) {
-            if self.last_seen_snap_resolution.is_some()
-                && ctx.snap.mesh_resolution != self.resolution_mode
-            {
-                self.resolution_mode = ctx.snap.mesh_resolution;
-            }
-            self.last_seen_snap_resolution = Some(ctx.snap.mesh_resolution);
+        self.sync_snapshot(ctx.snap);
+        #[cfg(feature = "experimental-t14")]
+        if let Some(result) = self.measured_dialog.poll(ui.ctx())
+            && let Some(raw) = result.path
+            && result.payload.0 == ctx.snap.project_epoch
+        {
+            ctx.commands.push(UiCommand::Mesh(MeshCmd::ReconstructMeasured {
+                derived: raw.with_extension("raptor-derv"), raw,
+                project_epoch: result.payload.0, mode: result.payload.1,
+            }));
         }
-        let active_cloud = ctx
-            .snap
-            .active_node
-            .and_then(|id| {
-                ctx.snap
-                    .scene
-                    .iter()
-                    .find(|n| n.id == id && n.kind == SceneNodeKind::PointCloud)
-            })
-            .or_else(|| {
-                ctx.snap
-                    .scene
-                    .iter()
-                    .find(|n| n.kind == SceneNodeKind::PointCloud)
+        self.variants.ui(ui, ctx.snap, ctx.commands);
+        if let Some(job) = &ctx.snap.active_job {
+            ui.label(&job.label);
+            ui.disable();
+        }
+        card(ui, |ui| {
+            section_title(ui, "Voxelauflösung");
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Auflösung").size(10.5).color(TEXT_MUTED));
+                let mode_tag = match self.resolution_mode {
+                    ResolutionMode::Fixed { .. } => ResolutionModeTag::Fixed,
+                    ResolutionMode::Adaptive { .. } => ResolutionModeTag::Adaptive,
+                };
+                if let Some(tag) = segmented_pills(
+                    ui,
+                    mode_tag,
+                    &[
+                        (ResolutionModeTag::Fixed, "Fix"),
+                        (ResolutionModeTag::Adaptive, "Adaptiv"),
+                    ],
+                ) {
+                    let new_mode = match tag {
+                        ResolutionModeTag::Fixed => {
+                            let voxel_mm = match self.resolution_mode {
+                                ResolutionMode::Fixed { voxel_mm } => voxel_mm,
+                                ResolutionMode::Adaptive { min_mm, .. } => min_mm,
+                            };
+                            ResolutionMode::Fixed { voxel_mm }
+                        }
+                        ResolutionModeTag::Adaptive => match self.resolution_mode {
+                            ResolutionMode::Fixed { voxel_mm } => {
+                                let max_mm = voxel_mm.max(2.0 * MIN_VOXEL_MM);
+                                ResolutionMode::Adaptive {
+                                    min_mm: (max_mm * 0.5).min(scan_api::resolution::ADAPTIVE_DEFAULT_MIN_MM), max_mm,
+                                }
+                            },
+                            ResolutionMode::Adaptive { min_mm, max_mm } => {
+                                ResolutionMode::Adaptive { min_mm, max_mm }
+                            }
+                        },
+                    };
+                    self.resolution_mode = new_mode;
+                    ctx.commands.push(UiCommand::Mesh(MeshCmd::SetResolution { mode: new_mode }));
+                }
             });
+            match self.resolution_mode {
+                ResolutionMode::Fixed { voxel_mm } => {
+                    let mut requested = voxel_mm;
+                    if voxel_size_input(ui, "Voxelgröße", &mut requested) {
+                        let norm = normalize_voxel_mm(requested);
+                        self.resolution_mode = ResolutionMode::Fixed {
+                            voxel_mm: norm.effective_mm,
+                        };
+                        ctx.commands.push(UiCommand::Mesh(MeshCmd::SetResolution {
+                                mode: self.resolution_mode,
+                            }));
+                    }
+                    let norm = normalize_voxel_mm(voxel_mm);
+                    if norm.clamped {
+                        ui.label(
+                            RichText::new(format!(
+                                "→ effektiv {:.2} mm (angefordert {:.2} mm außerhalb der Domain)",
+                                norm.effective_mm, norm.requested_mm
+                            ))
+                            .size(9.5)
+                            .color(STATUS_YELLOW),
+                        );
+                    } else if norm.experimental {
+                        ui.label(
+                            RichText::new("experimentelle Feinauflösung (<0.10 mm) — auf Raptor-Daten noch nicht validiert")
+                                .size(9.5)
+                                .color(STATUS_YELLOW),
+                        );
+                    }
+                }
+                ResolutionMode::Adaptive { min_mm, max_mm } => {
+                    #[cfg(feature = "experimental-t14")]
+                    {
+                        let (mut lo, mut hi) = (min_mm, max_mm);
+                        let changed_lo = voxel_size_input(ui, "Minimum", &mut lo);
+                        let changed_hi = voxel_size_input(ui, "Maximum", &mut hi);
+                        if changed_lo || changed_hi {
+                            if changed_lo { hi = hi.max(lo); } else { lo = lo.min(hi); }
+                            self.resolution_mode = ResolutionMode::Adaptive { min_mm: lo, max_mm: hi };
+                            ctx.commands.push(UiCommand::Mesh(MeshCmd::SetResolution { mode: self.resolution_mode }));
+                        }
+                        if let ResolutionMode::Adaptive { min_mm, max_mm } = self.resolution_mode
+                            && let Ok((fine, coarse)) = (scan_api::AdaptiveRange { min_mm, max_mm }).two_level_mm()
+                        {
+                            ui.label(format!("Zellstufen: fein {fine:.3} mm · grob {coarse:.3} mm"));
+                        }
+                        ui.label("Adaptiv gilt nur für die qualitätsgewichtete Wiederrekonstruktion unten.");
+                    }
+                    #[cfg(not(feature = "experimental-t14"))]
+                    ui.label(
+                        RichText::new(format!(
+                            "Adaptiv {:.2}–{:.2} mm — Schnittstelle bereit, adaptive Fusion folgt (Stage 3)",
+                            min_mm, max_mm
+                        ))
+                        .size(9.5)
+                        .color(TEXT_MUTED),
+                    );
+                }
+            }
+
+        });
+        #[cfg(feature = "experimental-t14")]
+        card(ui, |ui| {
+            section_title(ui, "Qualitätsgewichtete Wiederrekonstruktion (experimentell)");
+            use crate::interaction::VoxelDisplay;
+            ui.label("Voxel im 3D-View");
+            if let Some(display) = segmented_pills(ui, ctx.interaction.voxel_display, &[
+                (VoxelDisplay::Off, "Aus"),
+                (VoxelDisplay::Reference, "Größenvorschau"),
+                (VoxelDisplay::Reconstructed, "Ergebniszellen"),
+            ]) {
+                ctx.interaction.voxel_display = display;
+            }
+            match ctx.interaction.voxel_display {
+                VoxelDisplay::Off => {},
+                VoxelDisplay::Live => { ui.label("Live-Diagnose aktiv · Scan → Live Fusion"); },
+                VoxelDisplay::Reference => { ui.label("Maßstäbliche Vergleichswürfel aus den Einstellungen, keine rekonstruierten Zellen."); },
+                VoxelDisplay::Reconstructed => { ui.label("Stichprobe der tatsächlichen Zellen des zuletzt berechneten, ausgewählten Netzes. Grob: Gold, fein: Türkis."); },
+            }
+            if secondary_button(ui, "Voxel-Detailzoom", ctx.interaction.voxel_display != VoxelDisplay::Off).clicked() {
+                ctx.interaction.focus_voxels = true;
+            }
+            ui.label("Wähle die Raw-Datei. Der gleichnamige Derived-Sidecar muss gültige Posen, Normalen und Messunsicherheiten enthalten.");
+            let mode = self.resolution_mode;
+            let valid = match mode {
+                ResolutionMode::Fixed { voxel_mm } => (MIN_VOXEL_MM..=MAX_VOXEL_MM).contains(&voxel_mm),
+                ResolutionMode::Adaptive { min_mm, max_mm } => {
+                    if (scan_api::AdaptiveRange { min_mm, max_mm }).two_level_mm().is_err() {
+                        ui.label("Für zwei Auflösungsstufen muss das Maximum mindestens doppelt so groß sein wie das Minimum.");
+                        false
+                    } else { true }
+                }
+            };
+            if primary_button(ui, "Raw/Derived rekonstruieren", valid && !self.measured_dialog.is_open()).clicked() {
+                self.measured_dialog.pick_open("Raw-Aufnahme öffnen", "", "raptor-raw", "Raptor Raw", (ctx.snap.project_epoch, mode));
+            }
+        });
+
+        ui.add_space(8.0);
+        super::cloud_selector(ui, ctx, "mesh_source_cloud");
+        let active_cloud = source_cloud(ctx.snap);
+        if active_cloud.is_none() {
+            ui.label("Bitte die Quell-Punktwolke ausdrücklich wählen. Die Quelle eines ausgewählten Meshes wird nicht geraten.");
+        }
 
         let active_mesh = ctx
             .snap
@@ -111,311 +413,508 @@ impl MeshPanel {
                     .iter()
                     .find(|n| n.id == id && n.kind == SceneNodeKind::Mesh)
             })
-            .or_else(|| {
-                ctx.snap
-                    .scene
-                    .iter()
-                    .find(|n| n.kind == SceneNodeKind::Mesh)
-            });
+            .filter(|mesh| !ctx.snap.archived_variants.iter().any(|v| v.result_node == mesh.id));
+        if ctx.snap.active_node.is_some_and(|id| ctx.snap.archived_variants.iter().any(|v| v.result_node == id)) {
+            ui.label("Archiviertes Ergebnis: In-place-Änderungen und Neuanalyse gesperrt. Quell-Punktwolke ausdrücklich wählen und mit geändertem Entwurf eine neue Variante rekonstruieren; kein Kopierbefehl verfügbar.");
+        }
 
-        target_badge(ui, "Source Cloud", active_cloud.map(|n| n.name.as_str()));
+        target_badge(ui, "Source Scan", active_cloud.map(|n| n.name.as_str()));
         ui.add_space(8.0);
 
-        // Card 1: Surface Reconstruction
+        // ---------------------------------------------------------------
+        // Card 1: Goal profile (primary control).
+        // ---------------------------------------------------------------
         card(ui, |ui| {
-            section_title(ui, "Surface Reconstruction");
-            ui.add_space(3.0);
-
-            // Resolution mode: Fixed vs Adaptive (adaptive fusion not yet implemented).
-            let mut mode_tag = match self.resolution_mode {
-                ResolutionMode::Fixed { .. } => ResolutionModeTag::Fixed,
-                ResolutionMode::Adaptive { .. } => ResolutionModeTag::Adaptive,
-            };
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Mode").size(10.5).color(TEXT_MUTED));
-                if let Some(tag) = segmented_pills(
-                    ui,
-                    mode_tag,
-                    &[
-                        (ResolutionModeTag::Fixed, "Fixed"),
-                        (ResolutionModeTag::Adaptive, "Adaptive"),
-                    ],
-                ) {
-                    mode_tag = tag;
-                    let new_mode = match tag {
-                        ResolutionModeTag::Fixed => {
-                            let voxel_mm = match self.resolution_mode {
-                                ResolutionMode::Fixed { voxel_mm } => voxel_mm,
-                                ResolutionMode::Adaptive { min_mm, .. } => min_mm,
-                            };
-                            ResolutionMode::Fixed { voxel_mm }
-                        }
-                        ResolutionModeTag::Adaptive => match self.resolution_mode {
-                            ResolutionMode::Adaptive { min_mm, max_mm } => {
-                                ResolutionMode::Adaptive { min_mm, max_mm }
-                            }
-                            ResolutionMode::Fixed { voxel_mm } => ResolutionMode::Adaptive {
-                                min_mm: voxel_mm.min(scan_api::resolution::ADAPTIVE_DEFAULT_MIN_MM),
-                                max_mm: voxel_mm.max(scan_api::resolution::ADAPTIVE_DEFAULT_MAX_MM),
-                            },
-                        },
-                    };
-                    self.set_resolution_mode(ctx, new_mode);
-                }
-            });
-            ui.add_space(2.0);
-
-            let mut mode = self.resolution_mode;
-            match mode {
-                ResolutionMode::Fixed { mut voxel_mm } => {
-                    if labeled_slider(
-                        ui,
-                        "Voxel Resolution",
-                        &mut voxel_mm,
-                        MIN_VOXEL_MM..=MAX_VOXEL_MM,
-                        |v| format!("{v:.2} mm"),
-                    ) {
-                        mode = ResolutionMode::Fixed { voxel_mm };
-                        self.set_resolution_mode(ctx, mode);
-                    }
-                    let n = normalize_voxel_mm(voxel_mm);
-                    if n.experimental {
-                        ui.label(
-                            RichText::new(format!(
-                                "⚠ {:.2} mm is experimental: benefit/performance not yet validated",
-                                n.effective_mm
-                            ))
-                            .size(10.2)
-                            .color(TEXT_MUTED),
-                        );
-                    }
-                }
-                ResolutionMode::Adaptive {
-                    mut min_mm,
-                    mut max_mm,
-                } => {
-                    ui.add_space(2.0);
-                    let changed = labeled_slider(
-                        ui,
-                        "Adaptive Min Voxel",
-                        &mut min_mm,
-                        MIN_VOXEL_MM..=MAX_VOXEL_MM,
-                        |v| format!("{v:.2} mm"),
-                    ) || labeled_slider(
-                        ui,
-                        "Adaptive Max Voxel",
-                        &mut max_mm,
-                        MIN_VOXEL_MM..=MAX_VOXEL_MM,
-                        |v| format!("{v:.2} mm"),
-                    );
-                    if changed {
-                        mode = ResolutionMode::Adaptive { min_mm, max_mm };
-                        self.set_resolution_mode(ctx, mode);
-                    }
-                    let range = scan_api::resolution::AdaptiveRange { min_mm, max_mm };
-                    match range.validate() {
-                        Ok(()) => ui.label(
-                            RichText::new("adaptive fusion: not implemented yet — bounds stored only")
-                                .size(10.2)
-                                .color(TEXT_MUTED),
-                        ),
-                        Err(msg) => ui.label(
-                            RichText::new(format!("⚠ {msg}"))
-                                .size(10.2)
-                                .color(egui::Color32::from_rgb(230, 120, 80)),
-                        ),
-                    };
-                }
+            section_title(ui, "Zielprofil (interaktiv)");
+            ui.add_space(4.0);
+            let presets = [
+                (GoalPreset::Metrology, "Metrologie"),
+                (GoalPreset::Balanced, "Ausgewogen"),
+                (GoalPreset::Organic, "Organisch"),
+                (GoalPreset::Preview, "Vorschau"),
+            ];
+            if let Some(p) = segmented_pills(ui, self.preset, &presets) {
+                self.preset = p;
+                self.goals = match p {
+                    GoalPreset::Metrology => MeshGoals::METROLOGY,
+                    GoalPreset::Balanced => MeshGoals::BALANCED,
+                    GoalPreset::Organic => MeshGoals::ORGANIC,
+                    GoalPreset::Preview => MeshGoals::PREVIEW,
+                };
             }
+            ui.add_space(2.0);
+            goal_radar(ui, &mut self.goals);
 
-            ui.add_space(4.0);
+            // Method / topology override pills (recipe proposes, user decides).
+            ui.add_space(2.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Presets").size(10.5).color(TEXT_MUTED));
-                for (preset, label) in ResolutionPreset::ALL {
-                    let short = match preset {
-                        ResolutionPreset::MaximumPrecision => "Max Prec",
-                        ResolutionPreset::HighDetail => "High Detail",
-                        ResolutionPreset::Standard => "Std",
-                        ResolutionPreset::Fast => "Fast",
-                        ResolutionPreset::LargeObjects => "Large",
-                    };
-                    let r = preset.range();
-                    if ui
-                        .small_button(RichText::new(short).monospace().size(10.5))
-                        .on_hover_text(format!(
-                            "{label}: {min:.2}–{max:.2} mm",
-                            min = r.min_mm,
-                            max = r.max_mm
-                        ))
-                        .clicked()
-                    {
-                        let new_mode = match self.resolution_mode {
-                            // Fixed uses the precise end of the preset band.
-                            ResolutionMode::Fixed { .. } => {
-                                ResolutionMode::Fixed { voxel_mm: r.min_mm }
-                            }
-                            ResolutionMode::Adaptive { .. } => {
-                                ResolutionMode::Adaptive {
-                                    min_mm: r.min_mm,
-                                    max_mm: r.max_mm,
-                                }
-                            }
-                        };
-                        self.set_resolution_mode(ctx, new_mode);
-                    }
+                ui.label(RichText::new("Verfahren").size(10.5).color(TEXT_MUTED));
+                let methods = [
+                    (ReconstructionMethod::SurfaceNets, "Surface Nets"),
+                    (ReconstructionMethod::DualContouring, "Dual Contouring"),
+                ];
+                if let Some(m) = segmented_pills(ui, self.method, &methods) {
+                    self.method = m;
                 }
             });
-            ui.add_space(4.0);
-            let octree_range = 6..=11;
-            labeled_slider(ui, "Octree Depth", &mut self.poisson_depth, octree_range, |v| {
-                format!("{v}")
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Netz").size(10.5).color(TEXT_MUTED));
+                let topos = [
+                    (MeshOutputTopology::Triangles, "Dreiecke"),
+                    (MeshOutputTopology::Quads, "Vierecke"),
+                ];
+                if let Some(t) = segmented_pills(ui, self.topology, &topos) {
+                    self.topology = t;
+                }
             });
-            ui.checkbox(&mut self.watertight, "Watertight Surface");
+
+            // Derived recipe readout.
+            ui.add_space(4.0);
+            let voxel_hint = match self.resolution_mode {
+                ResolutionMode::Fixed {voxel_mm} => voxel_mm,
+                ResolutionMode::Adaptive {min_mm, ..} => min_mm,
+            };
+            let recipe = scan_api::derive_mesh_recipe(&self.goals, voxel_hint);
+            let mono = |s: String| RichText::new(s).monospace().size(10.2).color(TEXT_MUTED);
+            ui.label(mono(format!(
+                "Rezept: {:?} · minW {:.1} · Beob ≥ {} · Snap-Iter {}",
+                recipe.method, recipe.min_weight, recipe.min_obs_frames, recipe.sharpen_iterations
+            )));
+            ui.label(mono(format!(
+                "Glättung: Flach {} / Rund {} Iter · λ {:.2} · Kante ≥ {:.0}°",
+                recipe.smooth_iterations_flat,
+                recipe.smooth_iterations_round,
+                recipe.smooth_lambda,
+                recipe.edge_angle_deg
+            )));
+            ui.label(mono(format!(
+                "Grat σ {:.1} · Pull ≤ {:.2} mm · Loch ≤ {:.0} mm · Vereinf. {:.0}%",
+                recipe.spike_sigma,
+                recipe.spike_max_pull_mm,
+                recipe.hole_fill_max_perimeter_mm,
+                (1.0 - recipe.decimate_keep_ratio) * 100.0
+            )));
+
             ui.add_space(5.0);
-            let adaptive_selected =
-                matches!(self.resolution_mode, ResolutionMode::Adaptive { .. });
-            let fuse = ui
-                .add_enabled(
-                    active_cloud.is_some() && !adaptive_selected,
-                    egui::Button::new(RichText::new("Fuse & Generate Mesh").strong()),
-                )
-                .on_disabled_hover_text(
-                    "Adaptive resolution fusion is not implemented yet — switch to Fixed mode",
-                );
-            if fuse.clicked()
+            if primary_button(ui, "Rekonstruieren (zielgerichtet)", active_cloud.is_some())
+                .clicked()
                 && let Some(source) = active_cloud
             {
-                ctx.commands.push(UiCommand::Mesh(MeshCmd::FuseAndMesh {
+                ctx.commands.push(UiCommand::Mesh(MeshCmd::GoalMesh {
                     source: source.id,
-                    params: MeshParams {
-                        resolution: self.resolution_mode,
-                        watertight: self.watertight,
-                        poisson_depth: self.poisson_depth,
-                    },
+                    goals: self.goals,
+                    topology: Some(self.topology),
+                    method: Some(self.method),
                 }));
             }
         });
 
+
         ui.add_space(8.0);
 
-        // Card 2: Hole Filling & Smoothing
+        // ---------------------------------------------------------------
+        // Card 2: Deviation analysis (colored, vs. original TSDF surface).
+        // ---------------------------------------------------------------
         card(ui, |ui| {
-            section_title(ui, "Repair & Smooth");
+            section_title(ui, "Abweichungsanalyse");
             ui.add_space(3.0);
-            labeled_slider(
-                ui,
-                "Max Hole Perimeter",
-                &mut self.max_hole_perimeter_mm,
-                2.0..=200.0,
-                |v| format!("{v:.0} mm"),
-            );
-            ui.checkbox(&mut self.curvature_continuous, "Curvature-Continuous Fill");
-            ui.add_space(3.0);
-            if secondary_button(ui, "Fill Holes", active_mesh.is_some()).clicked()
-                && let Some(m) = active_mesh
-            {
-                ctx.commands.push(UiCommand::Mesh(MeshCmd::FillHoles {
-                    target: m.id,
-                    params: HoleFillParams {
-                        max_perimeter_mm: self.max_hole_perimeter_mm,
-                        curvature_continuous: self.curvature_continuous,
-                    },
-                }));
-            }
-
-            ui.add_space(8.0);
-            section_title(ui, "Taubin Smoothing");
-            ui.add_space(2.0);
-            let presets = [
-                (SmoothPreset::None, "Off"),
-                (SmoothPreset::Low, "Low"),
-                (SmoothPreset::Medium, "Med"),
-                (SmoothPreset::High, "High"),
-                (SmoothPreset::Custom, "Custom"),
-            ];
-            if let Some(p) = segmented_pills(ui, self.smooth_preset, &presets) {
-                self.smooth_preset = p;
-                match p {
-                    SmoothPreset::None => self.smooth_iterations = 0,
-                    SmoothPreset::Low => {
-                        self.smooth_iterations = 2;
-                        self.smooth_lambda = 0.35;
-                    }
-                    SmoothPreset::Medium => {
-                        self.smooth_iterations = 5;
-                        self.smooth_lambda = 0.50;
-                    }
-                    SmoothPreset::High => {
-                        self.smooth_iterations = 12;
-                        self.smooth_lambda = 0.60;
-                    }
-                    SmoothPreset::Custom => {}
+            if let Some(rep) = ctx.snap.mesh_report.clone().filter(|_| ctx.snap.selected_archived_variant.is_none() && ctx.snap.mesh_report_node == active_mesh.map(|m| m.id)) {
+                ui.label(
+                    RichText::new("Radar = Wunschprioritäten · Ergebnis = sicherer Kompromiss")
+                        .size(10.0)
+                        .color(TEXT_MUTED),
+                );
+                if let (Some(wanted), Some(actual)) = (rep.requested_recipe, rep.effective_recipe) {
+                    ui.collapsing("Wunsch → tatsächlich angewendet", |ui| {
+                        ui.label(format!("Glättung Ebene/Rund: {}/{} → {}/{} Iterationen", wanted.smooth_iterations_flat, wanted.smooth_iterations_round, actual.smooth_iterations_flat, actual.smooth_iterations_round));
+                        ui.label(format!("Schärfen: {} → {} Iterationen; Spitzenzug {:.3} → {:.3} mm", wanted.sharpen_iterations, actual.sharpen_iterations, wanted.spike_max_pull_mm, actual.spike_max_pull_mm));
+                        ui.label(format!("Lochumfang: {:.1} → {:.1} mm (ergänzte Flächen sind geschätzt)", wanted.hole_fill_max_perimeter_mm, actual.hole_fill_max_perimeter_mm));
+                        ui.label(format!("QEM-Behalteanteil: {:.1}% → {:.1}%", wanted.decimate_keep_ratio * 100.0, actual.decimate_keep_ratio * 100.0));
+                        for a in &rep.safety_attempts {
+                            ui.label(RichText::new(format!("{} #{}: {} · {} · längste Kante {:.2} mm", a.stage, a.attempt+1, if a.accepted {"akzeptiert"} else {"verworfen / reduziert"}, a.reason, a.max_edge_mm)).size(10.0).color(if a.accepted {TEXT_MUTED} else {STATUS_YELLOW}));
+                        }
+                        ui.label("Geometrieprüfung: endliche Flächenstichproben; keine Garantie gegen alle Selbstüberschneidungen.");
+                    });
                 }
-            }
-            if self.smooth_preset == SmoothPreset::Custom {
-                labeled_slider(ui, "Iterations", &mut self.smooth_iterations, 1..=30, |v| {
-                    format!("{v}")
-                });
-                labeled_slider(ui, "Lambda", &mut self.smooth_lambda, 0.1..=0.8, |v| {
-                    format!("{v:.2}")
-                });
-            }
-            ui.add_space(4.0);
-            if secondary_button(
-                ui,
-                "Apply Taubin Smooth",
-                active_mesh.is_some() && self.smooth_iterations > 0,
-            )
-            .clicked()
-                && let Some(m) = active_mesh
-            {
-                ctx.commands.push(UiCommand::Mesh(MeshCmd::SmoothMesh {
-                    target: m.id,
-                    iterations: self.smooth_iterations,
-                    lambda: self.smooth_lambda,
-                }));
-            }
-        });
-
-        ui.add_space(8.0);
-
-        // Card 3: QEM Decimation
-        card(ui, |ui| {
-            section_title(ui, "Decimation (QEM)");
-            ui.add_space(3.0);
-            labeled_slider(
-                ui,
-                "Keep Ratio",
-                &mut self.decimate_keep_ratio,
-                0.01..=1.0,
-                |v| format!("{:.0}%", v * 100.0),
-            );
-            if let Some(m) = active_mesh {
-                let est = ((m.triangle_count as f32) * self.decimate_keep_ratio).round() as usize;
                 ui.label(
                     RichText::new(format!(
-                        "Target ~{} tris (current {})",
-                        format_count(est),
-                        format_count(m.triangle_count)
+                        "Abweichung: {} beobachtet / {} unbekannt",
+                        rep.deviation_observed_count, rep.deviation_unknown_count
                     ))
-                    .monospace()
-                    .size(10.8)
+                    .size(10.0)
+                    .color(TEXT_MUTED),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "Quelle: {} ({})",
+                        rep.source_name,
+                        if rep.used_retained_volume {
+                            "TSDF-Volume"
+                        } else {
+                            "Punktwolke (Fallback)"
+                        }
+                    ))
+                    .size(10.5)
+                    .color(TEXT_MUTED),
+                );
+                ui.add_space(3.0);
+                if rep.deviation_observed_count == 0 {
+                    ui.label("Abweichung nicht verfügbar: keine beobachteten Stichproben.");
+                } else { ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    metric_tile_colored(
+                        ui,
+                        "Abw. RMS",
+                        &format!("{:.3} mm", rep.deviation_rms_mm),
+                        dev_color(rep.deviation_rms_mm),
+                    );
+                    metric_tile_colored(
+                        ui,
+                        "Abw. P95",
+                        &format!("{:.3} mm", rep.deviation_p95_mm),
+                        dev_color(rep.deviation_p95_mm),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    metric_tile_colored(
+                        ui,
+                        "Abw. Max",
+                        &format!("{:.3} mm", rep.deviation_max_mm),
+                        dev_color(rep.deviation_max_mm),
+                    );
+                    metric_tile_colored(
+                        ui,
+                        "Kanten-Winkel",
+                        &format!("{:.1}°", rep.edge_dihedral_deg),
+                        if rep.edge_count > 0 {
+                            STATUS_GREEN
+                        } else {
+                            TEXT_MUTED
+                        },
+                    );
+                });
+                } ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    metric_tile_colored(
+                        ui,
+                        "Regionen E/R/K/A",
+                        &format!(
+                            "{} / {} / {} / {}",
+                            format_count(rep.flat_count),
+                            format_count(rep.round_count),
+                            format_count(rep.edge_count),
+                            format_count(rep.artifact_count)
+                        ),
+                        TEXT_MUTED,
+                    );
+                    metric_tile_colored(
+                        ui,
+                        "Grate entfernt",
+                        &format!("{}", rep.spikes_suppressed),
+                        if rep.spikes_suppressed > 0 {
+                            STATUS_YELLOW
+                        } else {
+                            TEXT_MUTED
+                        },
+                    );
+                });
+                // Heatmap legend.
+                let (lrect, _) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 8.0), Sense::hover());
+                let p = ui.painter_at(lrect);
+                let steps = 48;
+                for i in 0..steps {
+                    let t = i as f32 / steps as f32;
+                    let col = Color32::from_rgb(
+                        (t * 255.0) as u8,
+                        ((1.0 - (t - 0.5).abs() * 2.0) * 220.0) as u8,
+                        ((1.0 - t) * 255.0) as u8,
+                    );
+                    let x0 = egui::lerp(lrect.left()..=lrect.right(), i as f32 / steps as f32);
+                    let x1 =
+                        egui::lerp(lrect.left()..=lrect.right(), (i + 1) as f32 / steps as f32);
+                    p.rect_filled(
+                        egui::Rect::from_min_max(
+                            egui::pos2(x0, lrect.top()),
+                            egui::pos2(x1, lrect.bottom()),
+                        ),
+                        0.0,
+                        col,
+                    );
+                }
+                ui.label(
+                    RichText::new(
+                        if rep.used_retained_volume { "Referenz: originale TSDF-Oberfläche · unbekannte Beobachtungen separat" } else { "Referenz: Punktwolke / abgeleitete Quelle, keine vollständige Scan-Historie" },
+                    )
+                    .size(9.5)
+                    .color(TEXT_MUTED),
+                );
+            } else {
+                ui.label(
+                    RichText::new(
+                        "Noch keine Analyse — die Rekonstruktion startet die farbliche Abweichungsanalyse automatisch",
+                    )
+                    .italics()
+                    .size(11.0)
                     .color(TEXT_MUTED),
                 );
             }
-            ui.checkbox(&mut self.preserve_sharp_edges, "Preserve Sharp Edges");
-            ui.add_space(3.0);
-            if secondary_button(ui, "Decimate Mesh", active_mesh.is_some()).clicked()
-                && let Some(m) = active_mesh
+            ui.add_space(4.0);
+            egui::ComboBox::from_id_salt("mesh_analysis_reference")
+                .selected_text(self.analysis_reference.and_then(|id|ctx.snap.scene.iter().find(|n|n.id == id)).map(|n|n.name.as_str()).unwrap_or("Analyse-Referenz wählen …"))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.analysis_reference, None, "Keine Referenz");
+                    for cloud in ctx.snap.scene.iter().filter(|n|n.kind == SceneNodeKind::PointCloud) {
+                        ui.selectable_value(&mut self.analysis_reference, Some(cloud.id), &cloud.name);
+                    }
+                });
+            if secondary_button(
+                ui,
+                "Abweichung neu berechnen",
+                active_mesh.is_some() && self.analysis_reference.is_some(),
+            )
+            .clicked()
+                && let (Some(m), Some(reference)) = (active_mesh, self.analysis_reference)
             {
-                ctx.commands.push(UiCommand::Mesh(MeshCmd::DecimateMesh {
-                    target: m.id,
-                    params: DecimateParams {
-                        keep_ratio: self.decimate_keep_ratio,
-                        preserve_sharp_edges: self.preserve_sharp_edges,
-                    },
-                }));
+                ctx.commands
+                    .push(UiCommand::Mesh(MeshCmd::AnalyzeDeviation {
+                        mesh: m.id,
+                        reference,
+                    }));
             }
         });
+
+        ui.add_space(8.0);
+
+        // ---------------------------------------------------------------
+        // Expert mode: previous technical controls, unchanged.
+        // ---------------------------------------------------------------
+        collapsible_card(
+            ui,
+            "mesh_expert",
+            "Expertenmodus — technische Einstellungen",
+            false,
+            |ui| {
+                // Card: Surface Reconstruction
+                card(ui, |ui| {
+                    section_title(ui, "Surface Reconstruction (Wolke → TSDF)");
+                    ui.add_space(3.0);
+                    ui.label(
+                        RichText::new(
+                            "Auflösung kommt vom Zielprofil oben (shared Auflösungsdomain 0.02–2.00 mm)",
+                        )
+                        .size(10.0)
+                        .color(TEXT_MUTED),
+                    );
+                    ui.add_space(4.0);
+                    labeled_slider(ui, "Octree Depth", &mut self.poisson_depth, 6..=11, |v| {
+                        format!("{v}")
+                    });
+                    ui.checkbox(&mut self.watertight, "Watertight Surface");
+                    ui.add_space(5.0);
+                    if primary_button(ui, "Fuse & Generate Mesh", active_cloud.is_some()).clicked()
+                        && let Some(source) = active_cloud
+                    {
+                        ctx.commands.push(UiCommand::Mesh(MeshCmd::FuseAndMesh {
+                            source: source.id,
+                            params: MeshParams {
+                                resolution: self.resolution_mode,
+                                watertight: self.watertight,
+                                poisson_depth: self.poisson_depth,
+                            },
+                        }));
+                    }
+                });
+
+                ui.add_space(8.0);
+
+                // Card: Repair & Smooth
+                card(ui, |ui| {
+                    section_title(ui, "Repair & Smooth");
+                    ui.add_space(3.0);
+                    labeled_slider(
+                        ui,
+                        "Max Hole Perimeter",
+                        &mut self.max_hole_perimeter_mm,
+                        2.0..=200.0,
+                        |v| format!("{v:.0} mm"),
+                    );
+                    ui.checkbox(&mut self.curvature_continuous, "Curvature-Continuous Fill");
+                    ui.add_space(3.0);
+                    if secondary_button(ui, "Fill Holes", active_mesh.is_some()).clicked()
+                        && let Some(m) = active_mesh
+                    {
+                        ctx.commands.push(UiCommand::Mesh(MeshCmd::FillHoles {
+                            target: m.id,
+                            params: HoleFillParams {
+                                max_perimeter_mm: self.max_hole_perimeter_mm,
+                                curvature_continuous: self.curvature_continuous,
+                            },
+                        }));
+                    }
+
+                    ui.add_space(8.0);
+                    section_title(ui, "Taubin Smoothing");
+                    ui.add_space(2.0);
+                    let presets = [
+                        (SmoothPreset::None, "Off"),
+                        (SmoothPreset::Low, "Low"),
+                        (SmoothPreset::Medium, "Med"),
+                        (SmoothPreset::High, "High"),
+                        (SmoothPreset::Custom, "Custom"),
+                    ];
+                    if let Some(p) = segmented_pills(ui, self.smooth_preset, &presets) {
+                        self.smooth_preset = p;
+                        match p {
+                            SmoothPreset::None => self.smooth_iterations = 0,
+                            SmoothPreset::Low => {
+                                self.smooth_iterations = 2;
+                                self.smooth_lambda = 0.35;
+                            }
+                            SmoothPreset::Medium => {
+                                self.smooth_iterations = 5;
+                                self.smooth_lambda = 0.50;
+                            }
+                            SmoothPreset::High => {
+                                self.smooth_iterations = 12;
+                                self.smooth_lambda = 0.60;
+                            }
+                            SmoothPreset::Custom => {}
+                        }
+                    }
+                    if self.smooth_preset == SmoothPreset::Custom {
+                        labeled_slider(
+                            ui,
+                            "Iterations",
+                            &mut self.smooth_iterations,
+                            1..=30,
+                            |v| format!("{v}"),
+                        );
+                        labeled_slider(ui, "Lambda", &mut self.smooth_lambda, 0.1..=0.8, |v| {
+                            format!("{v:.2}")
+                        });
+                    }
+                    ui.add_space(4.0);
+                    if secondary_button(
+                        ui,
+                        "Apply Taubin Smooth",
+                        active_mesh.is_some() && self.smooth_iterations > 0,
+                    )
+                    .clicked()
+                        && let Some(m) = active_mesh
+                    {
+                        ctx.commands.push(UiCommand::Mesh(MeshCmd::SmoothMesh {
+                            target: m.id,
+                            iterations: self.smooth_iterations,
+                            lambda: self.smooth_lambda,
+                        }));
+                    }
+                });
+
+                ui.add_space(8.0);
+
+                // Card: QEM Decimation
+                card(ui, |ui| {
+                    section_title(ui, "Decimation (QEM)");
+                    ui.add_space(3.0);
+                    labeled_slider(
+                        ui,
+                        "Keep Ratio",
+                        &mut self.decimate_keep_ratio,
+                        0.01..=1.0,
+                        |v| format!("{:.0}%", v * 100.0),
+                    );
+                    if let Some(m) = active_mesh {
+                        let est =
+                            ((m.triangle_count as f32) * self.decimate_keep_ratio).round() as usize;
+                        ui.label(
+                            RichText::new(format!(
+                                "Target ~{} tris (current {})",
+                                format_count(est),
+                                format_count(m.triangle_count)
+                            ))
+                            .monospace()
+                            .size(10.8)
+                            .color(TEXT_MUTED),
+                        );
+                    }
+                    ui.checkbox(&mut self.preserve_sharp_edges, "Preserve Sharp Edges");
+                    ui.add_space(3.0);
+                    if secondary_button(ui, "Decimate Mesh", active_mesh.is_some()).clicked()
+                        && let Some(m) = active_mesh
+                    {
+                        ctx.commands.push(UiCommand::Mesh(MeshCmd::DecimateMesh {
+                            target: m.id,
+                            params: DecimateParams {
+                                keep_ratio: self.decimate_keep_ratio,
+                                preserve_sharp_edges: self.preserve_sharp_edges,
+                            },
+                        }));
+                    }
+                });
+            },
+        );
+    }
+}
+
+#[cfg(test)]
+mod target_tests {
+    use super::*;
+
+    #[test]
+    fn native_empty_variants_card_is_available_without_cloud() {
+        let mut panel = MeshPanel::default();
+        let snap = scan_api::AppStateSnapshot::default();
+        let mut commands = Vec::new();
+        let mut fit = None;
+        let mut interaction = crate::interaction::ViewportInteraction::default();
+        let mut output = egui::Context::default().run_ui(egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 2500.0))),
+            ..Default::default()
+        }, |ui| panel.ui(ui, &mut PanelCtx {snap: &snap, commands: &mut commands, fit_node: &mut fit, selected_points: 0, interaction: &mut interaction}));
+        output.textures_delta.clear();
+        let text = output.shapes.iter().filter_map(|s| match &s.shape {
+            egui::epaint::Shape::Text(t) => Some(t.galley.text().to_string()), _ => None,
+        }).collect::<Vec<_>>().join("\n");
+        assert!(text.contains("Gespeicherte Varianten"), "{text}");
+        assert!(text.contains("A wählen"));
+        assert!(text.contains("B wählen"));
+        assert!(commands.is_empty());
+        assert!(fit.is_none());
+    }
+
+    #[test]
+    fn mesh_selection_does_not_silently_target_hidden_first_cloud() {
+        let mut snap = scan_api::AppStateSnapshot::default();
+        for (id, kind, visible) in [
+            (1, SceneNodeKind::PointCloud, false),
+            (2, SceneNodeKind::PointCloud, true),
+            (3, SceneNodeKind::Mesh, true),
+        ] {
+            snap.scene.push(scan_api::SceneNode {
+                id: scan_api::SceneNodeId(id),
+                name: format!("node {id}"),
+                kind,
+                visible,
+                locked: false,
+                vertex_count: 10,
+                triangle_count: 0,
+                bounds_mm: [[0.0; 3]; 2],
+                transform: [[0.0; 4]; 4],
+            });
+        }
+        snap.active_node = Some(scan_api::SceneNodeId(3));
+        assert!(
+            source_cloud(&snap).is_none(),
+            "mesh provenance is unknown: require an explicit cloud choice"
+        );
+        snap.active_node = Some(scan_api::SceneNodeId(2));
+        assert_eq!(source_cloud(&snap).unwrap().id, scan_api::SceneNodeId(2));
+        snap.active_node = None;
+        assert!(source_cloud(&snap).is_none());
+        // A hidden cloud may still be chosen explicitly for meshing.
+        snap.active_node = Some(scan_api::SceneNodeId(1));
+        assert_eq!(source_cloud(&snap).unwrap().id, scan_api::SceneNodeId(1));
     }
 }

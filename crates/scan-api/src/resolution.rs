@@ -122,6 +122,16 @@ impl Default for AdaptiveRange {
 }
 
 impl AdaptiveRange {
+    /// Effective (fine, coarse) cell edges for the current two-level solver.
+    pub fn two_level_mm(&self) -> Result<(f32, f32), String> {
+        self.validate()?;
+        let fine_mm = self.max_mm * 0.5;
+        if fine_mm < self.min_mm {
+            return Err("two-level adaptive reconstruction requires a max/min ratio of at least two".into());
+        }
+        Ok((fine_mm, self.max_mm))
+    }
+
     /// Validate user-edited bounds: finite, within the global voxel range, and
     /// `min <= max`. Returns the error message for UI display.
     pub fn validate(&self) -> Result<(), String> {

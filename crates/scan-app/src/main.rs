@@ -1,6 +1,7 @@
 pub mod app;
 pub mod icons;
 pub mod interaction;
+mod launch;
 pub mod panels;
 pub mod theme;
 pub mod ui_kit;
@@ -14,6 +15,10 @@ use window_state::WindowState;
 
 fn main() -> eframe::Result {
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("{}", launch::version());
+        return Ok(());
+    }
     let use_mock = args.iter().any(|a| a == "--mock");
     let use_live = args.iter().any(|a| a == "--live");
     let smoke_frames = args
@@ -21,13 +26,20 @@ fn main() -> eframe::Result {
         .find(|w| w[0] == "--smoke-frames")
         .and_then(|w| w[1].parse::<u32>().ok());
 
-    let backend: Box<dyn ScannerBackend> = if use_mock || !use_live {
-        if !use_mock {
-            eprintln!("Starting Open3DScan Studio in --mock mode (pass --live for hardware)");
+    let mode = match launch::select_backend(use_mock, use_live, smoke_frames.is_some()) {
+        Ok(mode) => mode,
+        Err(message) => {
+            eprintln!("{message}");
+            std::process::exit(2);
         }
-        Box::new(MockScannerBackend::new())
-    } else {
-        Box::new(WorkerBackend::new())
+    };
+    eprintln!("{}", launch::version());
+    let backend: Box<dyn ScannerBackend> = match mode {
+        launch::BackendMode::Mock => {
+            eprintln!("Explicit MOCK/SMOKE mode: synthetic data, not a hardware recording");
+            Box::new(MockScannerBackend::new())
+        }
+        launch::BackendMode::Live => Box::new(WorkerBackend::new()),
     };
 
     let wgpu_options = egui_wgpu::WgpuConfiguration {
@@ -45,7 +57,7 @@ fn main() -> eframe::Result {
     let saved_window = WindowState::load();
     let viewport = saved_window.apply_to_viewport(
         egui::ViewportBuilder::default()
-            .with_title("CrealityRaptorReverse — Vulkan 3D Scanning Studio")
+            .with_title("Open3DScan — Capture RC1 (T14 pausiert)")
             .with_min_inner_size([960.0, 620.0]),
     );
 

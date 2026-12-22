@@ -3,7 +3,15 @@
 use std::path::PathBuf;
 
 use scan_api::resolution::ResolutionMode;
-use scan_api::{ButtonMappingConfig, DetectionTuning, ScannerButtonAction};
+use scan_api::{ButtonMappingConfig, DetectionTuning, NoiseFilter, ScannerButtonAction};
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PresetRam {
+    /// Built-ins and legacy presets do not change the device's memory policy.
+    Keep,
+    Auto,
+    Manual(u32),
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScanPreset {
@@ -12,7 +20,9 @@ pub struct ScanPreset {
     pub auto_exposure: bool,
     pub exposure_us: u32,
     pub gain: u32,
-    pub prune_noise_voxels: bool,
+    pub noise_filter: NoiseFilter,
+    pub ram: PresetRam,
+    pub reserve_pct: u8,
     pub tuning: DetectionTuning,
     /// Persisted TSDF mesh resolution mode (see `scan_api::resolution`). Older INI
     /// files without this key fall back to the default fixed resolution.
@@ -20,6 +30,29 @@ pub struct ScanPreset {
 }
 
 impl ScanPreset {
+    pub fn needs_confirmation(&self, dev: &scan_api::DeviceStatus) -> bool {
+        !dev.fusion_ram_auto && self.ram == PresetRam::Auto
+    }
+
+    pub fn fusion_commands(&self, dev: &scan_api::DeviceStatus) -> Vec<scan_api::CaptureCmd> {
+        use scan_api::{CaptureCmd, ScanSessionState};
+        if matches!(dev.session_state, ScanSessionState::Paused | ScanSessionState::Scanning) {
+            return Vec::new();
+        }
+        let mut commands = vec![CaptureCmd::SetNoiseFilter(self.noise_filter)];
+        let manual_mb = match self.ram {
+            PresetRam::Keep => return commands,
+            PresetRam::Auto => dev.fusion_ram_mb,
+            PresetRam::Manual(mb) => mb,
+        };
+        commands.push(CaptureCmd::SetMemoryPolicy {
+            automatic: self.ram == PresetRam::Auto,
+            manual_mb,
+            reserve_pct: self.reserve_pct,
+        });
+        commands
+    }
+
     pub fn builtins() -> Vec<Self> {
         vec![
             Self {
@@ -28,7 +61,9 @@ impl ScanPreset {
                 auto_exposure: true,
                 exposure_us: 2403,
                 gain: 1000,
-                prune_noise_voxels: true,
+                noise_filter: NoiseFilter::Classic,
+                ram: PresetRam::Keep,
+                reserve_pct: 20,
                 tuning: DetectionTuning::default(),
                 mesh_resolution: ResolutionMode::Fixed { voxel_mm: 0.5 },
             },
@@ -38,7 +73,9 @@ impl ScanPreset {
                 auto_exposure: false,
                 exposure_us: 1400,
                 gain: 2000,
-                prune_noise_voxels: true,
+                noise_filter: NoiseFilter::Classic,
+                ram: PresetRam::Keep,
+                reserve_pct: 20,
                 tuning: DetectionTuning {
                     marker_threshold_min: 110,
                     marker_threshold_offset: 28,
@@ -54,7 +91,9 @@ impl ScanPreset {
                 auto_exposure: false,
                 exposure_us: 2800,
                 gain: 5000,
-                prune_noise_voxels: true,
+                noise_filter: NoiseFilter::Classic,
+                ram: PresetRam::Keep,
+                reserve_pct: 20,
                 tuning: DetectionTuning {
                     marker_threshold_min: 95,
                     marker_threshold_offset: 24,
@@ -70,7 +109,9 @@ impl ScanPreset {
                 auto_exposure: false,
                 exposure_us: 1200,
                 gain: 1500,
-                prune_noise_voxels: true,
+                noise_filter: NoiseFilter::Classic,
+                ram: PresetRam::Keep,
+                reserve_pct: 20,
                 tuning: DetectionTuning {
                     marker_threshold_min: 135,
                     marker_threshold_offset: 36,
@@ -150,6 +191,7 @@ fn load_custom_presets(path: &PathBuf) -> Vec<ScanPreset> {
     };
     let mut out = Vec::new();
     let mut cur: Option<ScanPreset> = None;
+    let mut explicit_filter = false;
     for raw_line in text.lines() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -159,6 +201,7 @@ fn load_custom_presets(path: &PathBuf) -> Vec<ScanPreset> {
             if let Some(p) = cur.take() {
                 out.push(p);
             }
+            explicit_filter = false;
             let name = line[1..line.len() - 1].trim().to_string();
             if !name.is_empty() {
                 cur = Some(ScanPreset {
@@ -167,7 +210,9 @@ fn load_custom_presets(path: &PathBuf) -> Vec<ScanPreset> {
                     auto_exposure: true,
                     exposure_us: 2403,
                     gain: 1000,
-                    prune_noise_voxels: true,
+                    noise_filter: NoiseFilter::Classic,
+                    ram: PresetRam::Keep,
+                    reserve_pct: 20,
                     tuning: DetectionTuning::default(),
                     mesh_resolution: ResolutionMode::default(),
                 });
@@ -195,9 +240,31 @@ fn load_custom_presets(path: &PathBuf) -> Vec<ScanPreset> {
                         p.gain = n;
                     }
                 }
-                "prune_noise_voxels" => {
+                "prune_noise_voxels" if !explicit_filter => {
                     if let Ok(b) = v.parse() {
-                        p.prune_noise_voxels = b;
+                        p.noise_filter = if b { NoiseFilter::Classic } else { NoiseFilter::Off };
+                    }
+                }
+                "noise_filter" => {
+                    p.noise_filter = match v {
+                        "off" => NoiseFilter::Off,
+                        "classic" => NoiseFilter::Classic,
+                        "adaptive" => NoiseFilter::Adaptive,
+                        "strict" => NoiseFilter::Strict,
+                        _ => continue,
+                    };
+                    explicit_filter = true;
+                }
+                "fusion_ram_mb" => {
+                    if v == "auto" {
+                        p.ram = PresetRam::Auto;
+                    } else if let Ok(mb) = v.parse::<u32>() {
+                        p.ram = PresetRam::Manual(mb.clamp(scan_api::FUSION_RAM_MIN_MB, scan_api::FUSION_RAM_MAX_MB));
+                    }
+                }
+                "reserve_pct" => {
+                    if let Ok(n) = v.parse::<u8>() {
+                        p.reserve_pct = n.clamp(10, 40);
                     }
                 }
                 "marker_threshold_min" => {
@@ -259,7 +326,22 @@ fn write_custom_presets(path: &PathBuf, presets: &[ScanPreset]) -> std::io::Resu
         out.push_str(&format!("auto_exposure = {}\n", p.auto_exposure));
         out.push_str(&format!("exposure_us = {}\n", p.exposure_us));
         out.push_str(&format!("gain = {}\n", p.gain));
-        out.push_str(&format!("prune_noise_voxels = {}\n", p.prune_noise_voxels));
+        let ram = match p.ram {
+            PresetRam::Keep => None,
+            PresetRam::Auto => Some("auto".to_owned()),
+            PresetRam::Manual(mb) => Some(mb.to_string()),
+        };
+        if let Some(ram) = ram {
+            out.push_str(&format!("fusion_ram_mb = {ram}\nreserve_pct = {}\n", p.reserve_pct));
+        }
+        let prune = p.noise_filter != NoiseFilter::Off;
+        let filter = match p.noise_filter {
+            NoiseFilter::Off => "off",
+            NoiseFilter::Classic => "classic",
+            NoiseFilter::Adaptive => "adaptive",
+            NoiseFilter::Strict => "strict",
+        };
+        out.push_str(&format!("prune_noise_voxels = {prune}\nnoise_filter = {filter}\n"));
         out.push_str(&format!(
             "marker_threshold_min = {}\n",
             p.tuning.marker_threshold_min
@@ -289,6 +371,71 @@ fn write_custom_presets(path: &PathBuf, presets: &[ScanPreset]) -> std::io::Resu
         }
     }
     std::fs::write(path, out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fusion_commands_preserve_manual_size_and_lock_after_arm() {
+        use scan_api::{CaptureCmd, DeviceStatus, ScanSessionState};
+        let mut dev = DeviceStatus {
+            session_state: ScanSessionState::Ready,
+            fusion_ram_mb: 32768,
+            fusion_ram_auto: false,
+            ..Default::default()
+        };
+        let mut preset = ScanPreset::builtins().remove(0);
+        assert!(matches!(preset.fusion_commands(&dev).as_slice(), [CaptureCmd::SetNoiseFilter(_)]));
+        preset.ram = PresetRam::Auto;
+        preset.noise_filter = NoiseFilter::Strict;
+        assert!(preset.needs_confirmation(&dev));
+        assert!(matches!(preset.fusion_commands(&dev).as_slice(), [
+            CaptureCmd::SetNoiseFilter(NoiseFilter::Strict),
+            CaptureCmd::SetMemoryPolicy { automatic: true, manual_mb: 32768, reserve_pct: 20 },
+        ]));
+        preset.ram = PresetRam::Manual(65536);
+        assert!(matches!(preset.fusion_commands(&dev).last(), Some(
+            CaptureCmd::SetMemoryPolicy { automatic: false, manual_mb: 65536, .. }
+        )));
+        for state in [ScanSessionState::Paused, ScanSessionState::Scanning] {
+            dev.session_state = state;
+            assert!(preset.fusion_commands(&dev).is_empty());
+        }
+    }
+
+    #[test]
+    fn custom_presets_round_trip_memory_and_filter() {
+        let path = std::env::temp_dir().join(format!("scan-policy-{}.ini", std::process::id()));
+        std::fs::write(&path, concat!(
+            "[A]\nfusion_ram_mb = auto\nreserve_pct = 1\nnoise_filter = adaptive\n",
+            "prune_noise_voxels = true\n[B]\nreserve_pct = 80\nfusion_ram_mb = 65536\nnoise_filter = strict\n",
+        )).unwrap();
+        let presets = load_custom_presets(&path);
+        write_custom_presets(&path, &presets).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let reloaded = load_custom_presets(&path);
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(presets, reloaded);
+        assert_eq!(reloaded[0].noise_filter, NoiseFilter::Adaptive);
+        assert_eq!(reloaded[1].noise_filter, NoiseFilter::Strict);
+        assert!(text.contains("fusion_ram_mb = auto\nreserve_pct = 10\n"));
+        assert!(text.contains("fusion_ram_mb = 65536\nreserve_pct = 40\n"));
+    }
+
+    #[test]
+    fn legacy_presets_migrate_filter_without_adding_a_memory_policy() {
+        let path = std::env::temp_dir().join(format!("scan-legacy-{}.ini", std::process::id()));
+        std::fs::write(&path, "[A]\nprune_noise_voxels = false\n[B]\nprune_noise_voxels = true\n").unwrap();
+        let presets = load_custom_presets(&path);
+        write_custom_presets(&path, &presets).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        assert!(text.contains("noise_filter = off\n"));
+        assert!(text.contains("noise_filter = classic\n"));
+        assert!(!text.contains("fusion_ram"));
+    }
 }
 
 fn button_config_path() -> PathBuf {

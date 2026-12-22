@@ -99,9 +99,23 @@ pub fn pair_color(index: usize) -> Color32 {
     PALETTE[index % PALETTE.len()]
 }
 
+#[cfg(feature = "experimental-t14")]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum VoxelDisplay {
+    #[default]
+    Off,
+    Reference,
+    Reconstructed,
+    Live,
+}
+
 /// Shared interactive state between workflow panels (`EditPanel`, `AlignPanel`) and `ViewportWidget`.
 #[derive(Debug, Default)]
 pub struct ViewportInteraction {
+    #[cfg(feature = "experimental-t14")]
+    pub voxel_display: VoxelDisplay,
+    #[cfg(feature = "experimental-t14")]
+    pub focus_voxels: bool,
     pub single_pick_mode: SinglePickMode,
     pub floor_pick_points: Vec<PickedPoint>,
     pub floor_flip_normal: bool,

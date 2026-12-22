@@ -90,12 +90,16 @@ fn grid_points(
 
 fn plane_fixture(z0: f64, half: f64, step: f64) -> Fixture {
     let gt: GtSdf = Box::new(move |p| p[2] - z0);
-    let sampler = Box::new(
-        move || grid_points(half, half, step, &|u, v| ([u, v, z0], [0.0, 0.0, 1.0])),
-    );
+    let sampler =
+        Box::new(move || grid_points(half, half, step, &|u, v| ([u, v, z0], [0.0, 0.0, 1.0])));
     let eval_mask =
         Box::new(move |p: [f64; 3]| p[0].abs() <= half + 1.0 && p[1].abs() <= half + 1.0);
-    Fixture { name: "plane", gt, sampler, eval_mask }
+    Fixture {
+        name: "plane",
+        gt,
+        sampler,
+        eval_mask,
+    }
 }
 
 fn sphere_fixture(center: [f64; 3], radius: f64, step_deg: f64) -> Fixture {
@@ -128,7 +132,12 @@ fn sphere_fixture(center: [f64; 3], radius: f64, step_deg: f64) -> Fixture {
         pts
     });
     let eval_mask = Box::new(|_: [f64; 3]| true);
-    Fixture { name: "sphere", gt, sampler, eval_mask }
+    Fixture {
+        name: "sphere",
+        gt,
+        sampler,
+        eval_mask,
+    }
 }
 
 fn cylinder_fixture(radius: f64, half_height: f64, step: f64) -> Fixture {
@@ -149,7 +158,12 @@ fn cylinder_fixture(radius: f64, half_height: f64, step: f64) -> Fixture {
         pts
     });
     let eval_mask = Box::new(|_: [f64; 3]| true);
-    Fixture { name: "cylinder", gt, sampler, eval_mask }
+    Fixture {
+        name: "cylinder",
+        gt,
+        sampler,
+        eval_mask,
+    }
 }
 
 fn step_fixture(edge_x: f64, z_low: f64, z_high: f64, half: f64, step: f64) -> Fixture {
@@ -174,7 +188,12 @@ fn step_fixture(edge_x: f64, z_low: f64, z_high: f64, half: f64, step: f64) -> F
     // Exclude the vertical edge zone itself: the TSDF there contains the step wall,
     // whose signed error against the horizontal-half-plane distance is not meaningful.
     let eval_mask = Box::new(move |p: [f64; 3]| (p[0] - edge_x).abs() > 2.0);
-    Fixture { name: "step", gt, sampler, eval_mask }
+    Fixture {
+        name: "step",
+        gt,
+        sampler,
+        eval_mask,
+    }
 }
 
 fn thin_wall_fixture(z0: f64, thickness: f64, half: f64, step: f64) -> Fixture {
@@ -198,7 +217,12 @@ fn thin_wall_fixture(z0: f64, thickness: f64, half: f64, step: f64) -> Fixture {
         pts
     });
     let eval_mask = Box::new(move |p: [f64; 3]| p[0].abs() <= half && p[1].abs() <= half);
-    Fixture { name: "thin_wall", gt, sampler, eval_mask }
+    Fixture {
+        name: "thin_wall",
+        gt,
+        sampler,
+        eval_mask,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -218,11 +242,7 @@ struct ScanConfig {
 type ObservedPass = (Vec<[f64; 3]>, Vec<[f64; 3]>, Option<Vec<f32>>);
 
 /// Add per-pass normal-direction gaussian noise and optional outliers.
-fn observed_points(
-    clean: &[ScanSample],
-    cfg: &ScanConfig,
-    pass: usize,
-) -> ObservedPass {
+fn observed_points(clean: &[ScanSample], cfg: &ScanConfig, pass: usize) -> ObservedPass {
     let mut rng = XorShift::new(cfg.seed ^ (pass as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
     let mut pts = Vec::with_capacity(clean.len());
     let mut nrms = Vec::with_capacity(clean.len());
@@ -276,9 +296,7 @@ fn hash_grid_lookup(verts: &[[f32; 3]], cell_mm: f64) -> impl Fn([f64; 3], f64) 
         for dx in -r..=r {
             for dy in -r..=r {
                 for dz in -r..=r {
-                    if let Some(ids) =
-                        grid.get(&[base[0] + dx, base[1] + dy, base[2] + dz])
-                    {
+                    if let Some(ids) = grid.get(&[base[0] + dx, base[1] + dy, base[2] + dz]) {
                         for &i in ids {
                             let v = verts[i];
                             let d2 = (v[0] - q[0] as f32).powi(2)
@@ -322,10 +340,7 @@ fn measure(
         .abs();
 
     let near = hash_grid_lookup(&mesh.vertices, 4.0);
-    let covered = ref_points
-        .iter()
-        .filter(|(p, _)| near(*p, tol_mm))
-        .count();
+    let covered = ref_points.iter().filter(|(p, _)| near(*p, tol_mm)).count();
     Metrics {
         bias_mm: bias,
         rmse_mm: rmse,
@@ -353,10 +368,12 @@ fn run_fixture(
             &pts,
             &nrms,
             None,
+            None,
             sigmas.as_deref(),
             truncation_voxels,
             &FusionWeighting::UNIFORM,
-        );
+        )
+        .unwrap();
     }
     let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
     let mesh = vol.extract_mesh_filtered(min_weight, 2, 0);
@@ -399,7 +416,11 @@ fn stage0_baseline_zero_noise_bias_and_coverage() {
         report(name, "zero-noise", &m);
         // Reconstruction-bias guards (measured on this machine, fixed seed):
         // zero-noise fusion must land within a fraction of the voxel size.
-        assert!(m.bias_mm.abs() < 0.10, "{name}: |bias|={} >= 0.10", m.bias_mm);
+        assert!(
+            m.bias_mm.abs() < 0.10,
+            "{name}: |bias|={} >= 0.10",
+            m.bias_mm
+        );
         assert!(m.coverage > 0.97, "{name}: coverage={} <= 0.97", m.coverage);
     }
 }
@@ -460,10 +481,13 @@ fn fuse_conflicting(weighting: &FusionWeighting) -> Metrics {
         )
     };
     let (pts, nrms) = to_pts(&clean);
-    vol.integrate_points_world(&pts, &nrms, None, 2.0);
-    vol.integrate_points_world(&pts, &nrms, None, 2.0);
+    vol.integrate_points_world(&pts, &nrms, None, None, 2.0)
+        .unwrap();
+    vol.integrate_points_world(&pts, &nrms, None, None, 2.0)
+        .unwrap();
     let (cpts, cnrms) = to_pts(&conflicted);
-    vol.integrate_points_world_weighted(&cpts, &cnrms, None, None, 2.0, weighting);
+    vol.integrate_points_world_weighted(&cpts, &cnrms, None, None, None, 2.0, weighting)
+        .unwrap();
     let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
     let mesh = vol.extract_mesh_filtered(2.0, 2, 0);
     measure(&fx, &mesh, &clean, 0.75, elapsed)
@@ -487,7 +511,11 @@ fn stage1_tukey_rejects_conflicting_pass_better_than_uniform() {
         tukey.bias_mm,
         uniform.bias_mm
     );
-    assert!(tukey.bias_mm.abs() < 0.05, "tukey bias {} >= 0.05", tukey.bias_mm);
+    assert!(
+        tukey.bias_mm.abs() < 0.05,
+        "tukey bias {} >= 0.05",
+        tukey.bias_mm
+    );
 }
 
 #[test]
@@ -530,13 +558,15 @@ fn stage1_inverse_variance_weights_dominate() {
             &pts,
             &nrms,
             None,
+            None,
             Some(&sigmas),
             2.0,
             &FusionWeighting {
                 sigma_ref_mm: 0.2,
                 ..FusionWeighting::UNIFORM
             },
-        );
+        )
+        .unwrap();
     }
     let mesh = vol.extract_mesh_filtered(2.0, 2, 0);
     let m = measure(&fx, &mesh, &clean, 0.75, 0.0);
@@ -571,15 +601,20 @@ fn parity_uniform_weighted_path_matches_legacy_path() {
         // Parity requires sigmas = None: with UNIFORM weighting and supplied sigmas the
         // σ_ref-normalized inverse-variance factor is active by design (see
         // WeightingMode::Uniform docs), which is NOT the legacy unit-weight path.
-        legacy.integrate_points_world(&pts, &nrms, None, 2.0);
-        weighted.integrate_points_world_weighted(
+        legacy
+            .integrate_points_world(&pts, &nrms, None, None, 2.0)
+            .unwrap();
+        weighted
+            .integrate_points_world_weighted(
             &pts,
             &nrms,
             None,
             None,
+            None,
             2.0,
             &FusionWeighting::UNIFORM,
-        );
+            )
+            .unwrap();
     }
 
     let m_legacy = legacy.extract_mesh_filtered(2.0, 2, 0);
@@ -590,7 +625,10 @@ fn parity_uniform_weighted_path_matches_legacy_path() {
         .iter()
         .zip(&m_weighted.vertices)
         .map(|(a, b)| {
-            (a[0] - b[0]).abs().max((a[1] - b[1]).abs()).max((a[2] - b[2]).abs())
+            (a[0] - b[0])
+                .abs()
+                .max((a[1] - b[1]).abs())
+                .max((a[2] - b[2]).abs())
         })
         .fold(0.0f32, f32::max);
     assert!(max_d < 1e-4, "parity broken: max vertex diff {max_d}");

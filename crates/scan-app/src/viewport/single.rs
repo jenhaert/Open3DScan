@@ -150,6 +150,38 @@ impl ViewportWidget {
         } else {
             &snap.markers
         };
+        #[cfg(feature = "experimental-t14")]
+        let voxel_display = {
+            use crate::interaction::VoxelDisplay;
+            let display = if interaction.voxel_display == VoxelDisplay::Live
+                && matches!(snap.device.live_resolution, scan_api::ResolutionMode::Adaptive { .. })
+            {
+                VoxelDisplay::Live
+            } else if show_selection_tools && !is_live_scan && !scanner_pose_active
+                && interaction.voxel_display != VoxelDisplay::Live
+            {
+                interaction.voxel_display
+            } else {
+                VoxelDisplay::Off
+            };
+            let pane = &mut self.main_pane;
+            let previous_near = pane.camera.near;
+            if std::mem::take(&mut interaction.focus_voxels)
+                && super::voxels::focus(&mut pane.camera, display, snap, &nodes_to_render)
+            {
+                pane.voxel_saved_near.get_or_insert(previous_near);
+                self.follow_scan = false;
+            }
+            if display == VoxelDisplay::Off {
+                if let Some(near) = pane.voxel_saved_near.take() {
+                    pane.camera.near = near;
+                    pane.camera.distance = pane.camera.distance.max(15.0);
+                }
+            } else if pane.voxel_saved_near.is_some() {
+                pane.camera.near = (pane.camera.distance * 0.08).clamp(0.004, 1.0);
+            }
+            display
+        };
         let render_grid = (self.show_grid || interaction.force_grid) && show_selection_tools;
         let effective_shading =
             if show_selection_tools && snap.shading_mode == ShadingMode::ScanQuality {
@@ -173,6 +205,8 @@ impl ViewportWidget {
         );
 
         let painter = ui.painter_at(rect);
+        #[cfg(feature = "experimental-t14")]
+        super::voxels::draw(&painter, &self.main_pane.camera, rect, voxel_display, snap, &nodes_to_render);
 
         // Interactive 3D picking (Floor 3-Point, Marker Selection, Coord 3-Point)
         if show_selection_tools && pick_mode != SinglePickMode::None {

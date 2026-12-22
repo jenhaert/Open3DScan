@@ -607,7 +607,7 @@ impl ViewportRenderer {
         {
             return;
         }
-        if buf.positions.is_empty() || buf.indices.is_empty() {
+        if buf.positions.is_empty() || (buf.indices.is_empty() && buf.quad_indices.as_ref().is_none_or(|q| q.is_empty())) {
             self.meshes.remove(&id);
             return;
         }
@@ -638,9 +638,28 @@ impl ViewportRenderer {
                 ],
             });
         }
-        let mut wire_indices = Vec::with_capacity(buf.indices.len() * 6);
-        for &[a, b, c] in &buf.indices {
+        // Triangulate quad faces on upload (a,b,c,d) → (a,b,c) + (a,c,d); the scene
+        // buffer keeps the quad topology for export, the GPU only needs triangles.
+        let indices = match &buf.quad_indices {
+            Some(quads) if !quads.is_empty() => {
+                let mut combined = Vec::with_capacity(buf.indices.len() + quads.len() * 2);
+                combined.extend_from_slice(&buf.indices);
+                for &[a, b, c, d] in quads {
+                    combined.push([a, b, c]);
+                    combined.push([a, c, d]);
+                }
+                combined
+            }
+            _ => buf.indices.clone(),
+        };
+        let mut wire_indices = Vec::with_capacity(indices.len() * 6);
+        for &[a, b, c] in &indices {
             wire_indices.extend_from_slice(&[a, b, b, c, c, a]);
+        }
+        if let Some(quads) = &buf.quad_indices {
+            for &[a, b, c, d] in quads {
+                wire_indices.extend_from_slice(&[a, b, b, c, c, d, d, a]);
+            }
         }
 
         let vertex_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -650,7 +669,7 @@ impl ViewportRenderer {
         });
         let index_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("raptor_mesh_ib"),
-            contents: bytemuck::cast_slice(&buf.indices),
+            contents: bytemuck::cast_slice(&indices),
             usage: wgpu::BufferUsages::INDEX,
         });
         let wire_index_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -664,7 +683,7 @@ impl ViewportRenderer {
                 revision: buf.revision,
                 vertex_buf,
                 index_buf,
-                index_count: (buf.indices.len() * 3) as u32,
+                index_count: (indices.len() * 3) as u32,
                 wire_index_buf,
                 wire_index_count: wire_indices.len() as u32,
             },

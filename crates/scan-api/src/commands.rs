@@ -5,8 +5,9 @@ use std::path::PathBuf;
 use super::resolution::ResolutionMode;
 use super::types::{
     AlignMethod, ButtonMappingConfig, CoordAlignAction, DecimateParams, DetectionTuning,
-    ExportFormat, HoleFillParams, MeshParams, PrimitiveKind, ScanMode, ScannerId, SceneNodeId,
-    SelectionTool, ShadingMode, TrackingMode,
+    ExportFormat, HoleFillParams, MeshGoals, MeshOutputTopology, MeshParams, PrimitiveKind,
+    ReconstructionMethod, ScanMode, ScannerId, SceneNodeId, SelectionTool, ShadingMode,
+    TrackingMode,
 };
 
 /// Top-level command envelope routed by domain.
@@ -40,22 +41,40 @@ pub enum CaptureCmd {
     SetExposureUs(u32),
     SetGain(u32),
     SetFusionRamMb(u32),
+    SetMemoryPolicy { automatic: bool, manual_mb: u32, reserve_pct: u8 },
+    SetNoiseFilter(crate::NoiseFilter),
     SetPruneNoiseVoxels(bool),
     SetDetectionTuning(DetectionTuning),
+    SetLiveResolution(ResolutionMode),
+    /// Manual two-level volume: coarse edge in mm, detail is exactly half.
+    SetManualResolution(f32),
     SetButtonConfig(ButtonMappingConfig),
     StartScan,
     PauseScan,
+    /// Same semantics as the physical scanner Start button: armed → active scanning,
+    /// scanning → pause, paused → resume. Lets the user drive pause/resume from the UI
+    /// without grabbing the scanner.
+    ToggleScan,
     StopScan,
     ToggleRawRecording(Option<PathBuf>),
     StartBoardCalibration { qr_payload: Option<String> },
     SaveGlobalMarkers(PathBuf),
     LoadGlobalMarkers(PathBuf),
+    ClearGlobalMarkers,
+    /// Suspend or resume idle physical scanner button polling (e.g. while the dedicated
+    /// CBR1 Calibration Wizard owns the USB scanner).
+    SetIdleButtonsSuspended(bool),
 }
 
 /// Scene tree, viewport shading, selection tool, and undo/redo controls.
 #[derive(Debug, Clone)]
 pub enum SceneCmd {
     SelectNode(Option<SceneNodeId>),
+    /// Restore the exact archived report without reconstruction. Changes active_node;
+    /// scanner-follow camera policy remains the consumer's responsibility.
+    SelectArchivedVariant(crate::ArchivedVariantSelection),
+    /// Validate both partners before changing report, selection or visibility.
+    ShowArchivedVariant(crate::ArchivedVariantShow),
     SetNodeVisible(SceneNodeId, bool),
     DeleteNode(SceneNodeId),
     RenameNode(SceneNodeId, String),
@@ -144,9 +163,34 @@ pub enum MeshCmd {
     SetResolution {
         mode: ResolutionMode,
     },
+    ReconstructMeasured {
+        raw: PathBuf,
+        derived: PathBuf,
+        mode: ResolutionMode,
+        project_epoch: u64,
+    },
     FuseAndMesh {
         source: SceneNodeId,
         params: MeshParams,
+    },
+    /// Goal-directed reconstruction from the retained scan-time TSDF volume (falls
+    /// back to re-integrating the point cloud for imported nodes). The eight goal
+    /// axes drive extraction method, topology, quality-adaptive smoothing, burr
+    /// suppression, edge sharpening, hole filling, and decimation; the result
+    /// carries a per-vertex deviation map against the original scan surface.
+    GoalMesh {
+        source: SceneNodeId,
+        goals: MeshGoals,
+        /// Optional user override of the recipe-derived face topology.
+        topology: Option<MeshOutputTopology>,
+        /// Optional user override of the recipe-derived reconstruction method.
+        method: Option<ReconstructionMethod>,
+    },
+    /// Recompute the per-vertex deviation map of an existing mesh against a
+    /// reference (retained TSDF volume preferred, reference cloud otherwise).
+    AnalyzeDeviation {
+        mesh: SceneNodeId,
+        reference: SceneNodeId,
     },
     FillHoles {
         target: SceneNodeId,
@@ -188,7 +232,7 @@ pub enum MetrologyCmd {
     },
 }
 
-/// Project persistence and 3D/CAD file export commands.
+
 #[derive(Debug, Clone)]
 pub enum ProjectCmd {
     NewProject,
@@ -198,6 +242,13 @@ pub enum ProjectCmd {
         target: SceneNodeId,
         format: ExportFormat,
         path: PathBuf,
+    },
+    /// Portable archive export (T11): saves the current project, bundles it
+    /// with the listed raw/derived side files, and writes one relocatable
+    /// archive with per-entry CRC32 integrity checks.
+    ExportPortable {
+        out: PathBuf,
+        extras: Vec<PathBuf>,
     },
 }
 

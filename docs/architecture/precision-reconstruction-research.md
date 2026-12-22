@@ -115,6 +115,21 @@ appropriate within their existing intended boundaries.
 
 ## Stage 1 — Propagate uncertainty and implement robust fusion (P0)
 
+### Research status — 2026-12-22
+
+The offline `experimental-t14` diagnostic has deterministic synthetic coverage for
+mixed-quality fusion, missing-σ rejection, raw-reference binding, bounded
+σ-selected resolution, and column-major archived poses. A bootstrap defect found
+by the single-precise-plane regression was corrected: the first valid observation
+of an unallocated voxel is not robustly compared to the synthetic initial SDF=0;
+robust Huber/Tukey weighting begins only once a local SDF estimate exists.
+
+This is **not** hardware validation and does not change the stable live
+uniform-weight capture path. The two frozen reference sidecars available for this
+research contain no known per-point σ (and no normals), so they are deliberately
+rejected as T14 inputs rather than assigned invented uncertainty. Their raw
+container replay/integrity result must not be described as scanner reconstruction.
+
 ### Metric measurement model
 
 - [ ] Preserve the existing laser measurement/quality attributes end-to-end.

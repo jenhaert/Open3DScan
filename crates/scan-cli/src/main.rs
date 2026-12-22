@@ -1,5 +1,6 @@
 mod recording;
 mod tui_scan;
+mod capture_check_args;
 
 use std::env;
 use std::fs::File;
@@ -40,6 +41,7 @@ fn print_usage() {
          \x20 raptor-cli scan-frame [OUT.ply]  # Capture 1 blue-laser RLE frame, unpack & triangulate -> PLY\n\
          \x20 raptor-cli record <OUT.raptor-raw> [--frames N] # Record stereo + HID + calibration for replay\n\
          \x20 raptor-cli process <INPUT.raptor-raw> <OUTPUT.ply> # Deterministic stereo reconstruction\n\
+         \x20 raptor-cli verify-capture <INPUT.raptor-raw> [--derived FILE] # Read-only integrity/replay report\n\
          \x20 raptor-cli demo-pipeline [DIR]   # Offline end-to-end TSDF -> C++20 mesh/smooth -> PLY/STL/OBJ/DXF\n\
          \x20 raptor-cli laser on|off          # Toggle blue laser emitter safely\n\
          \x20 raptor-cli prop get|set <ID> [V] # Read or write a single Orbbec XU int property\n\
@@ -824,6 +826,17 @@ fn main() -> ExitCode {
         "scan-frame" => cmd_scan_frame(&args[1..]),
         "record" => recording::record(&args[1..]),
         "process" => recording::process(&args[1..]),
+        "verify-capture" => {
+            capture_check_args::parse(&args[1..]).and_then(|options| {
+                let report = scan_io::capture_integrity::inspect_capture(
+                    &options.raw, options.derived.as_deref(),
+                ).map_err(|e| format!("Cannot inspect recording: {e}"))?;
+                println!("{}", report.to_text());
+                if report.passed() { Ok(()) } else {
+                    Err("Capture integrity check did not pass; see the report above".into())
+                }
+            })
+        }
         "demo-pipeline" => cmd_demo_pipeline(&args[1..]),
         "laser" => cmd_laser(&args[1..]),
         "prop" => cmd_prop(&args[1..]),

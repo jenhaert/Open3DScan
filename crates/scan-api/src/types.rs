@@ -136,13 +136,27 @@ pub const BYTES_PER_TSDF_VOXEL: usize = 64;
 pub const DEFAULT_FUSION_RAM_MB: u32 = 2048;
 /// Minimum configurable TSDF fusion RAM budget in MiB (256 MiB -> ~4.2M voxels).
 pub const FUSION_RAM_MIN_MB: u32 = 256;
-/// Maximum configurable TSDF fusion RAM budget in MiB (8 GiB -> ~134.2M voxels).
-pub const FUSION_RAM_MAX_MB: u32 = 8192;
+/// Manual input bound; actual allocation is constrained by system headroom.
+pub const FUSION_RAM_MAX_MB: u32 = u32::MAX;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum NoiseFilter { Off, #[default] Classic, Adaptive, Strict }
+
+impl NoiseFilter {
+    pub fn thresholds(self) -> (f32,u16,usize) {
+        match self {
+            Self::Off => (1.,1,0),
+            Self::Classic => (2.,2,12),
+            Self::Adaptive => (2.,2,0), // local support + metric component test in the volume
+            Self::Strict => (3.,3,12),
+        }
+    }
+}
 
 /// Convert a fusion RAM budget in MiB to a maximum TSDF voxel count.
 pub fn max_voxels_for_ram_mb(ram_mb: u32) -> usize {
     let clamped = ram_mb.clamp(FUSION_RAM_MIN_MB, FUSION_RAM_MAX_MB) as usize;
-    clamped * (1024 * 1024 / BYTES_PER_TSDF_VOXEL)
+    clamped.saturating_mul(1024 * 1024 / BYTES_PER_TSDF_VOXEL)
 }
 
 /// Operator guidance when manual exposure is under- or over-exposed.
@@ -154,9 +168,21 @@ pub enum ExposureHint {
     TooBright,
 }
 
+#[test]
+fn p6_filter_thresholds_and_large_budget() {
+    assert_eq!(NoiseFilter::Adaptive.thresholds(),(2.0,2,0));
+    assert_eq!(NoiseFilter::Classic.thresholds(),(2.0,2,12));
+    assert_eq!(NoiseFilter::Strict.thresholds(),(3.0,3,12));
+    assert_eq!(NoiseFilter::Off.thresholds(),(1.0,1,0));
+    assert!(max_voxels_for_ram_mb(16384)>max_voxels_for_ram_mb(8192));
+}
+
 /// Configurable action bound to a physical CR-Scan Raptor button.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScannerButtonAction {
+    ToggleDetail,
+    DetailOnly,
+    BaseOnly,
     None,
     StartPauseScan,
     StopScan,
@@ -175,7 +201,8 @@ pub enum ScannerButtonAction {
 }
 
 impl ScannerButtonAction {
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 18] = [
+        Self::ToggleDetail, Self::DetailOnly, Self::BaseOnly,
         Self::None,
         Self::StartPauseScan,
         Self::StopScan,
@@ -210,6 +237,9 @@ impl ScannerButtonAction {
             Self::AutoExposeOnce => "One-Shot Auto-Exposure (1×)",
             Self::ZoomIn => "Viewport Zoom In",
             Self::ZoomOut => "Viewport Zoom Out",
+            Self::ToggleDetail => "Voxel: Umschalten",
+            Self::DetailOnly => "Voxel: Detail",
+            Self::BaseOnly => "Voxel: Grundgröße",
         }
     }
 
@@ -230,6 +260,9 @@ impl ScannerButtonAction {
             Self::AutoExposeOnce => "ae_once",
             Self::ZoomIn => "zoom_in",
             Self::ZoomOut => "zoom_out",
+            Self::ToggleDetail => "toggle_detail",
+            Self::DetailOnly => "detail_only",
+            Self::BaseOnly => "base_only",
         }
     }
 
@@ -301,8 +334,26 @@ impl Default for DetectionTuning {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LiveAdaptiveStats {
+    pub shift_rejections: usize,
+    pub coarse_mm: f32,
+    pub fine_mm: f32,
+    pub coarse_cells: usize,
+    pub fine_cells: usize,
+    pub retained_points: usize,
+    pub reduced_points: usize,
+    pub cached_points: usize,
+    pub capacity_limited: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct DeviceStatus {
+    pub manual_mode: bool,
+    pub detail_active: bool,
+    pub live_resolution: ResolutionMode,
+    pub live_adaptive_stats: Option<LiveAdaptiveStats>,
+    pub live_voxels: Option<LiveVoxelPreview>,
     pub connected: bool,
     pub active_scanner_id: Option<ScannerId>,
     pub driver_id: String,
@@ -332,7 +383,14 @@ pub struct DeviceStatus {
     pub exposure_us: u32,
     /// IR sensor gain in V4L2 units (`1000..=15000`, where `1000` = `1.0x`)
     pub gain: u32,
-    /// TSDF fusion volume RAM limit in MiB (`256..=8192`)
+    pub fusion_ram_auto: bool,
+    pub reserve_pct: u8,
+    pub volume_budget_mb: u32,
+    pub available_mb: u64,
+    pub process_rss_mb: u64,
+    pub memory_blocked: bool,
+    pub noise_filter: NoiseFilter,
+    /// User-entered manual limit in MiB.
     pub fusion_ram_mb: u32,
     /// Periodically evict stale single-hit (`weight < 2`) noise voxels during fusion
     pub prune_noise_voxels: bool,
@@ -348,6 +406,14 @@ pub struct DeviceStatus {
     pub total_points: usize,
     pub detected_markers: usize,
     pub imu_temp_c: Option<f32>,
+}
+
+impl DeviceStatus {
+    pub fn set_memory_policy(&mut self, automatic: bool, manual_mb: u32, reserve_pct: u8) {
+        self.fusion_ram_auto = automatic;
+        self.fusion_ram_mb = manual_mb.max(FUSION_RAM_MIN_MB);
+        self.reserve_pct = reserve_pct.clamp(10,40);
+    }
 }
 
 impl Default for DeviceStatus {
@@ -375,9 +441,21 @@ impl Default for DeviceStatus {
             exposure_hint: ExposureHint::Optimal,
             exposure_us: 2403,
             gain: 1000,
+            fusion_ram_auto: true,
+            reserve_pct: 20,
+            volume_budget_mb: DEFAULT_FUSION_RAM_MB,
+            available_mb: 0,
+            process_rss_mb: 0,
+            memory_blocked: false,
+            noise_filter: NoiseFilter::default(),
             fusion_ram_mb: DEFAULT_FUSION_RAM_MB,
             prune_noise_voxels: true,
             tuning: DetectionTuning::default(),
+            manual_mode: false,
+            detail_active: false,
+            live_resolution: ResolutionMode::Fixed { voxel_mm: 0.5 },
+            live_adaptive_stats: None,
+            live_voxels: None,
             button_config: ButtonMappingConfig::default(),
             fps: 0.0,
             working_distance_mm: None,
@@ -444,7 +522,7 @@ pub struct PointCloudBuffer {
     pub revision: u64,
 }
 
-/// Flat GPU-ready triangle mesh buffers.
+/// Flat GPU-ready triangle/quad mesh buffers.
 #[derive(Debug, Clone, Default)]
 pub struct MeshBuffer {
     pub positions: Vec<[f32; 3]>,
@@ -452,6 +530,9 @@ pub struct MeshBuffer {
     pub colors_rgba: Vec<[u8; 4]>,
     pub uvs: Vec<[f32; 2]>,
     pub indices: Vec<[u32; 3]>,
+    /// Optional quad faces (direct dual-grid output). The renderer triangulates
+    /// quads on upload; exporters write them as quad faces where supported.
+    pub quad_indices: Option<Vec<[u32; 4]>>,
     pub deviation_mm: Option<Vec<f32>>,
     pub revision: u64,
 }
@@ -651,14 +732,19 @@ pub struct AppStateSnapshot {
     pub device: DeviceStatus,
     pub available_scanners: Vec<DiscoveredScannerInfo>,
     pub recording_raw: bool,
+    /// Automatic post-seal capture inspection; None until a capture finishes.
+    pub capture_integrity_report: Option<String>,
     pub project_path: Option<PathBuf>,
+    /// Monotonic backend-local generation, advanced only by successful New/Open.
+    pub project_epoch: u64,
     pub scene: Vec<SceneNode>,
     pub active_node: Option<SceneNodeId>,
     pub selection_tool: SelectionTool,
     pub shading_mode: ShadingMode,
-    /// Shared TSDF mesh resolution mode (see `scan_api::resolution`; adaptive fusion
-    /// is not implemented yet — the mode is persisted and displayed only).
+    /// Shared requested TSDF resolution (experimental adaptive replay is opt-in).
     pub mesh_resolution: ResolutionMode,
+    /// Bounded inspection sample of the latest measured reconstruction only.
+    pub voxel_preview: Option<VoxelPreview>,
     pub can_undo: bool,
     pub can_redo: bool,
     pub active_job: Option<JobProgress>,
@@ -666,4 +752,407 @@ pub struct AppStateSnapshot {
     pub markers: Vec<DetectedMarker>,
     pub scanner_pose: Option<ScannerCameraPose>,
     pub laser_lines: Vec<LaserLineSegment>,
+    /// Actual selected archived or latest goal-reconstruction report (8-axis
+    /// profile → saved recipe → measured quality), owned by `mesh_report_node`.
+    pub mesh_report: Option<MeshQualityReport>,
+    /// Actual report owner, independent of the current scene selection.
+    pub mesh_report_node: Option<SceneNodeId>,
+    pub selected_archived_variant: Option<ArchivedVariantSelection>,
+    /// Last successfully applied paired view request, for exact UI acknowledgement.
+    /// Transient view state, not persisted reconstruction metadata.
+    pub archived_variant_show: Option<ArchivedVariantShow>,
+    /// Only the selected record's bounded typed metadata; never TSDF payloads.
+    pub selected_archive_detail: Option<ArchivedVariantDetail>,
+    /// Lightweight persisted-variant metadata for explicit current-project comparison.
+    /// Frozen TSDF bytes are deliberately never published here.
+    pub archived_variants: Vec<ArchivedVariantSummary>,
+}
+
+/// A cube in reconstruction-local millimetres. `fine` distinguishes adaptive leaves.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VoxelDisplayCell {
+    pub min_mm: [f32; 3],
+    pub size_mm: f32,
+    pub fine: bool,
+}
+
+/// Maximum number of actual live leaves transferred per surface refresh.
+pub const LIVE_CELL_LIMIT: usize = 512;
+
+#[derive(Debug, Clone, Copy)]
+pub struct LiveVoxelDiagnostic {
+    pub cell: VoxelDisplayCell,
+    pub complexity: f32,
+    pub sigma_mm: Option<f32>,
+    pub frames: u32,
+    pub reason: &'static str,
+}
+
+#[derive(Debug, Clone)]
+pub struct LiveVoxelPreview {
+    pub project_epoch: u64,
+    pub node: SceneNodeId,
+    pub cells: std::sync::Arc<[LiveVoxelDiagnostic]>,
+}
+
+#[derive(Debug, Clone)]
+pub struct VoxelPreview {
+    pub project_epoch: u64,
+    pub node: SceneNodeId,
+    pub cells: std::sync::Arc<[VoxelDisplayCell]>,
+}
+
+/// Explicit view-only intent; IDs alone are not safe across project replacement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArchivedVariantSelection {
+    pub project_epoch: u64,
+    pub result_node: SceneNodeId,
+    pub iteration_id: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArchivedDeviationPolicy {
+    ApproximateMissingCornerFillCropIgnored,
+}
+
+/// Atomic, project-bound view switch. Only these partners' visibility changes.
+/// Does not control scanner-follow; consumers must gate unsupported live views.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArchivedVariantShow {
+    pub selection: ArchivedVariantSelection,
+    pub peer: Option<ArchivedVariantSelection>,
+    /// Caller-generated correlation identity; never reuse within a UI session.
+    pub request_id: u64,
+}
+
+/// Saved repair settings, including defaults and every actually attempted retry.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArchivedRepairParams {
+    pub smooth_iterations_flat: u32,
+    pub smooth_iterations_round: u32,
+    pub smooth_lambda: f32,
+    pub round_strength: f32,
+    pub artifact_extra_iterations: u32,
+    pub edge_angle_deg: f32,
+    pub flat_tolerance_deg: f32,
+    pub cluster_tolerance_deg: f32,
+    pub artifact_residual: f32,
+    pub artifact_view_diversity: f32,
+    pub spike_sigma: f32,
+    pub spike_abs_mm: f32,
+    pub spike_max_pull_mm: f32,
+    pub sharpen_iterations: u32,
+    pub sharpen_max_snap_mm: f32,
+    pub sharpen_snap_range_mm: f32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArchivedVariantSettings {
+    pub goals: MeshGoals,
+    pub voxel_mm: f32,
+    pub method: ReconstructionMethod,
+    pub topology: MeshOutputTopology,
+    pub requested: MeshRecipe,
+    pub effective: MeshRecipe,
+    pub requested_repair: ArchivedRepairParams,
+    pub applied_repair: Option<ArchivedRepairParams>,
+    pub repair_attempts: Vec<ArchivedRepairParams>,
+    pub safety_budget_mm: f32,
+    pub deviation_policy: ArchivedDeviationPolicy,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArchivedVariantDetail {
+    pub detail_version: u8,
+    pub result_node: SceneNodeId,
+    pub iteration_id: u64,
+    pub source_node: SceneNodeId,
+    pub source_revision: Option<u64>,
+    /// Stored monotonic microseconds, NOT a calendar timestamp.
+    pub created_monotonic_us: i64,
+    pub algorithm: String,
+    pub algorithm_version: String,
+    /// Literal historical value; unknown is never replaced by current device data.
+    pub calibration_ref: String,
+    pub source_raw: Option<String>,
+    pub input_sha256: [u8; 32],
+    pub parameter_sha256: [u8; 32],
+    pub result_sha256: [u8; 32],
+    pub settings: ArchivedVariantSettings,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArchivedVariantSummary {
+    pub iteration_id: u64,
+    pub result_node: SceneNodeId,
+    pub source_node: SceneNodeId,
+    pub input_sha256: [u8; 32],
+    pub voxel_mm: f32,
+    pub observed_count: usize,
+    pub unknown_count: usize,
+    pub deviation_rms_mm: f32,
+}
+
+// ---------------------------------------------------------------------------
+// Goal-directed meshing: 8 user-facing target axes → derived recipe → metrics.
+// ---------------------------------------------------------------------------
+
+/// Face topology produced by goal-directed reconstruction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MeshOutputTopology {
+    /// Standard triangle output (two triangles per sign-changing grid edge).
+    #[default]
+    Triangles,
+    /// Direct quad output: one quad per sign-changing grid edge, no intermediate
+    /// triangulation.
+    Quads,
+}
+
+/// Dual-surface reconstruction strategy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReconstructionMethod {
+    /// Surface Nets: mass-point vertex placement. Fast, very smooth.
+    #[default]
+    SurfaceNets,
+    /// Dual Contouring: Hermite edge data + per-cell QEF with in-cell clamp.
+    /// Reconstructs sharp edges and corners burr-free at higher compute cost.
+    DualContouring,
+}
+
+/// The eight user-adjustable target axes of goal-directed meshing, each in `0.0..=1.0`.
+/// Higher is *more* of the named property (e.g. more edge sharpness, more smoothing).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MeshGoals {
+    /// Kantenschärfe — sharp-edge reconstruction (QEF snap strength).
+    pub edge_sharpness: f32,
+    /// Flächenglättung — smoothing strength on planar regions.
+    pub surface_smoothness: f32,
+    /// Grat- und Spitzenunterdrückung — burr/spike suppression aggressiveness.
+    pub burr_suppression: f32,
+    /// Detailerhalt — keep fine detail (limits smoothing & filtering).
+    pub detail_preservation: f32,
+    /// Maß- und Formtreue — dimensional accuracy (strict voxel gating, low drift).
+    pub dimensional_accuracy: f32,
+    /// Gleichmäßige Rundungen — uniform rounds (round-region smoothing).
+    pub roundness: f32,
+    /// Konturschließung — hole filling perimeter budget.
+    pub contour_closing: f32,
+    /// Mesh-Vereinfachung — triangle/quad budget reduction.
+    pub simplification: f32,
+}
+
+impl Default for MeshGoals {
+    fn default() -> Self {
+        Self::BALANCED
+    }
+}
+
+impl MeshGoals {
+    pub const METROLOGY: Self = Self {
+        edge_sharpness: 0.90,
+        surface_smoothness: 0.25,
+        burr_suppression: 0.80,
+        detail_preservation: 0.80,
+        dimensional_accuracy: 0.95,
+        roundness: 0.50,
+        contour_closing: 0.30,
+        simplification: 0.05,
+    };
+    pub const BALANCED: Self = Self {
+        edge_sharpness: 0.60,
+        surface_smoothness: 0.55,
+        burr_suppression: 0.60,
+        detail_preservation: 0.60,
+        dimensional_accuracy: 0.70,
+        roundness: 0.60,
+        contour_closing: 0.50,
+        simplification: 0.30,
+    };
+    pub const ORGANIC: Self = Self {
+        edge_sharpness: 0.25,
+        surface_smoothness: 0.85,
+        burr_suppression: 0.70,
+        detail_preservation: 0.40,
+        dimensional_accuracy: 0.60,
+        roundness: 0.85,
+        contour_closing: 0.80,
+        simplification: 0.30,
+    };
+    pub const PREVIEW: Self = Self {
+        edge_sharpness: 0.40,
+        surface_smoothness: 0.50,
+        burr_suppression: 0.50,
+        detail_preservation: 0.30,
+        dimensional_accuracy: 0.50,
+        roundness: 0.50,
+        contour_closing: 0.60,
+        simplification: 0.85,
+    };
+
+    /// Axis order around the radar diagram: short label, full name, value accessor.
+    pub const AXIS_COUNT: usize = 8;
+
+    pub fn get(&self, axis: usize) -> f32 {
+        match axis {
+            0 => self.edge_sharpness,
+            1 => self.surface_smoothness,
+            2 => self.burr_suppression,
+            3 => self.detail_preservation,
+            4 => self.dimensional_accuracy,
+            5 => self.roundness,
+            6 => self.contour_closing,
+            _ => self.simplification,
+        }
+    }
+
+    pub fn set(&mut self, axis: usize, value: f32) {
+        let v = value.clamp(0.0, 1.0);
+        match axis {
+            0 => self.edge_sharpness = v,
+            1 => self.surface_smoothness = v,
+            2 => self.burr_suppression = v,
+            3 => self.detail_preservation = v,
+            4 => self.dimensional_accuracy = v,
+            5 => self.roundness = v,
+            6 => self.contour_closing = v,
+            _ => self.simplification = v,
+        }
+    }
+
+    pub fn axis_label(axis: usize) -> &'static str {
+        [
+            "Kantenschärfe",
+            "Flächenglättung",
+            "Gratunterdrückung",
+            "Detailerhalt",
+            "Maß- & Formtreue",
+            "Gleichm. Rundungen",
+            "Konturschließung",
+            "Vereinfachung",
+        ][axis.min(7)]
+    }
+
+    pub fn axis_short(axis: usize) -> &'static str {
+        [
+            "Kante", "Fläche", "Grat", "Detail", "Maß", "Rundung", "Kontur", "Vereinf.",
+        ][axis.min(7)]
+    }
+}
+
+/// Concrete algorithm parameters derived from [`MeshGoals`] plus mesh context.
+/// The backend maps this onto scan-slam `ExtractOptions` and scan-geom `RepairParams`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MeshRecipe {
+    pub method: ReconstructionMethod,
+    pub min_weight: f32,
+    pub min_obs_frames: u16,
+    pub smooth_iterations_flat: u32,
+    pub smooth_iterations_round: u32,
+    pub smooth_lambda: f32,
+    pub round_strength: f32,
+    pub edge_angle_deg: f32,
+    pub sharpen_iterations: u32,
+    pub sharpen_max_snap_mm: f32,
+    pub spike_sigma: f32,
+    pub spike_abs_mm: f32,
+    pub spike_max_pull_mm: f32,
+    pub artifact_residual: f32,
+    pub hole_fill_max_perimeter_mm: f32,
+    pub decimate_keep_ratio: f32,
+}
+
+/// Derive the concrete reconstruction/repair recipe from the eight goal axes.
+/// `voxel_mm` is the scan-time TSDF voxel size (scales all absolute thresholds).
+pub fn derive_mesh_recipe(goals: &MeshGoals, voxel_mm: f32) -> MeshRecipe {
+    let g = goals;
+    // Route through the central resolution domain (0.02–2.00 mm, non-finite fallback)
+    // instead of a silent local clamp.
+    let voxel = crate::resolution::normalize_voxel_mm(voxel_mm).effective_mm;
+    let lerp = |a: f32, b: f32, t: f32| a + (b - a) * t.clamp(0.0, 1.0);
+    MeshRecipe {
+        // Dual Contouring pays off when sharp edges matter; Surface Nets is the
+        // fast default for smooth/organic profiles.
+        method: if g.edge_sharpness > 0.55 {
+            ReconstructionMethod::DualContouring
+        } else {
+            ReconstructionMethod::SurfaceNets
+        },
+        // Strict observation gating for accuracy/detail, lenient for fast previews.
+        min_weight: lerp(1.0, 2.5, g.dimensional_accuracy * (1.0 - 0.5 * g.detail_preservation)),
+        min_obs_frames: if g.dimensional_accuracy > 0.75 { 2 } else { 1 },
+        smooth_iterations_flat: (lerp(0.0, 12.0, g.surface_smoothness) * (1.0 - 0.4 * g.detail_preservation)).round() as u32,
+        smooth_iterations_round: (lerp(0.0, 9.0, g.roundness) * (1.0 - 0.3 * g.detail_preservation)).round() as u32,
+        smooth_lambda: lerp(0.35, 0.62, g.surface_smoothness),
+        round_strength: lerp(0.45, 0.85, g.roundness),
+        // More edge sharpness → detect shallower dihedrals as edges.
+        edge_angle_deg: lerp(46.0, 34.0, g.edge_sharpness),
+        sharpen_iterations: lerp(0.0, 4.0, g.edge_sharpness).round() as u32,
+        sharpen_max_snap_mm: (0.35 * voxel * lerp(0.5, 1.5, g.edge_sharpness)).clamp(0.02, 0.5),
+        // More suppression → lower outlier threshold and stronger pull.
+        spike_sigma: lerp(5.0, 2.8, g.burr_suppression),
+        spike_abs_mm: (0.12 * voxel).max(0.05),
+        spike_max_pull_mm: (0.5 * voxel * lerp(0.4, 1.2, g.burr_suppression)).clamp(0.05, 1.0),
+        artifact_residual: lerp(0.38, 0.18, g.burr_suppression),
+        hole_fill_max_perimeter_mm: lerp(2.0, 140.0, g.contour_closing.powf(1.3)),
+        decimate_keep_ratio: if g.simplification < 0.05 {
+            1.0
+        } else {
+            lerp(1.0, 0.08, g.simplification)
+        },
+    }
+}
+
+/// Measured outcome metrics of the last goal-directed reconstruction.
+#[derive(Debug, Clone, Default)]
+pub struct MeshQualityReport {
+    /// Radar priorities remain user requests, never overwritten by safety retries.
+    pub requested_goals: MeshGoals,
+    pub requested_recipe: Option<MeshRecipe>,
+    pub effective_recipe: Option<MeshRecipe>,
+    /// Measured stage attempts, including rejected candidates and rollbacks.
+    pub safety_attempts: Vec<MeshSafetyAttempt>,
+    pub deviation_observed_count: usize,
+    pub deviation_unknown_count: usize,
+    /// Name of the source node the mesh was reconstructed from.
+    pub source_name: String,
+    /// True when reconstructed directly from the retained scan-time TSDF volume
+    /// (with full quality fields); false for the point-cloud fallback.
+    pub used_retained_volume: bool,
+    pub method: ReconstructionMethod,
+    pub topology: MeshOutputTopology,
+    pub voxel_mm: f32,
+    pub vertex_count: usize,
+    pub triangle_count: usize,
+    pub quad_count: usize,
+    // Region classification (flat / round / edge / artifact vertex counts).
+    pub flat_count: usize,
+    pub round_count: usize,
+    pub edge_count: usize,
+    pub artifact_count: usize,
+    pub spikes_suppressed: usize,
+    pub holes_filled: usize,
+    /// Mean dihedral angle across classified edges after repair (deg).
+    pub edge_dihedral_deg: f32,
+    // Deviation of the result against the original scan surface (mm).
+    pub deviation_mean_mm: f32,
+    pub deviation_rms_mm: f32,
+    pub deviation_p95_mm: f32,
+    pub deviation_max_mm: f32,
+    /// Triangle-count ratio after simplification (1.0 = untouched).
+    pub decimated_to_ratio: f32,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MeshSafetyAttempt {
+    pub stage: String,
+    pub attempt: usize,
+    pub accepted: bool,
+    pub reason: String,
+    pub vertices: usize,
+    pub faces: usize,
+    pub max_edge_mm: f32,
+    pub max_aspect: f32,
+    pub invalid: usize,
+    pub degenerate: usize,
+    pub parameter: f32,
 }

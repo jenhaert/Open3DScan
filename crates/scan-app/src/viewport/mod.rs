@@ -12,6 +12,10 @@ mod picking;
 mod single;
 mod split;
 mod toolbar;
+#[cfg(feature = "experimental-t14")]
+mod voxels;
+#[cfg(test)]
+mod variant_tests;
 
 use egui::{Pos2, Rect};
 use scan_api::{AppStateSnapshot, ScannerBackend, SceneNodeId, UiCommand};
@@ -73,7 +77,7 @@ impl ViewportWidget {
     }
 
     pub fn zoom_camera(&mut self, scroll_delta: f32) {
-        self.main_pane.camera.zoom(scroll_delta);
+        self.main_pane.zoom(scroll_delta);
     }
 
     #[allow(clippy::too_many_arguments)]

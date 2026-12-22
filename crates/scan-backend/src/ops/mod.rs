@@ -3,9 +3,19 @@
 
 mod align;
 mod edit;
+#[cfg(test)]
+mod goal_stress_tests;
 mod mesh;
 mod metrology;
 mod project;
+#[cfg(test)]
+pub(crate) mod source_workflow_tests;
+#[cfg(test)]
+mod t2_sensor_stream_tests;
+// T14 is preserved for explicit diagnostic builds, not the capture RC.
+#[cfg(feature = "experimental-t14")]
+pub mod derived_fusion;
+mod sources;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -61,6 +71,9 @@ pub fn handle_edit_cmd(
         _ => edit::handle_point_edit_cmd(store, state, events, cmd),
     };
 
+    if res.is_ok() {
+        store.sync_source_support();
+    }
     if res.is_ok()
         && let Some(snap) = before
     {
@@ -78,12 +91,22 @@ pub fn handle_edit_cmd(
 #[derive(Clone)]
 pub(crate) struct SceneSnapshot {
     label: String,
+    volumes: HashMap<SceneNodeId, Arc<std::sync::Mutex<scan_slam::TsdfVolume>>>,
+    volume_poses: HashMap<SceneNodeId, Pose3>,
+    merged_sources: HashMap<SceneNodeId, Vec<sources::TsdfSource>>,
     clouds: HashMap<SceneNodeId, Arc<PointCloudBuffer>>,
     meshes: HashMap<SceneNodeId, Arc<MeshBuffer>>,
     cross_sections: HashMap<SceneNodeId, Vec<[f64; 2]>>,
     scene: Vec<SceneNode>,
     active_node: Option<SceneNodeId>,
     markers: Vec<DetectedMarker>,
+    iterations: HashMap<SceneNodeId, Vec<scan_io::project::ProjectIteration>>,
+    mesh_report: Option<scan_api::MeshQualityReport>,
+    mesh_report_node: Option<SceneNodeId>,
+    selected_archived_variant: Option<scan_api::ArchivedVariantSelection>,
+    selected_archive_detail: Option<scan_api::ArchivedVariantDetail>,
+    archived_variants: Vec<scan_api::ArchivedVariantSummary>,
+    shading_mode: scan_api::ShadingMode,
 }
 
 /// Mutable scene store shared by both live and mock backends.
@@ -92,6 +115,27 @@ pub struct SceneStore {
     pub clouds: HashMap<SceneNodeId, Arc<PointCloudBuffer>>,
     pub meshes: HashMap<SceneNodeId, Arc<MeshBuffer>>,
     pub cross_sections: HashMap<SceneNodeId, Vec<[f64; 2]>>,
+    /// Retained scan-time TSDF volumes per scan node (live hardware backend only).
+    /// These hold the *original, unedited* fusion with all quality fields (weights,
+    /// observation counts, residual EMAs, view-direction masks) so goal-directed
+    /// meshing reconstructs from the scan-time volume instead of rebuilding a
+    /// second volume from the extracted point cloud. Empty for the mock backend and
+    /// imported clouds.
+    pub volumes: HashMap<SceneNodeId, Arc<std::sync::Mutex<scan_slam::tsdf::TsdfVolume>>>,
+    /// Original fusion coordinates to the baked cloud coordinate frame.
+    pub volume_poses: HashMap<SceneNodeId, Pose3>,
+    pub(crate) merged_sources: HashMap<SceneNodeId, Vec<sources::TsdfSource>>,
+    /// Rich retained archives are result-owned; legacy scalar histories remain
+    /// source-owned. Save/Open preserve both without inventing legacy details.
+    pub(crate) iterations: HashMap<SceneNodeId, Vec<scan_io::project::ProjectIteration>>,
+    pub(crate) iteration_seq: u64,
+    /// Origin for literal relative rich-archive bindings; SaveAs must not rebase
+    /// historical references merely because the destination path changed.
+    pub(crate) iteration_base_path: Option<std::path::PathBuf>,
+    /// Immutable completed captures belong to the project even without a scene
+    /// node/iteration (for example Arm → Stop before scanning). Absolute paths in
+    /// memory; portable serialization rewrites them to bundled entry names.
+    pub(crate) capture_dependencies: Vec<scan_io::project::ProjectDependency>,
     /// Shared TSDF mesh resolution mode (see `scan_api::resolution`). Adaptive fusion
     /// is not implemented yet: the mode is stored, persisted and displayed only.
     pub mesh_resolution: ResolutionMode,
@@ -101,6 +145,118 @@ pub struct SceneStore {
 }
 
 impl SceneStore {
+    pub(crate) fn select_archived_variant(
+        &self, state: &mut AppStateSnapshot, selection: scan_api::ArchivedVariantSelection,
+    ) -> Result<(), String> {
+        let (report, selected_detail) = self.archived_variant_report(state, selection)?;
+        state.mesh_report = Some(report);
+        state.mesh_report_node = Some(selection.result_node);
+        state.selected_archived_variant = Some(selection);
+        state.selected_archive_detail = selected_detail;
+        state.active_node = Some(selection.result_node);
+        state.markers.clear();
+        state.device.detected_markers = 0;
+        Ok(())
+    }
+
+    pub(crate) fn show_archived_variant(
+        &self, state: &mut AppStateSnapshot, request: scan_api::ArchivedVariantShow,
+    ) -> Result<(), String> {
+        if let Some(peer) = request.peer {
+            if peer.result_node == request.selection.result_node {
+                return Err("Archived self-comparison is not supported".into());
+            }
+            // Reuse the full selection validator/conversions before any mutation.
+            self.archived_variant_report(state, peer)?;
+        }
+        self.select_archived_variant(state, request.selection)?;
+        for node in &mut state.scene {
+            if node.id == request.selection.result_node {
+                node.visible = true;
+            } else if request.peer.is_some_and(|p| p.result_node == node.id) {
+                node.visible = false;
+            }
+        }
+        state.archived_variant_show = Some(request);
+        Ok(())
+    }
+
+    fn archived_variant_report(
+        &self, state: &AppStateSnapshot, selection: scan_api::ArchivedVariantSelection,
+    ) -> Result<(scan_api::MeshQualityReport, Option<scan_api::ArchivedVariantDetail>), String> {
+        if selection.project_epoch != state.project_epoch {
+            return Err("Stale archived selection from another project generation".into());
+        }
+        let record = self.iterations.get(&selection.result_node)
+            .and_then(|records| records.iter().find(|r| r.id == selection.iteration_id))
+            .ok_or("Archived result/iteration not found in current project")?;
+        let detail = record.detail.as_ref().ok_or("Iteration has no archived detail")?;
+        if detail.result_node_id != selection.result_node.0
+            || !self.meshes.contains_key(&selection.result_node)
+            || !state.scene.iter().any(|n| n.id == selection.result_node) {
+            return Err("Archived result binding missing in current project".into());
+        }
+        let decoded = scan_io::variant_codec::Report::decode(&detail.report).map_err(|e| e.to_string())?;
+        let report = mesh::archive_codec::report_api(&decoded)?;
+        let selected_detail = mesh::archive_codec::selected_detail(record)?;
+        Ok((report, selected_detail))
+    }
+
+    /// Historical result geometry, deviation and transform are immutable.
+    pub(crate) fn require_editable_result(&self, id: SceneNodeId) -> Result<(), String> {
+        if self
+            .iterations
+            .get(&id)
+            .is_some_and(|records| records.iter().any(|r| r.detail.is_some()))
+        {
+            return Err("Archived variant; create a new variant or editable copy before modifying historical geometry, deviation or transform".into());
+        }
+        Ok(())
+    }
+
+    /// Delete only this node's ownership. Merged children retain their own source
+    /// references and remain reconstructible after an original scan is deleted.
+    pub(crate) fn delete_node(
+        &mut self,
+        id: SceneNodeId,
+        state: &mut AppStateSnapshot,
+        events: &mut Vec<BackendEvent>,
+    ) {
+        if !state.scene.iter().any(|n| n.id == id) {
+            return;
+        }
+        let before = self.capture_snapshot(state, "Delete Node");
+        state.scene.retain(|n| n.id != id);
+        self.clouds.remove(&id);
+        self.meshes.remove(&id);
+        self.cross_sections.remove(&id);
+        self.volumes.remove(&id);
+        self.volume_poses.remove(&id);
+        self.merged_sources.remove(&id);
+        // Result-owned rich archives are deleted with their geometry; legacy
+        // source-owned scalar records remain readable when a source is removed.
+        self.iterations.remove(&id);
+        state.archived_variants.retain(|v| v.result_node != id);
+        if state.mesh_report_node == Some(id) {
+            state.mesh_report = None;
+            state.mesh_report_node = None;
+            state.selected_archived_variant = None;
+            state.selected_archive_detail = None;
+        }
+        if state.active_node == Some(id) {
+            state.active_node = state.scene.first().map(|n| n.id);
+        }
+        state.markers = state
+            .active_node
+            .and_then(|id| self.clouds.get(&id))
+            .map(|c| c.markers.clone())
+            .unwrap_or_default();
+        state.device.detected_markers = state.markers.len();
+        state.device.total_points = self.clouds.values().map(|c| c.positions.len()).sum();
+        self.push_undo(before, state);
+        events.push(BackendEvent::NodeUpdated(id));
+    }
+
     pub fn new() -> Self {
         Self {
             next_id: 1,
@@ -121,12 +277,22 @@ impl SceneStore {
     ) -> SceneSnapshot {
         SceneSnapshot {
             label: label.into(),
+            volumes: self.volumes.clone(),
+            volume_poses: self.volume_poses.clone(),
+            merged_sources: self.merged_sources.clone(),
             clouds: self.clouds.clone(),
             meshes: self.meshes.clone(),
             cross_sections: self.cross_sections.clone(),
             scene: state.scene.clone(),
             active_node: state.active_node,
             markers: state.markers.clone(),
+            iterations: self.iterations.clone(),
+            mesh_report: state.mesh_report.clone(),
+            mesh_report_node: state.mesh_report_node,
+            selected_archived_variant: state.selected_archived_variant,
+            selected_archive_detail: state.selected_archive_detail.clone(),
+            archived_variants: state.archived_variants.clone(),
+            shading_mode: state.shading_mode,
         }
     }
 
@@ -157,11 +323,21 @@ impl SceneStore {
         events: &mut Vec<BackendEvent>,
     ) {
         self.clouds = snap.clouds;
+        self.volumes = snap.volumes;
+        self.volume_poses = snap.volume_poses;
+        self.merged_sources = snap.merged_sources;
         self.meshes = snap.meshes;
         self.cross_sections = snap.cross_sections;
         state.scene = snap.scene;
         state.active_node = snap.active_node;
         state.markers = snap.markers;
+        self.iterations = snap.iterations;
+        state.mesh_report = snap.mesh_report;
+        state.mesh_report_node = snap.mesh_report_node;
+        state.selected_archived_variant = snap.selected_archived_variant;
+        state.selected_archive_detail = snap.selected_archive_detail;
+        state.archived_variants = snap.archived_variants;
+        state.shading_mode = snap.shading_mode;
         state.device.detected_markers = state.markers.len();
         state.device.total_points = state
             .scene
@@ -363,7 +539,20 @@ pub(crate) fn apply_pose_to_node(
     target: SceneNodeId,
     pose: &Pose3,
 ) -> Result<(), String> {
+    store.require_editable_result(target)?;
     if let Some(buf_arc) = store.clouds.get_mut(&target) {
+        if let Some(sources) = store.merged_sources.get_mut(&target) {
+            for source in sources {
+                source.pose = pose.compose(&source.pose);
+                for owner in &mut source.owners {
+                    *owner = pose.transform_point(owner.map(f64::from)).map(|v| v as f32);
+                }
+            }
+        }
+        if store.volumes.contains_key(&target) {
+            let previous = store.volume_poses.entry(target).or_default();
+            *previous = pose.compose(previous);
+        }
         let buf = Arc::make_mut(buf_arc);
         for p in &mut buf.positions {
             let q = pose.transform_point([p[0] as f64, p[1] as f64, p[2] as f64]);
@@ -707,6 +896,7 @@ mod tests {
                 colors_rgba: vec![[200, 200, 200, 255]; 3],
                 uvs: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
                 indices: vec![[0, 1, 2]],
+                quad_indices: None,
                 deviation_mm: None,
                 revision: 1,
             }),
@@ -764,5 +954,83 @@ mod tests {
         assert_eq!(store2.meshes[&mesh_id].indices, vec![[0, 1, 2]]);
         assert_eq!(state2.markers.len(), 1);
         assert_eq!(state2.device.total_points, 2);
+    }
+}
+
+#[cfg(test)]
+mod atomic_save_tests {
+    use super::*;
+    use scan_api::ProjectCmd;
+
+    #[test]
+    fn t10_atomic_save_leaves_no_tmp_and_survives_stale_tmp() {
+        let mut store = SceneStore::new();
+        let mut state = AppStateSnapshot::default();
+        let mut events = Vec::new();
+        let id = store.alloc_id();
+        store.clouds.insert(
+            id,
+            Arc::new(scan_api::PointCloudBuffer {
+                positions: vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]],
+                point_spacing_mm: 1.0,
+                revision: 1,
+                ..Default::default()
+            }),
+        );
+        state.scene.push(scan_api::SceneNode {
+            id,
+            name: "cloud".into(),
+            kind: scan_api::SceneNodeKind::PointCloud,
+            visible: true,
+            locked: false,
+            vertex_count: 3,
+            triangle_count: 0,
+            bounds_mm: compute_bounds(&[[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]]),
+            transform: identity_mat4(),
+        });
+        let dir = std::env::temp_dir().join(format!("raptor-atomic-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("project.raptor-proj");
+        // Simulate a stale temp file from an interrupted earlier save.
+        std::fs::write(
+            dir.join("project.raptor-proj.tmp"),
+            b"garbage from interrupted save",
+        )
+        .unwrap();
+        handle_project_cmd(
+            &mut store,
+            &mut state,
+            &mut events,
+            ProjectCmd::SaveProject(path.clone()),
+        )
+        .unwrap();
+        assert!(path.exists());
+        assert_eq!(
+            std::fs::read(dir.join("project.raptor-proj.tmp")).unwrap(),
+            b"garbage from interrupted save",
+            "stale staging belongs to another operation and must remain untouched"
+        );
+        assert!(
+            !std::fs::read_dir(&dir).unwrap().any(|entry| {
+                entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(".tmp-")
+            }),
+            "this save must clean up its own unique staging file"
+        );
+        // The project still opens cleanly afterwards.
+        let mut fresh = SceneStore::new();
+        let mut opened = AppStateSnapshot::default();
+        handle_project_cmd(
+            &mut fresh,
+            &mut opened,
+            &mut Vec::new(),
+            ProjectCmd::OpenProject(path.clone()),
+        )
+        .unwrap();
+        assert_eq!(opened.scene.len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

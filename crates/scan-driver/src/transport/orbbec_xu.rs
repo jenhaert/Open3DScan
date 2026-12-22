@@ -337,19 +337,53 @@ impl<'a> OrbbecXuClient<'a> {
         Ok(parse_work_mode_list(&raw))
     }
 
-    /// Switch firmware work mode by name via dynamic `PROP_WORK_MODE_LIST` (`4037`) lookup,
-    /// falling back to the verified hardcoded payload for `fallback` if `4037` is unavailable.
-    pub fn set_work_mode_by_name(&self, name: &str, fallback: WorkMode) -> io::Result<()> {
+    /// Parse a firmware version string like `"1.4.8"` into `(major, minor, patch)`.
+    /// Tolerant of suffixes (`"1.5.9-beta"`) and garbage (returns `(0, 0, 0)`).
+    pub fn parse_fw_version(s: &str) -> (u32, u32, u32) {
+        let nums: Vec<u32> = s
+            .trim()
+            .split(|c: char| !c.is_ascii_digit())
+            .filter_map(|p| p.parse::<u32>().ok())
+            .collect();
+        (
+            nums.first().copied().unwrap_or(0),
+            nums.get(1).copied().unwrap_or(0),
+            nums.get(2).copied().unwrap_or(0),
+        )
+    }
+
+    /// Switch work mode strictly by dynamic `PROP_WORK_MODE_LIST` (`4037`) name lookup —
+    /// NO hardcoded fallback payload. Used on FW ≥ 1.5 where the 1.4.x-era fallback bytes
+    /// are unverified: a missing/renamed mode fails loudly instead of silently writing
+    /// stale mode data.
+    pub fn set_work_mode_by_name_strict(&self, name: &str) -> io::Result<()> {
         let _ = self.set_int(PROP_LASER_STREAM_SYNC, 0);
         let _ = self.set_int(2019, 0);
-        if let Ok(entries) = self.get_work_mode_list()
-            && let Some(entry) = entries
-                .iter()
-                .find(|e| e.name.eq_ignore_ascii_case(name.trim()))
-        {
-            return self.set_struct_ext(PROP_WORK_MODE, &entry.to_set_payload());
+        let entries = self.get_work_mode_list()?;
+        let entry = entries
+            .iter()
+            .find(|e| e.name.eq_ignore_ascii_case(name.trim()))
+            .ok_or_else(|| {
+                io::Error::other(format!(
+                    "work mode '{name}' not in FW mode list ({} entries) — refusing stale fallback payload",
+                    entries.len()
+                ))
+            })?;
+        self.set_struct_ext(PROP_WORK_MODE, &entry.to_set_payload())
+    }
+
+    /// Switch firmware work mode by name via dynamic `PROP_WORK_MODE_LIST` (`4037`) lookup,
+    /// falling back to the verified hardcoded payload for `fallback` if `4037` is unavailable.
+    /// The fallback is for FW ≤ 1.4 only (FW gating — see `OrbbecSession::start`).
+    pub fn set_work_mode_by_name(&self, name: &str, fallback: WorkMode) -> io::Result<()> {
+        match self.set_work_mode_by_name_strict(name) {
+            Ok(()) => Ok(()),
+            Err(_) => {
+                let _ = self.set_int(PROP_LASER_STREAM_SYNC, 0);
+                let _ = self.set_int(2019, 0);
+                self.set_struct_ext(PROP_WORK_MODE, &fallback.payload_bytes())
+            }
         }
-        self.set_struct_ext(PROP_WORK_MODE, &fallback.payload_bytes())
     }
 
     /// Switch the CR-Scan Raptor firmware work mode (`LaserLines`, `ChipScaleSpeckle`, `SensorBinnedSpeckle`).

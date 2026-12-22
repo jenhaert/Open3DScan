@@ -3,6 +3,17 @@
 //! Operates strictly on flat `&[f32]` / `&[u32]` slices for offline batch actions
 //! (Taubin smoothing, normal recomputation, boundary-loop hole filling).
 
+pub mod goal_repair;
+pub mod safety;
+#[cfg(test)]
+mod goal_stress_tests;
+
+pub use goal_repair::{
+    boundary_loop_count, deviation_to_cloud, fill_boundary_holes, goal_repair, mean_edge_length,
+    recompute_normals_mixed, tris_to_quads_coplanar, RegionClass, RepairMesh, RepairParams,
+    RepairReport, VertexQuality,
+};
+
 unsafe extern "C" {
     fn raptor_taubin_smooth(
         positions_xyz: *mut f32,

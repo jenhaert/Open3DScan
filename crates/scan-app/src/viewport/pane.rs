@@ -18,6 +18,8 @@ pub struct ViewportPane {
     pub renderer: Option<ViewportRenderer>,
     pub texture_id: Option<TextureId>,
     pub camera: OrbitCamera,
+    #[cfg(feature = "experimental-t14")]
+    pub voxel_saved_near: Option<f32>,
 }
 
 impl ViewportPane {
@@ -26,6 +28,8 @@ impl ViewportPane {
             renderer: None,
             texture_id: None,
             camera: OrbitCamera::default(),
+            #[cfg(feature = "experimental-t14")]
+            voxel_saved_near: None,
         };
         pane.ensure_initialized(render_state, width, height);
         pane
@@ -36,6 +40,8 @@ impl ViewportPane {
             renderer: None,
             texture_id: None,
             camera: OrbitCamera::default(),
+            #[cfg(feature = "experimental-t14")]
+            voxel_saved_near: None,
         }
     }
 
@@ -68,7 +74,7 @@ impl ViewportPane {
         if response.hovered() {
             let scroll = ui.input(|i| i.smooth_scroll_delta.y);
             if scroll.abs() > 0.0 {
-                self.camera.zoom(scroll);
+                self.zoom(scroll);
                 moved = true;
             }
         }
@@ -90,6 +96,17 @@ impl ViewportPane {
             }
         }
         moved
+    }
+
+    pub fn zoom(&mut self, scroll_delta: f32) {
+        // A camera in voxel inspection can zoom below the usual 15 mm limit.
+        #[cfg(feature = "experimental-t14")]
+        if self.voxel_saved_near.is_some() {
+            let factor = (1.0 - scroll_delta * 0.0015).clamp(0.5, 2.0);
+            self.camera.distance = (self.camera.distance * factor).clamp(0.05, 4500.0);
+            return;
+        }
+        self.camera.zoom(scroll_delta);
     }
 
     /// Upload the requested scene nodes, 3D markers, and optional laser lines, render into the

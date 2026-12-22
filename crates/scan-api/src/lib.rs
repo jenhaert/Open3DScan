@@ -6,6 +6,8 @@
 
 pub mod backend;
 pub mod commands;
+pub mod memory;
+pub mod reconstruction;
 pub mod resolution;
 pub mod types;
 

@@ -2,6 +2,10 @@
 //! and 7-line blue laser ray-plane triangulation for the Creality CR-Scan Raptor.
 
 pub mod board;
+pub mod cal_store;
+pub mod calibrate_solve;
+pub mod capture;
+pub mod cbr1;
 pub mod geometry;
 pub mod model;
 pub mod orbbec_flash;

@@ -300,27 +300,20 @@ pub(super) fn handle_align_cmd(
             );
         }
         EditCmd::MergeScans { sources, voxel_mm } => {
+            let mut sources = sources;
+            sources.sort_unstable_by_key(|id| id.0);
+            sources.dedup();
+            if !voxel_mm.is_finite() || voxel_mm <= 0.0 {
+                return Err("Merge voxel size must be positive and finite".into());
+            }
             if sources.len() < 2 {
                 return Err("Select at least 2 scans to merge".into());
             }
-            // Central resolution normalization (no silent off-by-default clamps).
-            let res = scan_api::resolution::normalize_voxel_mm(voxel_mm);
-            if res.clamped {
-                push_log(
-                    state,
-                    events,
-                    LogLevel::Warn,
-                    format!(
-                        "Requested merge voxel {:.2} mm outside supported range — using {:.2} mm",
-                        res.requested_mm, res.effective_mm
-                    ),
-                );
-            }
-            let voxel_mm = res.effective_mm;
             type MergeCloud = (Vec<[f64; 3]>, Vec<[f64; 3]>, Vec<[u8; 3]>);
             let mut scan_data: Vec<MergeCloud> = Vec::with_capacity(sources.len());
             let mut merged_markers: Vec<DetectedMarker> = Vec::new();
             let mut min_spacing = f32::INFINITY;
+            let mut retained = Vec::new();
 
             for &id in &sources {
                 let Some(cloud) = store.clouds.get(&id) else {
@@ -355,6 +348,24 @@ pub(super) fn handle_align_cmd(
                 } else {
                     vec![[200, 214, 232]; pts.len()]
                 };
+                let mut entries = store.sources_for(id);
+                if entries.is_empty() {
+                    // Imported clouds have no scan-time history. Keep a labelled
+                    // reconstruction alongside genuine sources, never replace them.
+                    let mut volume = scan_slam::TsdfVolume::new(0.5);
+                    volume
+                        .integrate_points_world(&pts, &nrms, Some(&cols), None, 2.5)
+                        .map_err(|error| format!("imported-cloud TSDF fusion rejected: {error}"))?;
+                    entries.push(super::sources::TsdfSource {
+                        origin: id,
+                        volume: Arc::new(std::sync::Mutex::new(volume)),
+                        pose: Pose3::identity(),
+                        support: cloud.positions.clone(),
+                        owners: cloud.positions.clone(),
+                        original: false,
+                    });
+                }
+                retained.extend(entries);
                 for m in &cloud.markers {
                     let dup = merged_markers.iter().any(|existing| {
                         let dx = existing.position_mm[0] - m.position_mm[0];
@@ -382,7 +393,24 @@ pub(super) fn handle_align_cmd(
                 .collect();
 
             let (out_pts, out_nrms, out_cols) =
-                multiscan::merge_point_clouds_with_colors(&refs, voxel_mm as f64);
+                multiscan::merge_point_clouds_with_colors(&refs, voxel_mm.max(0.05) as f64);
+            let cell = voxel_mm.max(0.05);
+            let owners: std::collections::HashMap<_, _> = out_pts
+                .iter()
+                .map(|p| {
+                    (
+                        p.map(|v| (v / f64::from(cell)).floor() as i32),
+                        p.map(|v| v as f32),
+                    )
+                })
+                .collect();
+            for entry in &mut retained {
+                for owner in &mut entry.owners {
+                    *owner = *owners
+                        .get(&super::sources::voxel_key(*owner, cell))
+                        .ok_or("Cannot map retained source support to merged point")?;
+                }
+            }
             let positions: Vec<[f32; 3]> = out_pts
                 .into_iter()
                 .map(|p| [p[0] as f32, p[1] as f32, p[2] as f32])
@@ -403,7 +431,31 @@ pub(super) fn handle_align_cmd(
                 voxel_mm
             };
 
+            // Flatten aliases of the same original history at the same pose.
+            // Union support, but never give duplicate observations extra weight.
+            let mut unique: Vec<super::sources::TsdfSource> = Vec::new();
+            for entry in retained {
+                if let Some(previous) = unique.iter_mut().find(|s| {
+                    s.origin == entry.origin && s.pose == entry.pose && s.original == entry.original
+                }) {
+                    let mut keys: std::collections::HashSet<_> = previous
+                        .support
+                        .iter()
+                        .copied()
+                        .map(super::sources::point_key)
+                        .collect();
+                    for (p, owner) in entry.support.into_iter().zip(entry.owners) {
+                        if keys.insert(super::sources::point_key(p)) {
+                            previous.support.push(p);
+                            previous.owners.push(owner);
+                        }
+                    }
+                } else {
+                    unique.push(entry);
+                }
+            }
             let merged_id = store.alloc_id();
+            store.merged_sources.insert(merged_id, unique);
             store.clouds.insert(
                 merged_id,
                 Arc::new(PointCloudBuffer {

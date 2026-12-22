@@ -22,6 +22,11 @@ pub struct EditPanel {
 
 impl EditPanel {
     pub fn ui(&mut self, ui: &mut egui::Ui, ctx: &mut PanelCtx<'_>) {
+        if let Some(job) = &ctx.snap.active_job {
+            ui.label(&job.label);
+            ui.disable();
+        }
+        super::cloud_selector(ui, ctx, "edit_target_cloud");
         let active_cloud = ctx.snap.active_node.and_then(|id| {
             ctx.snap
                 .scene
@@ -31,6 +36,15 @@ impl EditPanel {
         let target_id = active_cloud.map(|n| n.id);
 
         target_badge(ui, "Target Cloud", active_cloud.map(|n| n.name.as_str()));
+        if active_cloud.is_none() {
+            ui.label("Punktbearbeitung benötigt eine ausgewählte Punktwolke, kein Mesh. Bitte oben oder im Szenenbaum die gewünschte Punktwolke wählen.");
+        } else if let Some(cloud) = active_cloud.filter(|n| !n.visible) {
+            ui.label("Die gewählte Punktwolke ist ausgeblendet.");
+            if ui.button("Punktwolke einblenden").clicked() {
+                ctx.commands
+                    .push(UiCommand::Scene(SceneCmd::SetNodeVisible(cloud.id, true)));
+            }
+        }
         ui.add_space(6.0);
 
         ui.columns(2, |cols| {

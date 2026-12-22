@@ -284,12 +284,43 @@ impl ScannerBackend for MockScannerBackend {
                     self.state.device.auto_exposure = false;
                     self.state.device.gain = g.clamp(lo, hi);
                 }
-                CaptureCmd::SetFusionRamMb(mb) => {
-                    self.state.device.fusion_ram_mb =
-                        mb.clamp(scan_api::FUSION_RAM_MIN_MB, scan_api::FUSION_RAM_MAX_MB);
+                CaptureCmd::SetFusionRamMb(manual_mb) => {
+                    return self.send(UiCommand::Capture(CaptureCmd::SetMemoryPolicy {
+                        automatic:false,manual_mb,reserve_pct:self.state.device.reserve_pct,
+                    }));
+                }
+                CaptureCmd::SetMemoryPolicy {automatic,manual_mb,reserve_pct} => {
+                    if matches!(self.state.device.session_state,ScanSessionState::Scanning|ScanSessionState::Paused) {
+                        return Err("Disarm before changing the volume budget".into());
+                    }
+                    self.state.device.set_memory_policy(automatic,manual_mb,reserve_pct);
+                    self.state.device.volume_budget_mb=if automatic {scan_api::DEFAULT_FUSION_RAM_MB} else {self.state.device.fusion_ram_mb};
                 }
                 CaptureCmd::SetPruneNoiseVoxels(en) => {
-                    self.state.device.prune_noise_voxels = en;
+                    return self.send(UiCommand::Capture(CaptureCmd::SetNoiseFilter(if en {scan_api::NoiseFilter::Classic} else {scan_api::NoiseFilter::Off})));
+                }
+                CaptureCmd::SetNoiseFilter(filter) => {
+                    if matches!(self.state.device.session_state,ScanSessionState::Scanning|ScanSessionState::Paused) {
+                        return Err("Disarm before changing the noise filter".into());
+                    }
+                    self.state.device.noise_filter=filter;
+                    self.state.device.prune_noise_voxels=filter!=scan_api::NoiseFilter::Off;
+                }
+                CaptureCmd::SetManualResolution(max_mm) => {
+                    let mode = scan_api::ResolutionMode::Adaptive { min_mm: max_mm * 0.5, max_mm };
+                    self.send(UiCommand::Capture(CaptureCmd::SetLiveResolution(mode)))?;
+                    self.state.device.manual_mode = true;
+                }
+                CaptureCmd::SetLiveResolution(mode) => {
+                    if matches!(self.state.device.session_state, ScanSessionState::Scanning | ScanSessionState::Paused) {
+                        return Err("Disarm scanner before changing live resolution".into());
+                    }
+                    if let scan_api::ResolutionMode::Adaptive { min_mm, max_mm } = mode {
+                        scan_api::AdaptiveRange { min_mm, max_mm }.two_level_mm()?;
+                    }
+                    self.state.device.manual_mode = false;
+                    self.state.device.detail_active = false;
+                    self.state.device.live_resolution = mode;
                 }
                 CaptureCmd::SetDetectionTuning(tuning) => {
                     self.state.device.tuning = tuning;
@@ -312,6 +343,18 @@ impl ScannerBackend for MockScannerBackend {
                 CaptureCmd::PauseScan => {
                     self.state.device.session_state = ScanSessionState::Paused;
                     self.state.device.laser_enabled = false;
+                }
+                CaptureCmd::ToggleScan => {
+                    // Mirror the physical Start button semantics in the mock too.
+                    if self.state.device.session_state == ScanSessionState::Scanning {
+                        self.state.device.session_state = ScanSessionState::Paused;
+                        self.state.device.laser_enabled = false;
+                    } else {
+                        self.state.device.session_state = ScanSessionState::Scanning;
+                        self.state.device.laser_enabled =
+                            self.state.device.scan_mode == ScanMode::BlueLaser7Line;
+                        self.state.device.tracking_health = TrackingHealth::Locked;
+                    }
                 }
                 CaptureCmd::StopScan => {
                     self.state.device.session_state = ScanSessionState::Ready;
@@ -362,22 +405,33 @@ impl ScannerBackend for MockScannerBackend {
                         format!("Loaded mock global markers <- {}", path.display()),
                     );
                 }
+                CaptureCmd::ClearGlobalMarkers => {
+                    self.state.markers.clear();
+                    push_log(
+                        &mut self.state,
+                        &mut self.events,
+                        LogLevel::Info,
+                        "Cleared mock global marker map",
+                    );
+                }
+                CaptureCmd::SetIdleButtonsSuspended(_) => {}
             },
             UiCommand::Scene(s) => match s {
                 SceneCmd::SelectNode(id) => self.state.active_node = id,
+                SceneCmd::SelectArchivedVariant(selection) => {
+                    self.store.select_archived_variant(&mut self.state, selection)?;
+                }
+                SceneCmd::ShowArchivedVariant(request) => {
+                    self.store.show_archived_variant(&mut self.state, request)?;
+                }
                 SceneCmd::SetNodeVisible(id, vis) => {
                     if let Some(n) = self.state.scene.iter_mut().find(|n| n.id == id) {
                         n.visible = vis;
                     }
                 }
                 SceneCmd::DeleteNode(id) => {
-                    self.state.scene.retain(|n| n.id != id);
-                    self.store.clouds.remove(&id);
-                    self.store.meshes.remove(&id);
-                    self.store.cross_sections.remove(&id);
-                    if self.state.active_node == Some(id) {
-                        self.state.active_node = self.state.scene.first().map(|n| n.id);
-                    }
+                    self.store
+                        .delete_node(id, &mut self.state, &mut self.events);
                 }
                 SceneCmd::RenameNode(id, name) => {
                     if let Some(n) = self.state.scene.iter_mut().find(|n| n.id == id) {
@@ -542,6 +596,32 @@ fn make_mock_laser_lines(phase: f32) -> Vec<LaserLineSegment> {
 mod tests {
     use super::*;
     use scan_api::{MeshCmd, MeshParams};
+
+    #[test]
+    fn delete_scan_clears_fusion_state_and_is_undoable() {
+        let mut b = MockScannerBackend::new();
+        let id = b.state.scene[0].id;
+        b.store.volumes.insert(
+            id,
+            Arc::new(std::sync::Mutex::new(scan_slam::TsdfVolume::new(1.0))),
+        );
+        b.store.volume_poses.insert(
+            id,
+            scan_slam::Pose3 {
+                t: [5.0, 0.0, 0.0],
+                ..Default::default()
+            },
+        );
+        b.send(UiCommand::Scene(SceneCmd::DeleteNode(id))).unwrap();
+        assert!(b.store.volumes.is_empty());
+        assert!(b.store.volume_poses.is_empty());
+        assert_eq!(b.state.device.total_points, 0);
+        b.send(UiCommand::Scene(SceneCmd::Undo)).unwrap();
+        assert!(b.store.volumes.contains_key(&id));
+        assert_eq!(b.store.volume_poses[&id].t[0], 5.0);
+        b.send(UiCommand::Scene(SceneCmd::Redo)).unwrap();
+        assert!(b.store.volumes.is_empty());
+    }
 
     #[test]
     fn mock_backend_handles_scan_and_mesh_lifecycle() {

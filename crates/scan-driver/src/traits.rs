@@ -255,6 +255,16 @@ pub trait ScannerDriver: Send + Sync {
         dev: &DiscoveredScanner,
         cfg: SessionConfig,
     ) -> io::Result<Box<dyn ScannerSession>>;
+    /// Optional out-of-band interrupt for drivers supporting cancellable capture.
+    fn start_session_cancellable(
+        &self, dev: &DiscoveredScanner, cfg: SessionConfig,
+        cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> io::Result<Box<dyn ScannerSession>> {
+        if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "Capture stopped"));
+        }
+        self.start_session(dev, cfg)
+    }
     fn compute_overrides(&self, mode: ScanMode) -> ScannerComputeOverrides;
 }
 

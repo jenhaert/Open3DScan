@@ -1,5 +1,22 @@
 # Backlog
 
+## Extend Existing Scans (Scan-Fortsetzung ins retinierte TSDF)
+
+- **Idea**: Since `SceneStore.volumes` retains each scan's live TSDF volume (detached
+  `Arc<Mutex<TsdfVolume>>`), a "continue scan" mode can hand an old volume back to the
+  fusion worker instead of resetting: selecting an existing scan node + Start would keep
+  integrating new frames into the SAME volume (weights, obs frames, residuals and view
+  masks keep accumulating), instead of always creating a fresh node.
+- **Prerequisites**:
+  - `FusionWorker::reset` variant that adopts a caller-provided volume
+    (`FusionCmd::AdoptVolume(Arc<Mutex<TsdfVolume>>)`) plus re-aligning the new session's
+    tracking frame to the old volume's world frame (marker map relocalization already
+    covers this via preloaded global markers).
+  - UI: "Weiter scannen" action in the scene tree / scan panel for scan nodes with a
+    retained volume; marker-hole state must be re-seeded for the new session.
+
+---
+
 ## Blue Laser Color Scanning via Alternating Strobes
 
 - **Current state**: Color mapping is disabled in Blue Laser modes (`BlueLaser7Line`, `BlueLaserCrossLines`) because enabling the white/IR fill LEDs (`PROP_WHITE_LED_LEVEL = 192`, `PROP_IR_LED_ENABLE = 158`) continuously floods the 450 nm-sensitive stereo cameras, washing out retro-marker contrast and blue laser stripe SNR (and breaking tracking). CrealityScan similarly disables texture/color mode during blue-laser scanning.

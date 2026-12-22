@@ -42,6 +42,7 @@ pub enum Icon {
     Redo,
     ChevronRight,
     ChevronDown,
+    Settings,
 }
 
 /// Allocate a square icon slot and paint it centered.
@@ -177,6 +178,20 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
             painter.rect_stroke(body, 1.0, st, StrokeKind::Middle);
             painter.line_segment([pt(-0.18, -0.2), pt(-0.18, 0.5)], st);
             painter.line_segment([pt(0.18, -0.2), pt(0.18, 0.5)], st);
+        }
+        Icon::Settings => {
+            // Gear: 8-tooth silhouette + hub
+            let teeth = 8;
+            let outer = r * 0.88;
+            let inner = r * 0.60;
+            let mut outline = Vec::with_capacity(teeth * 2 + 1);
+            for i in 0..=teeth * 2 {
+                let a = (i as f32) * std::f32::consts::TAU / (teeth as f32 * 2.0);
+                let rad = if i % 2 == 0 { outer } else { inner };
+                outline.push(Pos2::new(c.x + a.cos() * rad, c.y + a.sin() * rad));
+            }
+            painter.add(egui::Shape::line(outline, st));
+            painter.circle_stroke(c, r * 0.24, st);
         }
         Icon::Refresh => {
             // Circular arrow

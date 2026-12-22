@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use scan_api::{ScanMode, TrackingMode};
 use scan_cal::board::{
-    CalibrationBoard, DetectedBlob, RetroDetectorTuning, detect_bright_blobs, detect_retro_markers,
+    CalibrationBoard, DetectedBlob, RetroDetectorTuning, detect_retro_markers,
     triangulate_stereo_markers,
 };
 use scan_cal::texture::sample_rgb_for_ir1_points;
@@ -33,7 +33,7 @@ use scan_io::mesh_import::read_ply_points;
 use scan_slam::multiscan::estimate_normals;
 use scan_slam::{
     DistanceTelemetry, DistanceZone, FrameTrackingObs, GlobalMarkerMap, Pose3, TrackingMonitor,
-    TrackingMonitorConfig, TrackingState, TsdfVolume, evaluate_distance_z, metrology,
+    TrackingMonitorConfig, TrackingState, TsdfVolume, evaluate_distance_z,
 };
 
 const STDIN_FD: i32 = 0;
@@ -1064,19 +1064,82 @@ fn interactive_mesh_prompt(points_f32: &[[f32; 3]], out_prefix: &Path) -> Result
     Ok(())
 }
 
-/// Read-only live CBR1 calibration board verification wizard (never writes scanner flash).
+/// Load CBR1 QR payload from `--qr`, `~/.config/open3dscan/cbr1_qr.txt`, or `captures/calib/cbr1_qr.txt`.
+fn load_default_cbr1_board(explicit_qr: Option<&str>) -> Result<CalibrationBoard, String> {
+    if let Some(payload) = explicit_qr {
+        return CalibrationBoard::from_qr_payload(payload);
+    }
+    let mut candidates = Vec::new();
+    if let Ok(home) = std::env::var("HOME") {
+        candidates.push(PathBuf::from(&home).join(".config/open3dscan/cbr1_qr.txt"));
+    }
+    candidates.push(PathBuf::from("captures/calib/cbr1_qr.txt"));
+    for path in candidates {
+        if let Ok(raw) = std::fs::read_to_string(&path) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return CalibrationBoard::from_qr_payload(trimmed);
+            }
+        }
+    }
+    Err(
+        "No CBR1 QR payload supplied. Pass `--qr \"<81 tokens>\"` or save it in ~/.config/open3dscan/cbr1_qr.txt"
+            .into(),
+    )
+}
+
+/// Read-only live CBR1 calibration board verification & factory health check (never writes scanner flash).
 pub fn cmd_calibrate(args: &[String]) -> Result<(), String> {
-    let mut qr_board: Option<CalibrationBoard> = None;
+    let mut explicit_qr: Option<String> = None;
+    let mut health_check = false;
+    let mut exposure_us: u32 = 1800;
+    let mut explicit_exposure = false;
+    let mut white_led_lvl: u8 = 0;
+    let mut duration_secs: f64 = 4.0;
+
     let mut i = 0;
     while i < args.len() {
-        if args[i] == "--qr" {
-            i += 1;
-            let payload = args.get(i).ok_or("--qr requires CBR1 QR payload string")?;
-            qr_board = Some(CalibrationBoard::from_qr_payload(payload)?);
+        match args[i].as_str() {
+            "--qr" => {
+                i += 1;
+                explicit_qr = Some(
+                    args.get(i)
+                        .ok_or("--qr requires CBR1 QR payload string")?
+                        .clone(),
+                );
+            }
+            "--health-check" => health_check = true,
+            "--exposure" => {
+                i += 1;
+                exposure_us = args
+                    .get(i)
+                    .ok_or("--exposure requires microseconds")?
+                    .parse()
+                    .map_err(|e| format!("invalid --exposure: {e}"))?;
+                explicit_exposure = true;
+            }
+            "--white-led" => {
+                i += 1;
+                white_led_lvl = args
+                    .get(i)
+                    .ok_or("--white-led requires 0..4")?
+                    .parse()
+                    .map_err(|e| format!("invalid --white-led: {e}"))?;
+            }
+            "--seconds" => {
+                i += 1;
+                duration_secs = args
+                    .get(i)
+                    .ok_or("--seconds requires float")?
+                    .parse()
+                    .map_err(|e| format!("invalid --seconds: {e}"))?;
+            }
+            other => return Err(format!("Unknown calibrate flag '{other}'")),
         }
         i += 1;
     }
 
+    let board = load_default_cbr1_board(explicit_qr.as_deref())?;
     let registry = ScannerRegistry::with_builtin_drivers();
     let dev = registry
         .discover_all()
@@ -1089,13 +1152,7 @@ pub fn cmd_calibrate(args: &[String]) -> Result<(), String> {
         .ok_or_else(|| format!("Driver '{}' not registered", dev.info.driver_id))?;
 
     let (cal, _) = driver.load_calibration(&dev, ScanMode::BlueLaser7Line)?;
-    let qr_pts_3d: Vec<[f64; 3]> = qr_board
-        .as_ref()
-        .map(|b| b.points_mm.iter().map(|&[x, y]| [x, y, 0.0]).collect())
-        .unwrap_or_default();
 
-    let mut exposure_us: u32 = 2400;
-    let mut white_led_lvl: u8 = 2;
     let cfg = SessionConfig {
         scan_mode: ScanMode::BlueLaser7Line,
         tracking_mode: TrackingMode::Marker,
@@ -1107,30 +1164,28 @@ pub fn cmd_calibrate(args: &[String]) -> Result<(), String> {
     };
     let mut session = driver.start_session(&dev, cfg).map_err(|e| e.to_string())?;
     let _ = session.set_white_led_level(white_led_lvl);
-    let term = RawTermGuard::enter();
 
+    if health_check {
+        let res = run_headless_cbr1_health_check(
+            &mut *session,
+            &cal,
+            &board,
+            exposure_us,
+            !explicit_exposure,
+            white_led_lvl,
+            duration_secs,
+        );
+        session.stop();
+        return res;
+    }
+
+    let term = RawTermGuard::enter();
     let mut sync = scan_driver::sync::StereoSynchronizer::with_tolerance_us(15_000);
     let mut frames_seen = 0u64;
-    let mut ir1_mean = 0u32;
-    let mut dots_2d_ir1 = 0usize;
-    let mut dots_3d_count = 0usize;
-    let mut qr_matched = 0usize;
-    let mut qr_rms_mm: Option<f64> = None;
-    let mut board_flatness_rms: Option<f64> = None;
-    let mut laser_pts_count = 0usize;
-    let mut laser_flatness_rms: Option<f64> = None;
-    let mut laser_board_offset_mm: Option<f64> = None;
-    let mut last_dist = DistanceTelemetry::default();
+    let mut laser_enabled = true;
+    let mut last_eval: Option<scan_cal::cbr1::StereoCbr1Evaluation> = None;
+    let mut last_laser: Option<scan_cal::cbr1::LaserBoardEvaluation> = None;
     let mut last_draw = Instant::now();
-    let mut last_qr_align = Instant::now() - Duration::from_secs(1);
-
-    let map_u = |u: f64, width: u32| -> f64 {
-        if cal.frame_mapping.flip_x {
-            (width.saturating_sub(1) as f64) - u
-        } else {
-            u
-        }
-    };
 
     loop {
         if let Some(key) = term.poll_key() {
@@ -1148,11 +1203,16 @@ pub fn cmd_calibrate(args: &[String]) -> Result<(), String> {
                     white_led_lvl = (white_led_lvl + 1) % 5;
                     let _ = session.set_white_led_level(white_led_lvl);
                 }
+                b'b' | b'B' => {
+                    laser_enabled = !laser_enabled;
+                    let _ = session.set_laser_enabled(laser_enabled);
+                }
                 _ => {}
             }
         }
+
         let mut cal_handled = 0usize;
-        while cal_handled < 12
+        while cal_handled < 8
             && let Some(pkt) = session.try_recv()
         {
             cal_handled += 1;
@@ -1172,196 +1232,97 @@ pub fn cmd_calibrate(args: &[String]) -> Result<(), String> {
                     continue;
                 };
                 frames_seen += 1;
-
-                // Adaptive threshold for CBR1 white dots on dark glass (works even with laser on).
-                let sample_n = (g1.len() / 256).max(1) as u64;
-                let bg1: u32 =
-                    (g1.iter().step_by(256).map(|&b| u64::from(b)).sum::<u64>() / sample_n) as u32;
-                let bg2: u32 =
-                    (g2.iter().step_by(256).map(|&b| u64::from(b)).sum::<u64>() / sample_n) as u32;
-                ir1_mean = bg1;
-                let thr1 = (bg1 + 35).clamp(45, 185) as u8;
-                let thr2 = (bg2 + 35).clamp(45, 185) as u8;
-
-                let blobs1: Vec<DetectedBlob> = detect_bright_blobs(&g1, width, height, thr1, 20, 8000)
-                    .into_iter()
-                    .filter(|b| b.circularity > 0.62)
-                    .collect();
-                let blobs2: Vec<DetectedBlob> = detect_bright_blobs(&g2, width, height, thr2, 20, 8000)
-                    .into_iter()
-                    .filter(|b| b.circularity > 0.62)
-                    .collect();
-                dots_2d_ir1 = blobs1.len();
-
-                // Stereo-triangulate circular CBR1 board dots (5 mm & 10 mm — no 3/6 mm size snap).
-                let (cam1_b, cam2_b) = if cal.frame_mapping.swap_cameras {
-                    (&blobs2, &blobs1)
-                } else {
-                    (&blobs1, &blobs2)
-                };
-                let rays1: Vec<[f64; 3]> = cam1_b
-                    .iter()
-                    .map(|b| {
-                        scan_cal::geometry::undistort_pixel(
-                            map_u(b.u, cal.ir1_intrinsics.width),
-                            b.v,
-                            &cal.ir1_intrinsics,
-                            &cal.ir1_distortion,
-                        )
-                    })
-                    .collect();
-                let rays2: Vec<[f64; 3]> = cam2_b
-                    .iter()
-                    .map(|b| {
-                        scan_cal::geometry::undistort_pixel(
-                            map_u(b.u, cal.ir2_intrinsics.width),
-                            b.v,
-                            &cal.ir2_intrinsics,
-                            &cal.ir2_distortion,
-                        )
-                    })
-                    .collect();
-                let mut cand: Vec<(f64, usize, usize, [f64; 3])> = Vec::new();
-                for (a, r1) in rays1.iter().enumerate() {
-                    for (b, r2) in rays2.iter().enumerate() {
-                        if let Some((pt, skew)) =
-                            scan_cal::triangulate::triangulate_stereo_rays(*r1, *r2, &cal.ir1_to_ir2)
-                            && skew <= 2.0
-                            && (120.0..=550.0).contains(&pt[2])
-                        {
-                            cand.push((skew, a, b, pt));
-                        }
-                    }
-                }
-                cand.sort_by(|x, y| x.0.total_cmp(&y.0));
-                let mut u1 = vec![false; cam1_b.len()];
-                let mut u2 = vec![false; cam2_b.len()];
-                let mut dots_3d: Vec<[f64; 3]> = Vec::new();
-                for (_, a, b, pt) in cand {
-                    if !u1[a] && !u2[b] {
-                        u1[a] = true;
-                        u2[b] = true;
-                        dots_3d.push(pt);
-                    }
-                }
-                dots_3d_count = dots_3d.len();
-
-                // Fit glass board plane from 3D stereo dots and align against QR ground truth.
-                let mut board_plane: Option<[f64; 4]> = None;
-                if dots_3d.len() >= 6
-                    && let Some((plane, _)) =
-                        scan_slam::editing::remove_dominant_plane(&dots_3d, 1.5, 60)
+                let eval =
+                    scan_cal::cbr1::evaluate_cbr1_stereo_frame(&g1, &g2, width, height, &cal, &board);
+                if laser_enabled
+                    && let Some(ref pose) = eval.board_to_ir1
                 {
-                    let (_, stats) = metrology::compute_plane_deviations(
-                        &dots_3d,
-                        [plane[0], plane[1], plane[2]],
-                        plane[3],
-                        0.1,
-                    );
-                    board_flatness_rms = Some(stats.rms_mm);
-                    board_plane = Some(plane);
+                    last_laser = Some(scan_cal::cbr1::evaluate_cbr1_laser_on_board(
+                        &g1, &g2, width, height, &cal, &board, pose,
+                    ));
                 }
-                if !qr_pts_3d.is_empty()
-                    && dots_3d.len() >= 6
-                    && last_qr_align.elapsed() >= Duration::from_millis(250)
-                {
-                    last_qr_align = Instant::now();
-                    if let Some(res) = scan_slam::multiscan::auto_align_by_markers_constrained(
-                        &dots_3d,
-                        None,
-                        &qr_pts_3d,
-                        None,
-                        None,
-                        None,
-                        1.5,
-                        2.0,
-                        false,
-                    ) {
-                        qr_matched = res.inliers;
-                        qr_rms_mm = Some(res.rms_mm);
-                    }
-                }
-
-                // Stereo-verified blue-laser triangulation for flatness & laser-to-board offset.
-                let rows1 = extract_vertical_stripes_adaptive(&g1, width, height, 4, 2, 24);
-                let rows2 = extract_vertical_stripes_adaptive(&g2, width, height, 4, 2, 24);
-                let pts: Vec<[f64; 3]> = triangulate_stereo_laser(&rows1, &rows2, &cal)
-                    .into_iter()
-                    .filter(|p| (120.0..=550.0).contains(&p[2]))
-                    .collect();
-                laser_pts_count = pts.len();
-                if pts.len() >= 30 {
-                    if let Some((plane, _)) =
-                        scan_slam::editing::remove_dominant_plane(&pts, 2.0, 40)
-                    {
-                        let (_, stats) = metrology::compute_plane_deviations(
-                            &pts,
-                            [plane[0], plane[1], plane[2]],
-                            plane[3],
-                            0.1,
-                        );
-                        laser_flatness_rms = Some(stats.rms_mm);
-                    }
-                    if let Some(bp) = board_plane {
-                        let mean_off: f64 = pts
-                            .iter()
-                            .map(|p| (bp[0] * p[0] + bp[1] * p[1] + bp[2] * p[2] + bp[3]).abs())
-                            .sum::<f64>()
-                            / pts.len() as f64;
-                        laser_board_offset_mm = Some(mean_off);
-                    }
-                    let front_offset_mm = dev.info.capabilities.optical_to_front_mm as f64;
-                    let zs: Vec<f64> = pts
-                        .iter()
-                        .map(|&p| {
-                            (cal.scanner_forward_distance_mm(p) - front_offset_mm).max(0.0)
-                        })
-                        .collect();
-                    last_dist = evaluate_distance_z(&zs);
-                } else if !dots_3d.is_empty() {
-                    let front_offset_mm = dev.info.capabilities.optical_to_front_mm as f64;
-                    let zs: Vec<f64> = dots_3d
-                        .iter()
-                        .map(|&p| {
-                            (cal.scanner_forward_distance_mm(p) - front_offset_mm).max(0.0)
-                        })
-                        .collect();
-                    last_dist = evaluate_distance_z(&zs);
-                }
+                last_eval = Some(eval);
             }
         }
 
         if last_draw.elapsed() >= Duration::from_millis(120) {
             last_draw = Instant::now();
-            let board_tag = qr_board
-                .as_ref()
-                .map(|b| format!("CBR1 {} ({} pts)", b.serial, b.points_mm.len()))
-                .unwrap_or_else(|| "CBR1 (38 fiducials expected)".into());
-            let qr_rms_str = qr_rms_mm
-                .map(|r| format!("{r:.4} mm ({qr_matched}/38 matched)"))
-                .unwrap_or_else(|| "—".into());
-            let board_rms_str = board_flatness_rms
-                .map(|r| format!("{r:.4} mm"))
-                .unwrap_or_else(|| "—".into());
-            let laser_rms_str = laser_flatness_rms
-                .map(|r| format!("{r:.4} mm ({laser_pts_count} pts)"))
-                .unwrap_or_else(|| format!("— ({laser_pts_count} pts)"));
-            let offset_str = laser_board_offset_mm
-                .map(|o| format!("{o:.4} mm"))
-                .unwrap_or_else(|| "—".into());
+            let (ir1_info, ir2_info, stereo_info, cmm_str, scale_str, reproj_str, pose_str) =
+                if let Some(ref ev) = last_eval {
+                    (
+                        format!(
+                            "{:2}/38 indexed ({:2} blobs, 4-big={})",
+                            ev.ir1.indexed_dots.len(),
+                            ev.ir1.all_blobs.len(),
+                            if ev.ir1.large_fiducials_raw_uv.is_some() { "LOCK" } else { "no" }
+                        ),
+                        format!(
+                            "{:2}/38 indexed ({:2} blobs, 4-big={})",
+                            ev.ir2.indexed_dots.len(),
+                            ev.ir2.all_blobs.len(),
+                            if ev.ir2.large_fiducials_raw_uv.is_some() { "LOCK" } else { "no" }
+                        ),
+                        format!("{:2}/38 CMM stereo dots", ev.stereo_dots.len()),
+                        if ev.board_to_ir1.is_some() {
+                            format!("{:.4} mm (max {:.4} mm)", ev.cmm_rms_3d_mm, ev.cmm_max_3d_mm)
+                        } else {
+                            "—".into()
+                        },
+                        if ev.board_to_ir1.is_some() {
+                            format!("{:+.3} mm / 180 mm ({:.5}x)", ev.scale_error_180mm_mm, ev.scale_factor)
+                        } else {
+                            "—".into()
+                        },
+                        if ev.board_to_ir1.is_some() {
+                            format!(
+                                "stereo {:.3} px | model {:.3} px | skew {:.3} mm",
+                                ev.stereo_reproj_rms_px, ev.model_reproj_rms_px, ev.max_ray_skew_mm
+                            )
+                        } else {
+                            "—".into()
+                        },
+                        if ev.board_to_ir1.is_some() {
+                            format!(
+                                "dist {:.1} mm | tilt {:.1}° (X {:+.1}°, Y {:+.1}°)",
+                                ev.board_distance_mm,
+                                ev.board_tilt_deg,
+                                ev.board_tilt_xy_deg[0],
+                                ev.board_tilt_xy_deg[1]
+                            )
+                        } else {
+                            "—".into()
+                        },
+                    )
+                } else {
+                    ("—".into(), "—".into(), "—".into(), "—".into(), "—".into(), "—".into(), "—".into())
+                };
+            let laser_str = if let Some(ref le) = last_laser {
+                format!(
+                    "RMS {:.4} mm | depth RMS {:.4} mm ({} samples)",
+                    le.overall_rms_offset_mm,
+                    le.overall_rms_depth_mm,
+                    le.samples.len()
+                )
+            } else {
+                "—".into()
+            };
+
             print!(
                 "\x1b[H\
-                 \x1b[1;35m=== Open3DScan — CBR1 Calibration Verification (Read-Only) ===\x1b[0m\x1b[K\n\
-                 Board     : {board_tag}\x1b[K\n\
-                 Stream    : {frames_seen} stereo pairs | Exp={exposure_us} us | WhiteLED={white_led_lvl}/4 | IR1 bg={ir1_mean}\x1b[K\n\
-                 Fiducials : {dots_2d_ir1:2} IR1 2D -> {dots_3d_count:2} / 38 stereo 3D dots\x1b[K\n\
-                 QR 3D RMS : {qr_rms_str}\x1b[K\n\
-                 Dot Plane : {board_rms_str}\x1b[K\n\
-                 Distance  : {}\x1b[K\n\
-                 Laser RMS : {laser_rms_str}\x1b[K\n\
-                 Laser-Dot : mean |offset| = {offset_str}\x1b[K\n\
-                 \x1b[90mKeys: +/- Exposure | l White LED (0..4) | q/Enter exit (read-only).\x1b[0m\x1b[K\n",
-                render_distance_bar(&last_dist),
+                 \x1b[1;35m=== Open3DScan — Topological CBR1 Factory Health Check (Read-Only) ===\x1b[0m\x1b[K\n\
+                 Board     : CBR1 {} (38 CMM + 4 fiducials)\x1b[K\n\
+                 Stream    : {frames_seen} pairs | Exp={exposure_us} us | WhiteLED={white_led_lvl}/4 | Laser={}\x1b[K\n\
+                 IR1 Grid  : {ir1_info}\x1b[K\n\
+                 IR2 Grid  : {ir2_info}\x1b[K\n\
+                 Stereo    : {stereo_info}\x1b[K\n\
+                 3D CMM RMS: {cmm_str}\x1b[K\n\
+                 Scale 180 : {scale_str}\x1b[K\n\
+                 Reproj    : {reproj_str}\x1b[K\n\
+                 Board Pose: {pose_str}\x1b[K\n\
+                 7-Lasers  : {laser_str}\x1b[K\n\
+                 \x1b[90mKeys: +/- Exposure | l White LED (0..4) | b Toggle Laser | q/Enter exit.\x1b[0m\x1b[K\n",
+                board.serial,
+                if laser_enabled { "ON" } else { "OFF" }
             );
             let _ = io::stdout().flush();
         }
@@ -1370,8 +1331,278 @@ pub fn cmd_calibrate(args: &[String]) -> Result<(), String> {
 
     drop(term);
     session.stop();
+    Ok(())
+}
+
+fn run_headless_cbr1_health_check(
+    session: &mut dyn scan_driver::ScannerSession,
+    cal: &scan_cal::ScannerCalibration,
+    board: &CalibrationBoard,
+    mut exposure_us: u32,
+    auto_expose: bool,
+    white_led_lvl: u8,
+    duration_secs: f64,
+) -> Result<(), String> {
+    let mut sync = scan_driver::sync::StereoSynchronizer::with_tolerance_us(15_000);
+    let half_dur = Duration::from_secs_f64((duration_secs * 0.5).max(1.2));
+
+    // Phase 1: Laser OFF (pure dot centroids without laser stripes)
+    let _ = session.set_laser_enabled(false);
+    thread::sleep(Duration::from_millis(160));
+    while session.try_recv().is_some() {}
+
+    // Optional fast 2-step exposure trim so dot peaks sit in 160..245 DN without saturating background.
+    if auto_expose {
+        for _ in 0..2 {
+            let mut got_frame = None;
+            let t_ae = Instant::now();
+            while t_ae.elapsed() < Duration::from_millis(220) {
+                if let Some(pkt) = session.try_recv() {
+                    if matches!(pkt, SessionPacket::Ir1 { .. } | SessionPacket::Ir2 { .. })
+                        && let Some(pair) = sync.push(pkt)
+                        && let (
+                            SessionPacket::Ir1 { gray8: g1, .. },
+                            SessionPacket::Ir2 { gray8: g2, .. },
+                        ) = (pair.ir1, pair.ir2)
+                    {
+                        got_frame = Some((g1, g2));
+                        break;
+                    }
+                } else {
+                    thread::sleep(Duration::from_millis(2));
+                }
+            }
+            let Some((g1, g2)) = got_frame else { break };
+            let mut h1 = [0u32; 256];
+            for &b in g1.iter().step_by(16) {
+                h1[usize::from(b)] += 1;
+            }
+            let _ = g2;
+            let total: u32 = h1.iter().sum();
+            let mut acc = 0u32;
+            let mut p50 = 0u8;
+            let mut p995 = 0u8;
+            for (v, &c) in h1.iter().enumerate() {
+                acc += c;
+                if p50 == 0 && acc >= total / 2 {
+                    p50 = v as u8;
+                }
+                if acc >= (total * 995) / 1000 {
+                    p995 = v as u8;
+                    break;
+                }
+            }
+            let next_exp = if p50 > 95 || h1[253..].iter().sum::<u32>() * 100 > total * 2 {
+                (exposure_us * 3 / 5).max(350)
+            } else if p995 < 140 {
+                (exposure_us * 3 / 2).min(6500)
+            } else {
+                break;
+            };
+            if next_exp == exposure_us {
+                break;
+            }
+            exposure_us = next_exp;
+            let _ = session.set_exposure_us(exposure_us);
+            thread::sleep(Duration::from_millis(120));
+            while session.try_recv().is_some() {}
+        }
+    }
+
     println!(
-        "Calibration check finished (dots_3d={dots_3d_count}/38, qr_rms={qr_rms_mm:?} mm, board_rms={board_flatness_rms:?} mm, laser_rms={laser_flatness_rms:?} mm, laser_offset={laser_board_offset_mm:?} mm)."
+        "=== CBR1 Factory Health Check — Board {} (Exp={} us, WhiteLED={}/4) ===",
+        board.serial, exposure_us, white_led_lvl
     );
+
+    let t1 = Instant::now();
+    let mut dot_evals = Vec::new();
+    let mut best_dot_eval: Option<scan_cal::cbr1::StereoCbr1Evaluation> = None;
+    let mut raw_stats = (0u8, 0u8, 0u32, 0u32);
+    while t1.elapsed() < half_dur {
+        if let Some(pkt) = session.try_recv() {
+            if matches!(pkt, SessionPacket::Ir1 { .. } | SessionPacket::Ir2 { .. })
+                && let Some(pair) = sync.push(pkt)
+            {
+                let (
+                    SessionPacket::Ir1 {
+                        width,
+                        height,
+                        gray8: g1,
+                        ..
+                    },
+                    SessionPacket::Ir2 { gray8: g2, .. },
+                ) = (pair.ir1, pair.ir2)
+                else {
+                    continue;
+                };
+                let max1 = g1.iter().copied().max().unwrap_or(0);
+                let max2 = g2.iter().copied().max().unwrap_or(0);
+                let mean1 = (g1.iter().step_by(64).map(|&b| u64::from(b)).sum::<u64>()
+                    / (g1.len() / 64).max(1) as u64) as u32;
+                let mean2 = (g2.iter().step_by(64).map(|&b| u64::from(b)).sum::<u64>()
+                    / (g2.len() / 64).max(1) as u64) as u32;
+                raw_stats = (max1, max2, mean1, mean2);
+
+                let ev =
+                    scan_cal::cbr1::evaluate_cbr1_stereo_frame(&g1, &g2, width, height, cal, board);
+                if best_dot_eval
+                    .as_ref()
+                    .is_none_or(|b| ev.stereo_dots.len() > b.stereo_dots.len())
+                {
+                    best_dot_eval = Some(ev.clone());
+                }
+                if ev.board_to_ir1.is_some() {
+                    dot_evals.push(ev);
+                }
+            }
+        } else {
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    println!(
+        "[Phase 1: Laser OFF] cam1 mean/peak={}/{} DN | cam2 mean/peak={}/{} DN | locked frames={}",
+        raw_stats.2,
+        raw_stats.0,
+        raw_stats.3,
+        raw_stats.1,
+        dot_evals.len()
+    );
+    if let Some(ref b) = best_dot_eval {
+        println!(
+            "  Best detection : IR1 blobs={} indexed={}/38 (4-big={}) | IR2 blobs={} indexed={}/38 (4-big={}) | Stereo={}/38",
+            b.ir1.all_blobs.len(),
+            b.ir1.indexed_dots.len(),
+            b.ir1.large_fiducials_raw_uv.is_some(),
+            b.ir2.all_blobs.len(),
+            b.ir2.indexed_dots.len(),
+            b.ir2.large_fiducials_raw_uv.is_some(),
+            b.stereo_dots.len()
+        );
+        if b.board_to_ir1.is_some() {
+            println!(
+                "  3D CMM Metrology: RMS = {:.4} mm | Max = {:.4} mm | Scale(180mm) = {:+.3} mm ({:.5}x)",
+                b.cmm_rms_3d_mm, b.cmm_max_3d_mm, b.scale_error_180mm_mm, b.scale_factor
+            );
+            println!(
+                "  Stereo Health   : Stereo Reproj = {:.3} px | Rigid Model Reproj = {:.3} px | Max Skew = {:.3} mm",
+                b.stereo_reproj_rms_px, b.model_reproj_rms_px, b.max_ray_skew_mm
+            );
+            println!(
+                "  Board Pose      : Distance = {:.1} mm | Tilt = {:.1}° (X {:+.1}°, Y {:+.1}°) | Clipped dots = {:.0}%",
+                b.board_distance_mm,
+                b.board_tilt_deg,
+                b.board_tilt_xy_deg[0],
+                b.board_tilt_xy_deg[1],
+                100.0 * b.ir1.clipped_dot_fraction.max(b.ir2.clipped_dot_fraction)
+            );
+        }
+    }
+
+    // Phase 2: Laser ON (7 blue laser lines evaluated against CMM glass plane)
+    let _ = session.set_laser_enabled(true);
+    thread::sleep(Duration::from_millis(160));
+    while session.try_recv().is_some() {}
+
+    let anchor_pose = best_dot_eval.as_ref().and_then(|e| e.board_to_ir1);
+    let t2 = Instant::now();
+    let mut best_laser_dot_eval: Option<scan_cal::cbr1::StereoCbr1Evaluation> = None;
+    let mut best_laser: Option<scan_cal::cbr1::LaserBoardEvaluation> = None;
+    let mut laser_dot_locks = 0usize;
+    while t2.elapsed() < half_dur {
+        if let Some(pkt) = session.try_recv() {
+            if matches!(pkt, SessionPacket::Ir1 { .. } | SessionPacket::Ir2 { .. })
+                && let Some(pair) = sync.push(pkt)
+            {
+                let (
+                    SessionPacket::Ir1 {
+                        width,
+                        height,
+                        gray8: g1,
+                        ..
+                    },
+                    SessionPacket::Ir2 { gray8: g2, .. },
+                ) = (pair.ir1, pair.ir2)
+                else {
+                    continue;
+                };
+                let ev =
+                    scan_cal::cbr1::evaluate_cbr1_stereo_frame(&g1, &g2, width, height, cal, board);
+                if ev.board_to_ir1.is_some() {
+                    laser_dot_locks += 1;
+                    if best_laser_dot_eval
+                        .as_ref()
+                        .is_none_or(|b| ev.stereo_dots.len() > b.stereo_dots.len())
+                    {
+                        best_laser_dot_eval = Some(ev.clone());
+                    }
+                }
+                if let Some(pose) = ev.board_to_ir1.or(anchor_pose) {
+                    let le = scan_cal::cbr1::evaluate_cbr1_laser_on_board(
+                        &g1, &g2, width, height, cal, board, &pose,
+                    );
+                    if best_laser
+                        .as_ref()
+                        .is_none_or(|bl| le.samples.len() > bl.samples.len())
+                    {
+                        best_laser = Some(le);
+                    }
+                }
+            }
+        } else {
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    println!("[Phase 2: Laser ON ] simultaneous dot-locked frames={laser_dot_locks}");
+    if let Some(ref b) = best_laser_dot_eval {
+        println!(
+            "  Best detection  : IR1 blobs={} indexed={}/38 | IR2 blobs={} indexed={}/38 | Stereo={}/38",
+            b.ir1.all_blobs.len(),
+            b.ir1.indexed_dots.len(),
+            b.ir2.all_blobs.len(),
+            b.ir2.indexed_dots.len(),
+            b.stereo_dots.len()
+        );
+        println!(
+            "  3D CMM Metrology: RMS = {:.4} mm | Max = {:.4} mm | Scale(180mm) = {:+.3} mm ({:.5}x)",
+            b.cmm_rms_3d_mm, b.cmm_max_3d_mm, b.scale_error_180mm_mm, b.scale_factor
+        );
+        println!(
+            "  Stereo Health   : Stereo Reproj = {:.3} px | Rigid Model Reproj = {:.3} px | Max Skew = {:.3} mm",
+            b.stereo_reproj_rms_px, b.model_reproj_rms_px, b.max_ray_skew_mm
+        );
+        println!(
+            "  Board Pose      : Distance = {:.1} mm | Tilt = {:.1}° (X {:+.1}°, Y {:+.1}°) | Clipped dots = {:.0}%",
+            b.board_distance_mm,
+            b.board_tilt_deg,
+            b.board_tilt_xy_deg[0],
+            b.board_tilt_xy_deg[1],
+            100.0 * b.ir1.clipped_dot_fraction.max(b.ir2.clipped_dot_fraction)
+        );
+    }
+    if let Some(ref le) = best_laser
+        && !le.samples.is_empty()
+    {
+        println!(
+            "  7-Plane Overall : Plane Offset RMS = {:.4} mm | Depth Z RMS = {:.4} mm ({} stereo-verified glass pts)",
+            le.overall_rms_offset_mm,
+            le.overall_rms_depth_mm,
+            le.samples.len()
+        );
+        for p in &le.per_plane {
+            println!(
+                "    Plane {} : {:4} pts | mean offset = {:+.4} mm (RMS {:.4} mm) | mean dZ = {:+.4} mm (RMS {:.4} mm)",
+                p.plane_index,
+                p.sample_count,
+                p.mean_signed_offset_mm,
+                p.rms_offset_mm,
+                p.mean_depth_error_mm,
+                p.rms_depth_error_mm
+            );
+        }
+    } else {
+        println!("  7-Plane Overall : (no CBR1 board pose locked yet — aim scanner ~26-34 cm at CBR1 plate)");
+    }
     Ok(())
 }
