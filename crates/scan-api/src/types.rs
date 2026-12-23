@@ -147,7 +147,7 @@ impl NoiseFilter {
         match self {
             Self::Off => (1.,1,0),
             Self::Classic => (2.,2,12),
-            Self::Adaptive => (2.,2,0), // local support + metric component test in the volume
+            Self::Adaptive => (2.,2,0), // local support; no face threshold for point clouds
             Self::Strict => (3.,3,12),
         }
     }
@@ -373,6 +373,10 @@ pub struct DeviceStatus {
     pub waiting_for_stereo: bool,
     pub tracking_health: TrackingHealth,
     pub laser_enabled: bool,
+    /// Low seven bits select calibrated planes for preview and fusion, not emission.
+    pub blue_line_mask: u8,
+    /// None follows tracking mode.
+    pub blue_marker_light: Option<bool>,
     /// `0..=4`
     pub laser_power: u8,
     /// `0..=6`
@@ -403,6 +407,11 @@ pub struct DeviceStatus {
     /// Physical scanner button mappings.
     pub button_config: ButtonMappingConfig,
     pub fps: f32,
+    pub dropped_packets: u64,
+    pub rejected_frames: u64,
+    pub ir1_missing_estimate: u64,
+    pub skipped_fusion: u64,
+    pub unpaired_frames: u64,
     /// Median target distance in mm (optimal Raptor range: 150..400 mm)
     pub working_distance_mm: Option<f32>,
     /// 16-bin normalized distance histogram across the scanner's distance bar range
@@ -440,6 +449,8 @@ impl Default for DeviceStatus {
             waiting_for_stereo: false,
             tracking_health: TrackingHealth::Idle,
             laser_enabled: false,
+            blue_line_mask: 0x7f,
+            blue_marker_light: None,
             laser_power: 4,
             led_level: 0,
             white_led_level: 0,
@@ -464,6 +475,11 @@ impl Default for DeviceStatus {
             live_voxels: None,
             button_config: ButtonMappingConfig::default(),
             fps: 0.0,
+            dropped_packets: 0,
+            rejected_frames: 0,
+            ir1_missing_estimate: 0,
+            skipped_fusion: 0,
+            unpaired_frames: 0,
             working_distance_mm: None,
             distance_histogram: [0.0; 16],
             total_points: 0,
@@ -670,6 +686,222 @@ pub enum PrimitiveKind {
     Cone,
 }
 
+/// Result of a Gauß cylinder measurement (AP 1b first slice): the fitted
+/// element with its support and residual figures. All values in mm, f64,
+/// computed on the unedited source revision of the measured node.
+///
+/// `span_mm` is the peak-to-peak residual (a form-deviation indicator, NOT a
+/// minimum-zone check); `sigma_mm` (RMS) is NOT a diameter uncertainty; a
+/// Gauß diameter is not a guaranteed fit diameter.
+/// Stable handle of a project datum plane. Never reused within a session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DatumId(pub u64);
+
+/// Project-scoped reference plane (matrix row 16, DZCam-style datum object).
+/// Geometry lives in the LOCAL frame of `node`; cross-node use transforms it
+/// via the current composed world transform and records the chain.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DatumPlane {
+    pub id: DatumId,
+    /// Display-only label. Renaming never bumps `geometry_revision`.
+    pub name: String,
+    /// Scene node whose local frame `point`/`normal` are expressed in.
+    pub node: SceneNodeId,
+    /// Geometry revision of `node` at fit time; 0 for manual datums.
+    pub source_revision: u64,
+    /// Point on the plane, node-local mm.
+    pub point: [f64; 3],
+    /// Unit normal (guaranteed by construction).
+    pub normal: [f64; 3],
+    /// Bumped ONLY on geometry change (move/reorient), never on rename.
+    pub geometry_revision: u64,
+    pub provenance: DatumProvenance,
+}
+
+/// Where a datum plane came from.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum DatumProvenance {
+    /// Least-squares plane fitted from a clicked seed on the node (matrix row 1).
+    FittedFromSeed { seed_mm: [f32; 3] },
+    /// Manually placed by the user.
+    Manual,
+}
+
+/// Axis constraint of a cylinder fit (matrix rows 14/15).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AxisConstraint {
+    /// Cylinder axis perpendicular to a project datum plane.
+    PerpendicularToDatum(DatumId),
+    /// Cylinder axis parallel to the axis of a previous measurement.
+    ParallelToMeasurement { report_index: usize },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FeatureShape {
+    Plane { point: [f64; 3], normal: [f64; 3] },
+    Cylinder { point: [f64; 3], axis: [f64; 3], radius: f64 },
+}
+
+#[derive(Debug, Clone)]
+pub struct FeatureRegion {
+    pub shape: FeatureShape,
+    pub rms_mm: f64,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct FeatureMap {
+    pub source: SceneNodeId,
+    pub hash: [u8; 32],
+    pub regions: Vec<FeatureRegion>,
+    /// One-based region IDs, zero means protected or unknown.
+    pub labels: std::sync::Arc<[u8]>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FeatureRecipe {
+    pub source: SceneNodeId,
+    pub hash: [u8; 32],
+    pub disabled: u64,
+    pub plane_strength: f32,
+    pub cylinder_strength: f32,
+    pub limit_mm: f32,
+    pub import_mm: f32,
+}
+
+impl FeatureRecipe {
+    /// Same bounded displacement for the preview and extracted mesh.
+    pub fn proposal(&self, map: &FeatureMap, index: usize, p: [f32; 3]) -> Option<([f32; 3], [f64; 3], f32)> {
+        if index >= 64 || self.disabled & (1u64 << index) != 0 { return None; }
+        let pos = p.map(f64::from);
+        let dot = |a: [f64;3], b: [f64;3]| (0..3).map(|k| a[k]*b[k]).sum::<f64>();
+        let (normal, error, strength) = match map.regions.get(index)?.shape {
+            FeatureShape::Plane { point, normal } => {
+                (normal, dot(pos,normal)-dot(point,normal), self.plane_strength)
+            }
+            FeatureShape::Cylinder { point, axis, radius } => {
+                let t = dot(pos,axis)-dot(point,axis);
+                let radial = std::array::from_fn(|k| pos[k]-point[k]-t*axis[k]);
+                let length = dot(radial,radial).sqrt();
+                if length < 1e-10 { return None; }
+                (radial.map(|v| v/length), length-radius, self.cylinder_strength)
+            }
+        };
+        if strength <= 0. || !error.is_finite() { return None; }
+        let shift = (error as f32 * strength).clamp(-self.limit_mm, self.limit_mm);
+        Some((std::array::from_fn(|k| p[k]-shift*normal[k] as f32),normal,error as f32))
+    }
+
+    pub fn new(map: &FeatureMap) -> Self {
+        Self { source: map.source, hash: map.hash, disabled: 0, plane_strength: 0.5,
+            cylinder_strength: 0.25, limit_mm: 0.025, import_mm: 0.5 }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FeatureMesh {
+    pub recipe: FeatureRecipe,
+    pub result: SceneNodeId,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrecisionAction { Preview, Save, Mesh }
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PrecisionRecipe {
+    pub import_mm: f32,
+    pub report: usize,
+    pub sigma: f32,
+    pub inset: [f32; 2],
+    pub strength: f32,
+    pub limit_mm: f32,
+    pub goals: MeshGoals,
+    pub topology: MeshOutputTopology,
+    pub method: ReconstructionMethod,
+}
+
+impl Default for PrecisionRecipe {
+    fn default() -> Self {
+        Self { report: 0, sigma: 0., inset: [0.; 2], strength: 0.5, limit_mm: 0.025, import_mm: 0.5,
+            goals: MeshGoals::METROLOGY, topology: Default::default(), method: Default::default() }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PrecisionRevision {
+    pub recipe: PrecisionRecipe,
+    pub result: Option<SceneNodeId>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PrecisionPreview {
+    pub recipe: PrecisionRecipe,
+    pub revision: u64,
+    pub diameter: f64,
+    pub rms_mm: f64,
+    pub robust: bool,
+    pub wall_axis: bool,
+    pub used: usize,
+    pub samples: std::sync::Arc<[([f32; 3], [f32; 3], Option<f32>)]>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CylinderMeasurementReport {
+    pub node: SceneNodeId,
+    /// Ordered local positions and normals; display revision changes are irrelevant.
+    pub geometry_sha256: [u8; 32],
+    pub region: std::sync::Arc<[u32]>,
+    pub used: std::sync::Arc<[u32]>,
+    pub window_inset_mm: Option<[f32; 2]>,
+    pub sigma_factor: f32,
+    pub support_mm: f64,
+    /// Revision of the measured node's geometry at fit time.
+    pub source_revision: u64,
+    /// Midpoint of the axial extents of the region.
+    pub center_mm: [f64; 3],
+    /// Unit axis direction.
+    pub axis: [f64; 3],
+    pub radius_mm: f64,
+    /// Axial support length of the whole region.
+    pub length_mm: f64,
+    pub sigma_mm: f64,
+    pub residual_min_mm: f64,
+    pub residual_max_mm: f64,
+    pub span_mm: f64,
+    /// Angular coverage of the used points around the axis.
+    pub coverage_deg: f64,
+    pub used_points: usize,
+    pub excluded_points: usize,
+    pub region_points: usize,
+    /// Radius held at this nominal value (known bore), if any.
+    pub held_radius_mm: Option<f64>,
+    /// With a held radius: what the same used points give when free.
+    pub free_radius_mm: Option<f64>,
+    /// Whether the axial evaluation window trimmed the fitted set.
+    pub window_applied: bool,
+    /// Whether the damped Gauss–Newton reported convergence.
+    pub refine_converged: bool,
+    /// 1-sigma axis direction uncertainty (deg) from the fit covariance
+    /// `(JᵀJ)⁻¹σ²`. Dominated by the axial support length: a short
+    /// evaluation window leaves the axis weakly determined and that is
+    /// reported, never sharpened.
+    pub axis_uncertainty_deg: f64,
+    /// 1-sigma radius uncertainty (mm); 0 when the radius is held.
+    pub radius_uncertainty_mm: f64,
+    /// Condition of the normal matrix — numerical determinacy.
+    pub fit_condition: f64,
+    /// Conservative determinacy verdict (axis > 1°, free radius > 5 % of R,
+    /// or condition > 1e8). True means the figures deserve caution.
+    pub poorly_determined: bool,
+    /// Axis constraint this fit was computed under (matrix rows 14/15).
+    /// `None` for free fits.
+    pub axis_constraint: Option<AxisConstraint>,
+    /// Constraint source changed after this fit — recompute needed before
+    /// the figures are trusted again. Set by datum geometry changes
+    /// (transitively along the dependency chain), never by renames.
+    pub needs_recompute: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct JobProgress {
     pub label: String,
@@ -732,9 +964,29 @@ pub struct LaserLineSegment {
     pub color: [f32; 4],
 }
 
+#[derive(Debug, Clone)]
+pub struct ScanStep {
+    pub parent: usize,
+    pub timestamp_us: i64,
+    pub sample: Vec<[f32;3]>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ScanTimeline {
+    pub node: SceneNodeId,
+    pub cursor: usize,
+    pub frames: usize,
+    pub steps: std::sync::Arc<Vec<ScanStep>>,
+    pub voxel_mm: f32,
+    pub noise: NoiseFilter,
+}
+
 /// Complete read-only UI state snapshot polled each frame by `egui`.
 #[derive(Debug, Clone, Default)]
 pub struct AppStateSnapshot {
+    pub timelines: Vec<ScanTimeline>,
+    /// Local display only. Never used for saving, editing or further integration.
+    pub timeline_preview: Option<(SceneNodeId, std::sync::Arc<PointCloudBuffer>)>,
     pub device: DeviceStatus,
     pub available_scanners: Vec<DiscoveredScannerInfo>,
     pub recording_raw: bool,
@@ -769,6 +1021,16 @@ pub struct AppStateSnapshot {
     pub archived_variant_show: Option<ArchivedVariantShow>,
     /// Only the selected record's bounded typed metadata; never TSDF payloads.
     pub selected_archive_detail: Option<ArchivedVariantDetail>,
+    /// Cylinder measurements of the session (AP 1b first slice). Kept separate
+    /// from CAD construction; fits are recomputed on demand, never smoothed.
+    pub cylinder_measurements: Vec<CylinderMeasurementReport>,
+    pub precision_preview: Option<PrecisionPreview>,
+    pub precision_history: Vec<PrecisionRevision>,
+    pub feature_maps: Vec<std::sync::Arc<FeatureMap>>,
+    pub feature_meshes: Vec<FeatureMesh>,
+    /// Project datum planes of the session (matrix row 16). Renaming is
+    /// display-only; geometry changes mark dependent measurements.
+    pub datums: Vec<DatumPlane>,
     /// Lightweight persisted-variant metadata for explicit current-project comparison.
     /// Frozen TSDF bytes are deliberately never published here.
     pub archived_variants: Vec<ArchivedVariantSummary>,

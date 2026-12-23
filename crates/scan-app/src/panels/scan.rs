@@ -26,7 +26,10 @@ enum PrimaryScanMode {
     Nir,
 }
 
+mod timeline;
+
 pub struct ScanPanel {
+    timeline_preview: timeline::Preview,
     primary_mode: PrimaryScanMode,
     use_markers: bool,
     color_mapping: bool,
@@ -45,6 +48,7 @@ pub struct ScanPanel {
     photo_units: bool,
     pub(crate) calibrations: crate::calibration_library::Library,
     live_resolution_draft: Option<(scan_api::ResolutionMode, bool)>,
+    timeline_draft: Option<(u64, scan_api::SceneNodeId, usize, usize)>,
 }
 
 /// Standard 1/3-EV camera shutter speed denominators (1/10000 s .. 1/83 s).
@@ -190,9 +194,97 @@ fn format_gain(gain: u32, gain_min: u32, photo_units: bool) -> String {
     format!("ISO {iso} ({factor:.1}×)")
 }
 
+pub(super) fn parse_mm(text: &str) -> Option<f64> {
+    text.trim().replace(',', ".").parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+fn live_voxel_slider(ui: &mut egui::Ui, mm: &mut f32, commands: &mut Vec<UiCommand>) -> egui::Response {
+    use scan_api::resolution::{MIN_VOXEL_MM, MAX_VOXEL_MM};
+    let response = ui.add(egui::Slider::new(mm, MIN_VOXEL_MM..=MAX_VOXEL_MM)
+        .logarithmic(true).show_value(false).smart_aim(false).max_decimals(3));
+    if ui.is_enabled() && response.changed() {
+        set_fixed_live(*mm, commands);
+    }
+    response
+}
+
+pub(super) fn set_fixed_live(voxel_mm: f32, commands: &mut Vec<UiCommand>) {
+    commands.push(UiCommand::Capture(CaptureCmd::SetLiveResolution(
+        scan_api::ResolutionMode::Fixed { voxel_mm },
+    )));
+}
+
+fn fixed_voxel_input(ui: &mut egui::Ui, voxel_mm: &mut f32, commands: &mut Vec<UiCommand>) -> egui::Response {
+    let range = scan_api::resolution::MIN_VOXEL_MM..=scan_api::resolution::MAX_VOXEL_MM;
+    let response = ui.add(egui::DragValue::new(voxel_mm).range(range).speed(0.01)
+        .custom_parser(parse_mm).update_while_editing(false).suffix(" mm").max_decimals(3).prefix("Voxel: "));
+    if ui.is_enabled() && response.changed() {
+        set_fixed_live(*voxel_mm, commands);
+    }
+    response
+}
+
 #[cfg(test)]
 mod profile_sync_tests {
     use super::*;
+
+    #[test]
+    fn live_slider_drag_changes_capture_not_mesh() {
+        use scan_api::{ResolutionMode, ScannerBackend};
+        let ctx = egui::Context::default();
+        let mut mm = 0.5;
+        let mut commands = vec![];
+        let mut frame = |events| {
+            let mut rect = egui::Rect::NOTHING;
+            ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                rect = live_voxel_slider(ui, &mut mm, &mut commands).rect;
+            }).textures_delta.clear();
+            rect
+        };
+        let rect = frame(vec![]);
+        let start = rect.center();
+        let end = rect.left_center();
+        let click = |pos, pressed| egui::Event::PointerButton {
+            pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+        };
+        frame(vec![egui::Event::PointerMoved(start), click(start, true)]);
+        frame(vec![egui::Event::PointerMoved(end)]);
+        frame(vec![click(end, false)]);
+        let mut backend = scan_backend::MockScannerBackend::new();
+        let mesh = backend.snapshot().mesh_resolution;
+        for cmd in commands { backend.send(cmd).unwrap(); }
+        assert_eq!(backend.snapshot().device.live_resolution, ResolutionMode::Fixed { voxel_mm: 0.02 });
+        assert_eq!(backend.snapshot().mesh_resolution, mesh);
+    }
+
+    #[test]
+    fn live_voxel_input_commits_decimal_comma_before_arm() {
+        use scan_api::{ResolutionMode, ScannerBackend};
+        for text in ["0,05", "0.05"] {
+            let ctx = egui::Context::default();
+            let mut mm = 0.5;
+            let mut commands = Vec::new();
+            let mut frame = |events| {
+                let mut pos = egui::Pos2::ZERO;
+                ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                    pos = fixed_voxel_input(ui, &mut mm, &mut commands).rect.center();
+                }).textures_delta.clear();
+                pos
+            };
+            let pos = frame(vec![]);
+            for pressed in [true, false] {
+                frame(vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton {
+                    pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default(),
+                }]);
+            }
+            frame(vec![egui::Event::Text(text.into())]);
+            frame(vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None,
+                pressed: true, repeat: false, modifiers: Default::default() }]);
+            let mut backend = scan_backend::MockScannerBackend::new();
+            for cmd in commands { backend.send(cmd).unwrap(); }
+            assert_eq!(backend.snapshot().device.live_resolution, ResolutionMode::Fixed { voxel_mm: 0.05 }, "{text}");
+        }
+    }
 
     #[test]
     fn binning_and_color_mapping_preserve_profile_tracking() {
@@ -239,11 +331,17 @@ impl Default for ScanPanel {
             photo_units: true,
             calibrations: Default::default(),
             live_resolution_draft: None,
+            timeline_draft: None,
+            timeline_preview: Default::default(),
         }
     }
 }
 
 impl ScanPanel {
+    pub(crate) fn preview_timeline(&mut self, snap: &mut scan_api::AppStateSnapshot) {
+        self.timeline_preview.display(snap,self.timeline_draft);
+    }
+
     fn apply_preset(preset: &ScanPreset, dev: &scan_api::DeviceStatus, commands: &mut Vec<UiCommand>) {
         commands.push(UiCommand::Capture(CaptureCmd::SetAutoExposure(
             preset.auto_exposure,
@@ -618,6 +716,16 @@ impl ScanPanel {
                 });
             });
 
+            if matches!(dev.session_state, ScanSessionState::Scanning | ScanSessionState::Paused)
+                || dev.ir1_missing_estimate > 0 || dev.dropped_packets + dev.rejected_frames + dev.unpaired_frames + dev.skipped_fusion > 0
+            {
+                ui.small(format!("IR1 missed ≈ {} · Rejected buffers {}",
+                    dev.ir1_missing_estimate, dev.rejected_frames))
+                    .on_hover_text("Estimated from gaps between decoded IR1 timestamps. Several rejected camera buffers can belong to one exposure. Startup and shutdown gaps are not estimated.");
+                ui.small(format!("Queue {} · Unpaired {} · Fusion {}",
+                    dev.dropped_packets, dev.unpaired_frames, dev.skipped_fusion))
+                    .on_hover_text("Since arming: packets not queued, unmatched stereo frames and skipped fusion batches. Counts can overlap.");
+            }
             if ctx.snap.available_scanners.len() > 1 {
                 let selected_label = dev.product_name.clone();
                 egui::ComboBox::from_id_salt("scanner_selector")
@@ -665,6 +773,9 @@ impl ScanPanel {
             let armed = dev.session_state == ScanSessionState::Paused;
             let ready = dev.session_state == ScanSessionState::Ready;
             let has_scans = !ctx.snap.scene.is_empty();
+            if let scan_api::ResolutionMode::Fixed { voxel_mm } = dev.live_resolution {
+                ui.small(format!("Live Fusion · Fix {voxel_mm:.3} mm · {:?}", dev.noise_filter));
+            }
 
             if armed {
                 status_pill(ui, if dev.waiting_for_stereo { "Warte auf IR1 / IR2 …" } else { "ARMED — Press Start on Scanner" }, STATUS_YELLOW);
@@ -674,6 +785,13 @@ impl ScanPanel {
                 ui.add_space(5.0);
             }
 
+            if scanning || armed {
+                if ctx.snap.recording_raw {
+                    ui.small("RAW · Aufnahme läuft");
+                } else {
+                    ui.colored_label(STATUS_YELLOW, "Live · Keine RAW-Aufnahme");
+                }
+            }
             if !scanning && !armed {
                 let (label, hover) = if has_scans {
                     (
@@ -686,7 +804,50 @@ impl ScanPanel {
                         "Starts illuminated aiming preview; wait for IR1/IR2 before pressing Start",
                     )
                 };
-                if primary_button(ui, label, ready && dev.connected)
+                let pending = self.live_resolution_draft.is_some_and(|v| v != (dev.live_resolution, dev.manual_mode));
+                if pending { ui.colored_label(STATUS_YELLOW, "Live Fusion: Einstellung noch nicht übernommen"); }
+                if let Some(t) = ctx.snap.timelines.iter().find(|t|Some(t.node)==ctx.snap.active_node) {
+                    let epoch=ctx.snap.project_epoch;
+                    let node=t.node;
+                    let idle=ctx.snap.active_job.is_none();
+                    let frame=match self.timeline_draft {
+                        Some((e,id,c,f)) if e==epoch && id==node && c==t.cursor => f.min(t.frames),
+                        _=>t.cursor,
+                    };
+                    let mut frame=frame;
+                    ui.separator();
+                    ui.strong("Zeitleiste · Messdaten");
+                    ui.small(format!("Aktiv: {} / {} · {:.3} mm · {:?}",t.cursor,t.frames,t.voxel_mm,t.noise));
+                    ui.add_enabled(idle,egui::Slider::new(&mut frame,1..=t.frames).text("Schritt"));
+                    let step=&t.steps[frame-1];
+                    if step.parent>0 {
+                        let dt=step.timestamp_us.saturating_sub(t.steps[step.parent-1].timestamp_us);
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.small_button("← Vorgänger").clicked(){frame=step.parent;}
+                            if (0..=1_000_000).contains(&dt) {ui.small(format!("+{:.1} ms",dt as f64/1000.));}
+                            else {ui.small("Aufnahmepause");}
+                        });
+                    }
+                    if frame!=t.cursor {ui.colored_label(STATUS_YELLOW,"Reduzierte Vorschau · noch nicht übernommen");}
+                    if t.steps[frame-1].parent != frame-1 { ui.small(format!("Fortsetzung ab Schritt {}",t.steps[frame-1].parent)); }
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.add_enabled(idle && frame!=t.cursor,egui::Button::new("Messstand laden")).clicked() {
+                            ctx.commands.push(UiCommand::Capture(CaptureCmd::SeekScan{node,epoch,frame}));
+                        }
+                        if ui.small_button("Ende").clicked(){frame=t.frames;}
+                        if ui.small_button("Aktuell").clicked(){frame=t.cursor;}
+                    });
+                    self.timeline_draft=Some((epoch,node,t.cursor,frame));
+                    ui.small("Spätere Messungen bleiben abrufbar. Weiter scannen ergänzt den geladenen Stand.");
+                    let compatible=matches!(dev.live_resolution,scan_api::ResolutionMode::Fixed{voxel_mm} if voxel_mm==t.voxel_mm)
+                        && dev.noise_filter==t.noise && dev.scan_mode==ScanMode::BlueLaser7Line && dev.tracking_mode==TrackingMode::Marker;
+                    if !compatible {ui.colored_label(STATUS_YELLOW,"Zum Fortsetzen: 7 Linien, Marker, Raster und Filter wie oben einstellen.");}
+                    if primary_button(ui,"Weiter scannen · Laser",compatible && ready && dev.connected && idle && !pending && frame==t.cursor).clicked(){
+                        ctx.commands.push(UiCommand::Capture(CaptureCmd::ContinueScan{node,epoch}));
+                    }
+                    ui.separator();
+                }
+                if primary_button(ui, label, ready && dev.connected && !pending)
                     .on_hover_text(hover)
                     .clicked()
                 {
@@ -765,6 +926,37 @@ impl ScanPanel {
                             .changed()
                         {
                             changed = true;
+                        }
+                        if dev.scan_mode == ScanMode::BlueLaser7Line && dev.driver_id == "creality-raptor" {
+                            let mut marker_light = dev.blue_marker_light;
+                            let mut mask = dev.blue_line_mask;
+                            ui.label("Blue marker light · experimental");
+                            if let Some(value) = segmented_pills(ui, marker_light,
+                                &[(None, "Auto"), (Some(true), "On"), (Some(false), "Off")]) {
+                                marker_light = value;
+                            }
+                            if self.use_markers && marker_light == Some(false) {
+                                ui.small("Off can prevent marker tracking. Auto follows Use Markers.");
+                            }
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label("Scan lines");
+                                if ui.selectable_label(mask == 127, "All").clicked() { mask = 127; }
+                                if ui.selectable_label(mask == 8, "Center (4)").clicked() { mask = 8; }
+                            });
+                            ui.horizontal_wrapped(|ui| {
+                                for i in 0..7 {
+                                    let bit = 1u8 << i;
+                                    if ui.selectable_label(mask & bit != 0, (i + 1).to_string()).clicked() {
+                                        mask = if mask == 127 || mask == bit {
+                                            bit
+                                        } else { mask ^ bit };
+                                    }
+                                }
+                            });
+                            ui.small("Software filter: preview and fusion only. All 7 lines still project and support tracking.");
+                            if (mask, marker_light) != (dev.blue_line_mask, dev.blue_marker_light) {
+                                ctx.commands.push(UiCommand::Capture(CaptureCmd::SetBlueOptions { mask, marker_light }));
+                            }
                         }
                         if caps
                             .supported_modes
@@ -991,7 +1183,7 @@ impl ScanPanel {
             let (mut draft, mut manual) = self.live_resolution_draft.filter(|_| !locked).unwrap_or(applied);
             ui.add_enabled_ui(!locked, |ui| {
                 ui.horizontal(|ui| {
-                    if ui.selectable_label(matches!(draft, ResolutionMode::Fixed { .. }), "Fix").clicked() {
+                    if ui.selectable_label(matches!(draft, ResolutionMode::Fixed { .. }), "Fix").clicked() && !matches!(draft, ResolutionMode::Fixed { .. }) {
                         manual = false;
                         draft = ResolutionMode::Fixed { voxel_mm: dev.tuning.live_voxel_mm };
                     }
@@ -1014,7 +1206,20 @@ impl ScanPanel {
                 let mut valid = true;
                 match &mut draft {
                     ResolutionMode::Fixed { voxel_mm } => {
-                        ui.add(egui::DragValue::new(voxel_mm).range(range).speed(0.01).suffix(" mm").max_decimals(3).prefix("Voxel: "));
+                        ui.small("Voxelgröße für die Live-Aufnahme");
+                        ui.horizontal_wrapped(|ui| {
+                            live_voxel_slider(ui, voxel_mm, ctx.commands);
+                            fixed_voxel_input(ui, voxel_mm, ctx.commands);
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            for mm in [0.02_f32, 0.05, 0.10, 0.20, 0.50] {
+                                if ui.selectable_label(*voxel_mm == mm, format!("{mm:.2}")).clicked() {
+                                    *voxel_mm = mm;
+                                    set_fixed_live(mm, ctx.commands);
+                                }
+                            }
+                            ui.small("mm");
+                        });
                         if *voxel_mm < scan_api::resolution::EXPERIMENTAL_BELOW_MM {
                             ui.small("Unter 0,10 mm experimentell.");
                         }
@@ -1022,18 +1227,18 @@ impl ScanPanel {
                     ResolutionMode::Adaptive { min_mm, max_mm } if manual => {
                         let lo = scan_api::resolution::MIN_VOXEL_MM;
                         let hi = scan_api::resolution::MAX_VOXEL_MM;
-                        if ui.add(egui::DragValue::new(max_mm).range(2.0*lo..=hi).speed(0.01).suffix(" mm").max_decimals(3).prefix("Grundgröße: ")).changed() {
+                        if ui.add(egui::DragValue::new(max_mm).custom_parser(parse_mm).range(2.0*lo..=hi).speed(0.01).suffix(" mm").max_decimals(3).prefix("Grundgröße: ")).changed() {
                             *min_mm = *max_mm * 0.5;
                         }
-                        if ui.add(egui::DragValue::new(min_mm).range(lo..=hi*0.5).speed(0.005).suffix(" mm").max_decimals(3).prefix("Detailgröße: ")).changed() {
+                        if ui.add(egui::DragValue::new(min_mm).custom_parser(parse_mm).range(lo..=hi*0.5).speed(0.005).suffix(" mm").max_decimals(3).prefix("Detailgröße: ")).changed() {
                             *max_mm = *min_mm * 2.0;
                         }
                         ui.small("Gekoppelt 2:1 · Taste unter Scanner ⚙ → Voxel: Umschalten belegen.");
                     }
                     ResolutionMode::Adaptive { min_mm, max_mm } => {
                         ui.horizontal(|ui| {
-                            ui.add(egui::DragValue::new(min_mm).range(range.clone()).speed(0.01).suffix(" mm").max_decimals(3).prefix("Min: "));
-                            ui.add(egui::DragValue::new(max_mm).range(range).speed(0.01).suffix(" mm").max_decimals(3).prefix("Max: "));
+                            ui.add(egui::DragValue::new(min_mm).custom_parser(parse_mm).range(range.clone()).speed(0.01).suffix(" mm").max_decimals(3).prefix("Min: "));
+                            ui.add(egui::DragValue::new(max_mm).custom_parser(parse_mm).range(range).speed(0.01).suffix(" mm").max_decimals(3).prefix("Max: "));
                         });
                         match (AdaptiveRange { min_mm: *min_mm, max_mm: *max_mm }).two_level_mm() {
                             Ok((fine, coarse)) => { ui.small(format!("Rasterstufen: {fine:.3} / {coarse:.3} mm")); }
@@ -1055,7 +1260,7 @@ impl ScanPanel {
                 ui.small(format!("Aktiv: {} grobe Zellen ({:.3} mm), {} feine Zellen ({:.3} mm)", stats.coarse_cells, stats.coarse_mm, stats.fine_cells, stats.fine_mm));
                 ui.small(format!("Letzter Fusionsframe: {} übernommen, {} redundant · Cache: {} Punkte", stats.retained_points, stats.reduced_points, stats.cached_points));
                 if stats.shift_rejections > 0 {
-                    ui.small(format!("Registrierung prüfen: {} Frames wegen gemeinsamem Flächenversatz nicht fusioniert. Raw bleibt erhalten.",stats.shift_rejections));
+                    ui.small(format!("Registrierung prüfen: {} Frames wegen gemeinsamem Flächenversatz nicht fusioniert.",stats.shift_rejections));
                 }
                 if stats.capacity_limited { ui.small("Adaptives Budget erreicht: Live-Fusion kann unvollständig sein. Raw-Aufzeichnung ist davon unabhängig."); }
             }

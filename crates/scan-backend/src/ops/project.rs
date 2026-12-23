@@ -211,6 +211,19 @@ fn is_portable_archive(path: &std::path::Path) -> Result<bool, String> {
         .map_err(|e| format!("Open failed: {e}"))?;
     Ok(&magic == scan_io::archive::ARCHIVE_MAGIC)
 }
+fn decode_scan(data: &[u8]) -> std::io::Result<(Vec<super::sources::TsdfSource>, Option<crate::timeline::Shared>)> {
+    if data.starts_with(crate::timeline::MAGIC) {
+        let (source, timeline) = crate::timeline::unpack(data)?;
+        let sources = super::sources::decode_sources(&source)?;
+        if sources.len()!=1 || sources[0].volume.lock().unwrap().voxel_size_mm!=timeline.voxel {
+            return Err(std::io::Error::other("Timeline has no matching TSDF"));
+        }
+        Ok((sources,Some(std::sync::Arc::new(std::sync::Mutex::new(timeline)))))
+    } else {
+        Ok((super::sources::decode_sources(data)?,None))
+    }
+}
+
 fn import_portable_project(
     archive: &std::path::Path,
     destination: &std::path::Path,
@@ -246,7 +259,7 @@ fn import_portable_project(
             }
         }
         for node in &project.nodes {
-            super::sources::decode_sources(&node.reconstruction)
+            decode_scan(&node.reconstruction)
                 .map_err(|e| format!("Invalid archived reconstruction: {e}"))?;
         }
         Ok(path)
@@ -269,6 +282,7 @@ pub fn handle_project_cmd(
             state.project_epoch = epoch;
             state.voxel_preview = None;
             store.capture_dependencies.clear();
+            store.timelines.clear();
             store.iterations.clear();
             store.iteration_base_path = None;
             store.clouds.clear();
@@ -284,6 +298,11 @@ pub fn handle_project_cmd(
             state.selected_archive_detail = None;
             state.archived_variants.clear();
             state.capture_integrity_report = None;
+            state.cylinder_measurements.clear();
+            state.precision_history.clear();
+            state.feature_maps.clear();
+            state.feature_meshes.clear();
+            state.precision_preview = None;
             store.clear_history(state);
             state.scene.clear();
             state.active_node = None;
@@ -340,7 +359,10 @@ pub fn handle_project_cmd(
                         deviation_mm: cloud.deviation_mm.clone(),
                         cross_section: Vec::new(),
                         reconstruction: super::sources::encode_sources(&store.sources_for(node.id))
-                            .map_err(|e| format!("Save reconstruction failed: {e}"))?,
+                            .and_then(|data| match store.timelines.get(&node.id) {
+                                Some(log) if !data.is_empty() => crate::timeline::pack(&data, &log.lock().unwrap()),
+                                _ => Ok(data),
+                            }).map_err(|e| format!("Save reconstruction failed: {e}"))?,
                         quality: cloud.quality.clone(),
                         quads: Vec::new(),
                         iterations: store.iterations.get(&node.id).cloned().unwrap_or_default(),
@@ -409,7 +431,8 @@ pub fn handle_project_cmd(
             {
                 std::fs::create_dir_all(parent).map_err(|e| format!("Save failed: {e}"))?;
             }
-            let capture_metadata = metadata_for_save(store, state)?;
+            let mut capture_metadata = metadata_for_save(store, state)?;
+            capture_metadata.cylinders = super::features::archive::encode(state, super::precision::encode(state)?)?;
             absolutize_iteration_paths(&mut proj, store.iteration_base_path.as_deref().or(state.project_path.as_deref()));
             // Unique, exclusively-created sibling staging never follows or clobbers
             // a stale .tmp path (including a symlink) from another process.
@@ -487,9 +510,11 @@ pub fn handle_project_cmd(
                 .ok_or("Load failed: no remaining node ID capacity")?;
             // Validate every reconstruction payload before replacing the scene.
             let mut reconstruction = std::collections::HashMap::new();
+            let mut timelines = std::collections::HashMap::new();
             for node in &proj.nodes {
-                let sources = super::sources::decode_sources(&node.reconstruction)
+                let (sources, history) = decode_scan(&node.reconstruction)
                     .map_err(|e| format!("Load reconstruction failed: {e}"))?;
+                if let Some(log) = history { timelines.insert(SceneNodeId(node.id),log); }
                 if !sources.is_empty() {
                     reconstruction.insert(SceneNodeId(node.id), sources);
                 }
@@ -555,6 +580,10 @@ pub fn handle_project_cmd(
                 .max()
                 .unwrap_or(0)
                 .checked_add(1).ok_or("Load failed: geometry revision capacity exhausted")?;
+            let (features, measurements) = super::features::archive::decode(&metadata.cylinders, &proj.nodes)?;
+            (state.cylinder_measurements, state.precision_history) = super::precision::decode(measurements)?;
+            (state.feature_maps, state.feature_meshes) = features;
+            state.precision_preview = None;
             store.iteration_seq = store.iteration_seq.max(max_iter_id);
             state.project_epoch = epoch;
             state.voxel_preview = None;
@@ -667,6 +696,7 @@ pub fn handle_project_cmd(
             }
             store.next_id = store.next_id.max(next_node);
             store.merged_sources = reconstruction;
+            store.timelines = timelines;
             store.iterations = iterations;
             store.iteration_base_path = Some(path.clone());
             state.active_node = proj

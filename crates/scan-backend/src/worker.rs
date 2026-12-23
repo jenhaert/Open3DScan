@@ -128,7 +128,7 @@ impl WorkerBackend {
                     backend.report_error(error);
                 }
                 if let Some(Request::Command(c, queued, operation)) = request.as_ref() {
-                    if matches!(c, UiCommand::Capture(CaptureCmd::StartScan | CaptureCmd::ToggleScan))
+                    if matches!(c, UiCommand::Capture(CaptureCmd::StartScan | CaptureCmd::ContinueScan { .. } | CaptureCmd::ToggleScan))
                         && stop_worker.predates_stop(*queued)
                     {
                         continue;
@@ -311,6 +311,8 @@ impl ScannerBackend for WorkerBackend {
             ));
         }
         let label = match &c {
+            UiCommand::Capture(CaptureCmd::SeekScan { .. }) => Some("Messstand rekonstruieren"),
+            UiCommand::Capture(CaptureCmd::ContinueScan { .. }) => Some("Scan fortsetzen"),
             UiCommand::Mesh(_) => Some("Mesh processing"),
             UiCommand::Edit(_) => Some("Point cloud editing"),
             UiCommand::Metrology(_) => Some("Metrology"),

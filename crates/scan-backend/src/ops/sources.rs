@@ -5,7 +5,7 @@ use scan_slam::{TsdfMesh, TsdfVolume};
 use std::collections::HashSet;
 use std::sync::Mutex;
 mod persistence;
-pub(crate) use persistence::{decode_sources, encode_sources};
+pub(crate) use persistence::{decode_sources, encode_sources, freeze_sources};
 
 #[derive(Clone)]
 pub(crate) struct TsdfSource {

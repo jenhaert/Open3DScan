@@ -89,7 +89,7 @@ const ACTIONS: &[(Action, &str, &str, &str, &str)] = &[
     (Reset, "reset", "Kamera zurücksetzen", "Reset camera", "R"),
     (Follow, "follow", "Scanner folgen", "Follow scanner", "C"),
     (Grid, "grid", "Raster", "Grid", "G"),
-    (Hud, "hud", "Kamera-HUD", "Camera HUD", "H"),
+    (Hud, "hud", "Rechte Seitenleiste", "Right sidebar", "H"),
     (Console, "console", "Konsole", "Console", "Backtick"),
     (
         Cancel,
@@ -366,13 +366,15 @@ mod tests {
         let ctx = Context::default();
         let mut c = Controls::default();
         let mut frame = |events| {
-            ctx.run_ui(
+            let mut output = ctx.run_ui(
                 RawInput {
                     events,
                     ..Default::default()
                 },
                 |ui| hotkeys(ui, &mut c, false),
-            )
+            );
+            output.textures_delta.clear();
+            output
         };
         frame(vec![]);
         let shapes = frame(vec![]).shapes;
@@ -416,10 +418,10 @@ mod tests {
         let mut c = Controls::parse("navigation=left,right,-1.5\nhotkey.fit=Alt+F");
         let initial = c.clone();
         for de in [true, false] {
-            let _ = ctx.run_ui(Default::default(), |ui| {
+            ctx.run_ui(Default::default(), |ui| {
                 navigation(ui, &mut c, de);
                 hotkeys(ui, &mut c, de);
-            });
+            }).textures_delta.clear();
         }
         assert_eq!(initial, c);
     }

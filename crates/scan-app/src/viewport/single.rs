@@ -48,15 +48,16 @@ impl ViewportWidget {
             .unwrap_or(0);
 
         let pick_mode = interaction.single_pick_mode;
+        let hole_mode = interaction.hole_tool.active;
         let selection_active = show_selection_tools
             && snap.selection_tool != SelectionTool::None
-            && pick_mode == SinglePickMode::None;
+            && pick_mode == SinglePickMode::None && !hole_mode;
         let shift_held = ui.input(|i| i.modifiers.shift);
         let scanner_pose_active = snap.scanner_pose.is_some_and(|sp| sp.attach_viewport);
 
         let user_moved_camera = self
             .main_pane
-            .handle_camera_input(ui, &response, selection_active);
+            .handle_camera_input(ui, &response, selection_active || hole_mode);
         if user_moved_camera {
             self.clear_active_stroke();
         } else if response.dragged_by(egui::PointerButton::Primary)
@@ -184,7 +185,9 @@ impl ViewportWidget {
         };
         let render_grid = (self.show_grid || interaction.force_grid) && show_selection_tools;
         let effective_shading =
-            if show_selection_tools && snap.shading_mode == ShadingMode::ScanQuality {
+            if snap.timeline_preview.is_some() {
+                ShadingMode::VertexColor
+            } else if show_selection_tools && snap.shading_mode == ShadingMode::ScanQuality {
                 ShadingMode::Solid
             } else {
                 snap.shading_mode
@@ -205,11 +208,63 @@ impl ViewportWidget {
         );
 
         let painter = ui.painter_at(rect);
+        if !hole_mode && !is_live_scan
+            && let Some((recipe,original,focus)) = interaction.feature_overlay
+            && snap.active_node == Some(recipe.source)
+            && let Some(map) = snap.feature_maps.iter().find(|m| m.source == recipe.source && m.hash == recipe.hash)
+            && let Some((_,model)) = nodes_to_render.iter().find(|(n,_)| n.id == recipe.source)
+            && let Some(cloud) = backend.point_cloud_buffer(recipe.source)
+            && cloud.positions.len() == map.labels.len()
+        {
+            use super::picking::{project_to_screen, transform_point};
+            for (&p,&label) in cloud.positions.iter().zip(map.labels.iter()).step_by(map.labels.len().div_ceil(15000).max(1)) {
+                let idx = (label as usize).wrapping_sub(1);
+                let proposal = recipe.proposal(map,idx,p);
+                let pos = if original { p } else { proposal.map_or(p,|q| q.0) };
+                let color = if focus == Some(idx) { egui::Color32::YELLOW }
+                    else if proposal.is_none() { egui::Color32::from_gray(115) }
+                    else { match map.regions[idx].shape {
+                        scan_api::FeatureShape::Plane {..} => egui::Color32::from_rgb(70,150,255),
+                        scan_api::FeatureShape::Cylinder {..} => egui::Color32::from_rgb(28,232,193),
+                    }};
+                if let Some(screen) = project_to_screen(&self.main_pane.camera,rect,aspect,transform_point(*model,pos)) {
+                    painter.circle_filled(screen,if focus == Some(idx) {3.} else {1.7},color);
+                }
+            }
+        }
+        if !hole_mode && !is_live_scan
+            && let Some((recipe, original)) = interaction.precision_overlay
+            && let Some(preview) = snap.precision_preview.as_ref().filter(|p| p.recipe == recipe)
+            && let Some(report) = snap.cylinder_measurements.get(recipe.report)
+            && snap.active_node == Some(report.node)
+            && let Some((_, model)) = nodes_to_render.iter().find(|(n, _)| n.id == report.node)
+            && backend.point_cloud_buffer(report.node).is_some_and(|c| c.revision == preview.revision)
+        {
+            use super::picking::{project_to_screen, transform_point};
+            for &(before, after, error) in preview.samples.iter() {
+                let world = transform_point(*model, if original { before } else { after });
+                if let Some(pos) = project_to_screen(&self.main_pane.camera, rect, aspect, world) {
+                    let color = match error {
+                        None => egui::Color32::GRAY,
+                        Some(e) if e.abs() <= recipe.limit_mm * 0.1 => egui::Color32::LIGHT_GREEN,
+                        Some(e) if e < 0. => egui::Color32::LIGHT_BLUE,
+                        _ => egui::Color32::LIGHT_RED,
+                    };
+                    painter.circle_filled(pos, 2.2, color);
+                }
+            }
+        }
+        if hole_mode
+            && let Some(node) = crate::hole_tool::HoleTool::target(snap)
+            && let Some(mesh) = backend.mesh_buffer(node.id)
+        {
+            interaction.hole_tool.viewport(&painter, &response, &self.main_pane.camera, node, mesh);
+        }
         #[cfg(feature = "experimental-t14")]
         super::voxels::draw(&painter, &self.main_pane.camera, rect, voxel_display, snap, &nodes_to_render);
 
-        // Interactive 3D picking (Floor 3-Point, Marker Selection, Coord 3-Point)
-        if show_selection_tools && pick_mode != SinglePickMode::None {
+        // Interactive 3D picking (Floor 3-Point, Marker Selection, Coord 3-Point, Cylinder seed)
+        if show_selection_tools && pick_mode != SinglePickMode::None && !hole_mode {
             self.handle_single_pick_mode(
                 &painter,
                 &response,
@@ -218,6 +273,7 @@ impl ViewportWidget {
                 backend,
                 snap,
                 interaction,
+                commands,
             );
         }
 
@@ -414,6 +470,7 @@ impl ViewportWidget {
         backend: &dyn ScannerBackend,
         snap: &AppStateSnapshot,
         interaction: &mut ViewportInteraction,
+        commands: &mut Vec<UiCommand>,
     ) {
         let pick_mode = interaction.single_pick_mode;
         if let Some(target_id) = snap.active_node
@@ -497,6 +554,45 @@ impl ViewportWidget {
                             interaction.coord_pick_points.push(pt);
                         }
                     }
+                    SinglePickMode::PrecisionWall => {
+                        if let Some(pt) = pick_point_or_marker(&self.main_pane.camera, rect, aspect,
+                            model, backend, target_id, &[], click_pos, false) {
+                            commands.push(UiCommand::Metrology(scan_api::MetrologyCmd::PickPrecision {
+                                target: target_id, seed_mm: pt.pos_mm, project_epoch: snap.project_epoch,
+                            }));
+                            interaction.single_pick_mode = SinglePickMode::None;
+                        }
+                    }
+                    SinglePickMode::MetrologyCyl => {
+                        // Seed a Gauß cylinder measurement from the clicked
+                        // wall point (node-local coordinates). One-shot.
+                        if let Some(pt) = pick_point_or_marker(
+                            &self.main_pane.camera,
+                            rect,
+                            aspect,
+                            model,
+                            backend,
+                            target_id,
+                            &markers,
+                            click_pos,
+                            false,
+                        ) {
+                            commands.push(UiCommand::Metrology(
+                                scan_api::MetrologyCmd::FitCylinderFromPoint {
+                                    target: target_id,
+                                    seed_mm: pt.pos_mm,
+                                    sigma_factor: interaction.metrology_pick_params.sigma_factor,
+                                    held_radius_mm: interaction
+                                        .metrology_pick_params
+                                        .held_radius_mm,
+                                    window_inset_mm: interaction
+                                        .metrology_pick_params
+                                        .window_inset_mm,
+                                },
+                            ));
+                            interaction.single_pick_mode = SinglePickMode::None;
+                        }
+                    }
                     SinglePickMode::None => {}
                 }
             }
@@ -513,6 +609,7 @@ impl ViewportWidget {
         }
 
         let banner_msg = match pick_mode {
+            SinglePickMode::PrecisionWall => "Präzision · Zylinderwand anklicken (Esc zum Abbrechen)".into(),
             SinglePickMode::FloorThreePoint => format!(
                 "FLOOR PLANE PICK ({}/3) — click 3 floor points or markers",
                 interaction.floor_pick_points.len()
@@ -525,6 +622,9 @@ impl ViewportWidget {
                 "BASE PLANE PICK ({}/3) — click 3 points or markers for X-Z plane",
                 interaction.coord_pick_points.len()
             ),
+            SinglePickMode::MetrologyCyl => {
+                "CYLINDER MEASURE PICK — click a bore wall point (Esc to cancel)".to_string()
+            }
             SinglePickMode::None => String::new(),
         };
         if !banner_msg.is_empty() {

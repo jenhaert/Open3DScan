@@ -472,6 +472,7 @@ mod portable_ui_tests {
                         },
                     ],
                     integrity_report: Some(report.clone()),
+                    cylinders: Vec::new(),
                 },
             )
             .unwrap();

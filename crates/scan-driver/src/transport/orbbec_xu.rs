@@ -411,10 +411,7 @@ impl<'a> OrbbecXuClient<'a> {
             PROP_LED_LEVEL,
             PROP_BUTTON_LED,
         ] {
-            if let Err(e) = self.set_int(prop, 0)
-                && !((prop == PROP_LASER_ENABLE || prop == PROP_LASER_ENABLE_V14)
-                    && e.to_string().contains("status=0x0002"))
-            {
+            if let Err(e) = emitter_result(prop, self.set_int(prop, 0)) {
                 failure.get_or_insert(e);
             }
         }
@@ -505,9 +502,26 @@ fn validate_response_header(op: u16, id: u16, reply_op: u16, reply_id: u16) -> i
     Ok(())
 }
 
+// FW 1.4.8 rejects the optional legacy switch (239). The actual enable
+// (152) and strobe (151) must acknowledge both activation and shutdown.
+pub(crate) fn emitter_result(prop: u32, result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(e) if prop == PROP_LASER_ENABLE && e.to_string().contains("status=0x0002") => Ok(()),
+        other => other,
+    }
+}
+
 #[cfg(test)]
 mod transaction_tests {
     use super::*;
+    #[test]
+    fn only_legacy_laser_enable_can_be_unsupported() {
+        let unsupported = || Err(io::Error::other("status=0x0002"));
+        assert!(emitter_result(PROP_LASER_ENABLE, unsupported()).is_ok());
+        assert!(emitter_result(PROP_LASER_ENABLE_V14, unsupported()).is_err());
+        assert!(emitter_result(PROP_LASER_STROBE, unsupported()).is_err());
+        assert!(emitter_result(PROP_LASER_ENABLE, Err(io::Error::other("timeout"))).is_err());
+    }
     #[test]
     fn rejects_stale_and_wrong_opcode_replies() {
         assert!(validate_response_header(1, 2, 1, 2).is_ok());

@@ -198,6 +198,7 @@ fn cli_capture_config_preserves_requested_settings_and_explicit_readback_limit()
     let cfg = SessionConfig {
         scan_mode: ScanMode::NirStructuredLight,
         tracking_mode: TrackingMode::Geometry,
+        blue_marker_light: None,
         exposure_us: 2345,
         gain: 1234,
         laser_power: 4,

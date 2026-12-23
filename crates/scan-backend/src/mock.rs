@@ -275,6 +275,11 @@ impl ScannerBackend for MockScannerBackend {
                 CaptureCmd::SetLaserEnabled(en) => {
                     self.state.device.laser_enabled = en;
                 }
+                CaptureCmd::SetBlueOptions { mask, marker_light } => {
+                    if !(1..=0x7f).contains(&mask) { return Err("Invalid blue line selection".into()); }
+                    self.state.device.blue_line_mask = mask;
+                    self.state.device.blue_marker_light = marker_light;
+                }
                 CaptureCmd::SetLaserPower(p) => {
                     self.state.device.laser_power = p.min(4);
                 }
@@ -348,6 +353,9 @@ impl ScannerBackend for MockScannerBackend {
                 }
                 CaptureCmd::SetButtonConfig(cfg) => {
                     self.state.device.button_config = cfg;
+                }
+                CaptureCmd::ContinueScan { .. } | CaptureCmd::SeekScan { .. } => {
+                    return Err("Timeline requires a recorded live marker scan".into());
                 }
                 CaptureCmd::StartScan => {
                     self.state.device.session_state = ScanSessionState::Scanning;

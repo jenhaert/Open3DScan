@@ -62,6 +62,7 @@ pub(super) struct FusionInbox {
 }
 
 pub(super) struct IntegrateJob {
+    pub timeline: Option<crate::timeline::Stamp>,
     pub manual_mode: bool,
     pub detail_active: bool,
     pub points: Vec<[f64; 3]>,
@@ -199,7 +200,15 @@ impl FusionWorker {
         reply_rx.recv().ok().flatten()
     }
 
-    /// Reset volume contents and surface cache for a new scan session.
+    /// Rebuild the live surface cache from the isolated continuation volume.
+    pub fn adopt(&mut self, field: Arc<Mutex<TsdfVolume>>) -> Result<(), &'static str> {
+        let mut v = lock_volume(&field);
+        v.mark_all_chunks_dirty();
+        let size = v.voxel_size_mm;
+        drop(v);
+        self.reset_field(size, FusionField::Fixed(field))
+    }
+
     pub fn reset(&mut self, voxel_size_mm: f32) {
         let _ = self.reset_field(voxel_size_mm, FusionField::fixed(voxel_size_mm));
     }
@@ -530,6 +539,25 @@ pub(crate) mod capture_stop_tests {
     use super::*;
 
     #[test]
+    fn adaptive_noise_preserves_confirmed_fine_cloud_on_stop() {
+        let mut volume = TsdfVolume::new(0.02);
+        volume.set_metric_noise(true);
+        let points: Vec<_> = (0..4).flat_map(|x| (0..4).map(move |y| {
+            [x as f64 * 0.02, y as f64 * 0.02, 0.0]
+        })).collect();
+        let normals = vec![[0., 0., 1.]; points.len()];
+        for _ in 0..2 {
+            volume.integrate_points_world(&points, &normals, None, None, 2.).unwrap();
+        }
+        let preview = volume.extract_mesh_filtered(2., 2, 0);
+        assert!(!preview.indices.is_empty());
+        let field = FusionField::Fixed(Arc::new(Mutex::new(volume)));
+        let result = run_publish_final(&field, &[], 2., 2, 0);
+        assert_eq!(result.mesh.vertices.len(), preview.vertices.len());
+        assert_eq!(result.mesh.quality.len(), preview.vertices.len());
+    }
+
+    #[test]
     fn p6_fixed_required_mib_exceeds_both_strict_limits() {
         let count = scan_api::max_voxels_for_ram_mb(512);
         assert_eq!(fixed_required_mib(count - 1, 0), 512);
@@ -542,6 +570,7 @@ pub(crate) mod capture_stop_tests {
             .flat_map(|x| (0..8).map(move |y| [0.03 + x as f64 * 0.1, 0.03 + y as f64 * 0.1, 0.13]))
             .collect();
         IntegrateJob {
+            timeline: None,
             manual_mode: false,
             detail_active: false,
             // Deliberately wrong as geometry: only the typed view rays may be used.
@@ -764,7 +793,9 @@ fn process_integrate_job(
     }
     let mut volume = volume.lock().unwrap_or_else(|e| e.into_inner());
     volume.set_metric_noise(job.noise == scan_api::NoiseFilter::Adaptive);
-    if job.noise == scan_api::NoiseFilter::Classic && job.frame_index > 0 && job.frame_index.is_multiple_of(120) {
+    let prune = job.noise == scan_api::NoiseFilter::Classic && job.min_obs_frames > 1
+        && job.frame_index > 0 && job.frame_index.is_multiple_of(120);
+    if prune {
         volume.prune_noise_voxels(job.min_weight, 180);
     }
     // Never tighten geometric filtering under memory pressure.
@@ -800,6 +831,11 @@ fn process_integrate_job(
     }
     let elapsed = start.elapsed();
     voxel_count.store(volume.voxel_count(), Ordering::Relaxed);
+    // A job refused for capacity, a full queue or a TSDF error is not an edit step.
+    if let Some(stamp) = job.timeline {
+        stamp.log.lock().unwrap().push(stamp.timestamp, prune, job.points, job.normals,
+            job.colors, stamp.markers);
+    }
     if let Ok(mut guard) = inbox.lock() {
         guard.fusion_elapsed.push(elapsed);
     }
@@ -909,8 +945,10 @@ fn run_publish_final(
     if !marker_holes.is_empty() {
         volume.fill_marker_holes(marker_holes, min_weight);
     }
+    // Fixed fusion publishes a point cloud. Keep the same per-voxel evidence
+    // as the preview: triangle area is not a validity test for sparse points.
+    // Mesh-only island cleanup would compact away even confirmed laser hits.
     let mut mesh = volume.extract_mesh_filtered(min_weight, min_obs_frames, min_component_tris);
-    if volume.metric_noise_enabled() { mesh.filter_metric_islands(); }
     if mesh.vertices.is_empty() && min_weight == 2.0 && min_component_tris==12 {
         if !marker_holes.is_empty() {
             volume.fill_marker_holes(marker_holes, 1.0);

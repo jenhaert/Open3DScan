@@ -2,7 +2,7 @@
 use super::{SavedCalibrationOverride, valid_label};
 use std::{
     fs,
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -47,8 +47,16 @@ fn read_version(
     id: &str,
 ) -> Result<SavedCalibrationOverride, String> {
     check_id(id)?;
-    let raw =
-        fs::read_to_string(dir.join(format!("{id}.cal"))).map_err(|e| format!("CBR1 {id}: {e}"))?;
+    let raw = read_cal_file(&dir.join(format!("{id}.cal")))?;
+    decode_version(&raw, driver, scanner, id)
+}
+
+fn decode_version(
+    raw: &str,
+    driver: &str,
+    scanner: &str,
+    id: &str,
+) -> Result<SavedCalibrationOverride, String> {
     let text = raw
         .strip_prefix(&format!("# CBR1 {id} {}\n", encode(scanner)))
         .ok_or("CBR1 scanner or version mismatch")?;
@@ -57,6 +65,66 @@ fn read_version(
         return Err("CBR1 driver mismatch".into());
     }
     Ok(ov)
+}
+
+fn read_cal_file(path: &Path) -> Result<String, String> {
+    const LIMIT: u64 = 64 * 1024;
+    let error = |e| format!("{}: {e}", path.display());
+    let meta = fs::metadata(path).map_err(error)?;
+    if !meta.is_file() || meta.len() > LIMIT {
+        return Err("Expected a regular CBR1 file (at most 64 KiB)".into());
+    }
+    let mut raw = String::new();
+    fs::File::open(path)
+        .map_err(error)?
+        .take(LIMIT + 1)
+        .read_to_string(&mut raw)
+        .map_err(error)?;
+    if raw.len() as u64 > LIMIT {
+        return Err("CBR1 file exceeds 64 KiB".into());
+    }
+    Ok(raw)
+}
+
+/// Copy a validated, scanner-bound snapshot without overwriting an existing file.
+pub fn export_version(driver: &str, scanner: &str, id: &str, path: &Path) -> Result<(), String> {
+    check_id(id)?;
+    let raw = read_cal_file(&directory(driver, scanner)?.join(format!("{id}.cal")))?;
+    decode_version(&raw, driver, scanner, id)?;
+    // FAT/exFAT USB media do not support the store's hard-link publication.
+    let mut out = fs::File::create_new(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let result = out.write_all(raw.as_bytes()).and_then(|_| out.sync_all());
+    drop(out);
+    if let Err(e) = result {
+        let _ = fs::remove_file(path);
+        return Err(format!("{}: {e}", path.display()));
+    }
+    Ok(())
+}
+
+/// Restore the same snapshot ID for the same scanner. Never change its active pointer.
+pub fn import_version(driver: &str, scanner: &str, path: &Path) -> Result<String, String> {
+    let dir = directory(driver, scanner)?;
+    let raw = read_cal_file(path)?;
+    let id = raw
+        .strip_prefix("# CBR1 ")
+        .and_then(|s| s.split_once(' '))
+        .map(|(id, _)| id)
+        .ok_or("Not a versioned CBR1 calibration file")?;
+    check_id(id)?;
+    decode_version(&raw, driver, scanner, id)?;
+    let dest = dir.join(format!("{id}.cal"));
+    match publish(&dest, &raw, false) {
+        Ok(()) => Ok(id.into()),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+            if read_cal_file(&dest)? == raw {
+                Ok(id.into())
+            } else {
+                Err("CBR1 version ID already exists with different content".into())
+            }
+        }
+        Err(e) => Err(e.to_string()),
+    }
 }
 fn active(dir: &Path) -> Result<Option<String>, String> {
     match fs::read_to_string(dir.join("active")) {

@@ -8,7 +8,7 @@
 
 mod overlays;
 mod pane;
-mod picking;
+pub(crate) mod picking;
 mod single;
 mod split;
 mod toolbar;

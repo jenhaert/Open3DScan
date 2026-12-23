@@ -6,6 +6,7 @@ use std::sync::Arc;
 pub(super) mod archive_codec;
 #[path = "mesh_safety.rs"]
 mod safety;
+mod holes;
 #[cfg(feature = "experimental-t14")]
 mod measured;
 
@@ -19,6 +20,94 @@ use scan_api::{
 use scan_slam::{Pose3, TsdfVolume, multiscan};
 
 use super::{SceneStore, compute_bounds, compute_planar_uvs, identity_mat4, push_log};
+
+#[cfg(test)]
+mod selected_hole_tests {
+    use super::*;
+
+    #[test]
+    fn repair_copy_fills_only_small_inner_quad_rim_and_undo_restores_it() {
+        let mut store = SceneStore::new();
+        let target = store.alloc_id();
+        let mut state = AppStateSnapshot { active_node: Some(target), ..Default::default() };
+        let positions = vec![[0.,0.,0.],[3.,0.,0.],[3.,3.,0.],[0.,3.,0.],
+                             [1.,1.,0.],[2.,1.,0.],[2.,2.,0.],[1.,2.,0.]];
+        state.scene.push(SceneNode {id:target,name:"Ring".into(),kind:SceneNodeKind::Mesh,visible:true,locked:false,
+            vertex_count:8,triangle_count:8,transform:identity_mat4(),bounds_mm:compute_bounds(&positions)});
+        let quads = vec![[0,1,5,4],[1,2,6,5],[2,3,7,6],[3,0,4,7]];
+        // Same geometry through the reconstruction pipeline, including safety rollback.
+        for (limit, expected) in [(0.,0),(3.9,0),(4.,1)] {
+            let mut candidate = scan_geom::RepairMesh { positions: positions.clone(), tri_faces: vec![],
+                quad_faces: quads.clone(), quality: vec![Default::default();8] };
+            let mut recipe = scan_api::derive_mesh_recipe(&scan_api::MeshGoals::METROLOGY,0.5);
+            recipe.hole_fill_max_perimeter_mm = limit;
+            recipe.decimate_keep_ratio = 1.;
+            let params = scan_geom::RepairParams {smooth_iterations_flat:0,smooth_iterations_round:0,
+                artifact_extra_iterations:0,sharpen_iterations:0,spike_max_pull_mm:0.,..Default::default()};
+            let result = safety::run(&mut candidate,recipe,params,0.1,true,|_,_| Ok(())).unwrap();
+            assert_eq!(result.holes,expected);
+            assert_eq!(candidate.tri_faces.len(),2*expected);
+            assert_eq!(candidate.quad_faces,quads);
+        }
+        store.meshes.insert(target,Arc::new(MeshBuffer {positions,quad_indices:Some(quads.clone()),..Default::default()}));
+        let mut events = vec![];
+        handle_mesh_cmd(&mut store,&mut state,&mut events,MeshCmd::RepairCopy {target,project_epoch:0}).unwrap();
+        let copy = state.active_node.unwrap();
+        assert_ne!(copy,target);
+        let fill = |max_perimeter_mm| MeshCmd::FillHoles {target:copy,params:scan_api::HoleFillParams {max_perimeter_mm,curvature_continuous:false}};
+        handle_mesh_cmd(&mut store,&mut state,&mut events,fill(3.9)).unwrap();
+        assert!(store.meshes[&copy].indices.is_empty());
+        handle_mesh_cmd(&mut store,&mut state,&mut events,fill(4.)).unwrap();
+        assert_eq!(store.meshes[&copy].indices.len(),2);
+        assert!(store.meshes[&target].indices.is_empty());
+        assert!(store.undo(&mut state,&mut events));
+        assert!(store.meshes[&copy].indices.is_empty());
+        handle_mesh_cmd(&mut store,&mut state,&mut events,fill(20.)).unwrap();
+        assert_eq!(store.meshes[&copy].indices.len(),2);
+    }
+
+    #[test]
+    fn selected_hole_applies_exact_preview_and_undo_restores_both_rims() {
+        use scan_geom::hole_patch::{boundary_rims, preview};
+        let mut store = SceneStore::new();
+        let id = store.alloc_id();
+        let mut state = AppStateSnapshot { project_epoch: 7, active_node: Some(id), ..Default::default() };
+        let positions = vec![
+            [0., 0., 0.], [2., 0., 0.], [2., 2., 0.], [0., 2., 0.],
+            [0., 0., 3.], [2., 0., 3.], [2., 2., 3.], [0., 2., 3.],
+        ];
+        let quads = vec![[0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7]];
+        let mesh = MeshBuffer { positions, quad_indices: Some(quads.clone()), revision: 3, ..Default::default() };
+        state.scene.push(SceneNode {
+            id, name: "Two holes".into(), kind: SceneNodeKind::Mesh, visible: true, locked: false,
+            vertex_count: mesh.positions.len(), triangle_count: 8,
+            transform: identity_mat4(), bounds_mm: compute_bounds(&mesh.positions),
+        });
+        let rims = boundary_rims(&mesh.positions, &mesh.indices, &quads);
+        let patch = preview(&mesh.positions, &mesh.normals, &rims[1], 0.0).unwrap();
+        let rim: Vec<_> = rims[1].vertices.iter().map(|&i| (i, mesh.positions[i as usize])).collect();
+        store.meshes.insert(id, Arc::new(mesh));
+        let cmd = |project_epoch, max_perimeter_mm| MeshCmd::FillSelectedHole {
+            target: id, project_epoch, revision: 3, rim: rim.clone(), max_perimeter_mm,
+            follow: 0.0, preview_center: patch.center,
+        };
+        let mut events = Vec::new();
+        assert!(handle_mesh_cmd(&mut store, &mut state, &mut events, cmd(6, 9.0)).is_err());
+        assert!(handle_mesh_cmd(&mut store, &mut state, &mut events, cmd(7, 7.0)).is_err());
+        assert!(events.is_empty());
+        assert!(store.meshes[&id].indices.is_empty());
+        handle_mesh_cmd(&mut store, &mut state, &mut events, cmd(7, 9.0)).unwrap();
+        let mesh = &store.meshes[&id];
+        assert_eq!(mesh.indices, patch.triangles);
+        assert_eq!(mesh.quad_indices.as_ref(), Some(&quads));
+        assert_eq!(boundary_rims(&mesh.positions, &mesh.indices, &quads), rims[..1]);
+        assert!(store.undo(&mut state, &mut events));
+        let mesh = &store.meshes[&id];
+        assert_eq!(boundary_rims(&mesh.positions, &mesh.indices, &quads), rims);
+        assert!(store.redo(&mut state, &mut events));
+        assert_eq!(store.meshes[&id].indices, patch.triangles);
+    }
+}
 
 fn digest(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
@@ -63,7 +152,119 @@ pub fn handle_mesh_cmd(
     events: &mut Vec<BackendEvent>,
     cmd: MeshCmd,
 ) -> Result<(), String> {
+    let mut precision = None;
+    let mut features = None;
+    let offline = |epoch| {
+        if epoch != state.project_epoch || matches!(state.device.session_state, scan_api::ScanSessionState::Scanning | scan_api::ScanSessionState::Paused) {
+            Err("Projekt gewechselt oder Scan aktiv".to_string())
+        } else { Ok(()) }
+    };
+    let (cmd, hole_limit) = match cmd {
+        MeshCmd::WithHoleLimit { max_perimeter_mm, command } => {
+            offline(state.project_epoch)?;
+            if !(0.0..=50.).contains(&max_perimeter_mm) || !matches!(*command,
+                MeshCmd::GoalMesh { .. } | MeshCmd::FeatureMesh { .. } |
+                MeshCmd::Precision { action: scan_api::PrecisionAction::Mesh, .. }) {
+                return Err("Ungültiger Lochumfang oder Vernetzungsauftrag".into());
+            }
+            (*command, Some(max_perimeter_mm))
+        }
+        other => (other,None),
+    };
+    let cmd = match cmd {
+        MeshCmd::RepairCopy { target, project_epoch } => {
+            offline(project_epoch)?;
+            let mut node = state.scene.iter().find(|n| n.id == target && !n.locked && n.visible
+                && n.kind == SceneNodeKind::Mesh && state.active_node == Some(target))
+                .ok_or("Sichtbares, entsperrtes Netz auswählen")?.clone();
+            let mesh = store.meshes.get(&target).ok_or("Netz fehlt")?.clone();
+            store.next_id.checked_add(1).ok_or("Node ID capacity exhausted")?;
+            let before = store.capture_snapshot(state, "Reparaturkopie");
+            let id = store.alloc_id();
+            node.id = id;
+            node.name = format!("{} · Reparatur {}",node.name,id.0);
+            store.meshes.insert(id,mesh);
+            state.scene.iter_mut().find(|n| n.id == target).unwrap().visible = false;
+            state.scene.push(node);
+            state.active_node = Some(id);
+            state.selected_archived_variant = None;
+            state.selected_archive_detail = None;
+            state.shading_mode = ShadingMode::Solid;
+            store.push_undo(before,state);
+            events.push(BackendEvent::NodeUpdated(target));
+            events.push(BackendEvent::NodeCreated(id));
+            return Ok(());
+        }
+        MeshCmd::DetectFeatures { source, project_epoch } => {
+            offline(project_epoch)?;
+            if state.feature_maps.iter().any(|m| m.source == source) { return Err("Feature-Zuordnung bereits vorhanden".into()); }
+            let cloud = store.clouds.get(&source).ok_or("Quellwolke fehlt")?;
+            let map = super::features::detect(source, cloud)?;
+            let before = store.capture_snapshot(state, "Features erkennen");
+            state.feature_maps.push(Arc::new(map));
+            store.push_undo(before, state);
+            return Ok(());
+        }
+        MeshCmd::RemoveFeatures { source, project_epoch } => {
+            offline(project_epoch)?;
+            if !state.feature_maps.iter().any(|m| m.source == source) { return Err("Zuordnung fehlt".into()); }
+            let before = store.capture_snapshot(state, "Feature-Zuordnung lösen");
+            state.feature_maps.retain(|m| m.source != source);
+            state.feature_meshes.retain(|m| m.recipe.source != source);
+            store.push_undo(before, state);
+            return Ok(());
+        }
+        MeshCmd::FeatureMesh { recipe, project_epoch } => {
+            offline(project_epoch)?;
+            let cloud = store.clouds.get(&recipe.source).ok_or("Quellwolke fehlt")?;
+            features = Some(super::features::Plan::new(state,cloud,recipe)?);
+            MeshCmd::GoalMesh { source: recipe.source, goals: scan_api::MeshGoals::METROLOGY,
+                topology: Some(scan_api::MeshOutputTopology::Triangles), method: Some(scan_api::ReconstructionMethod::SurfaceNets) }
+        }
+        other => other,
+    };
+    match &cmd {
+        MeshCmd::AnalyzeDeviation { mesh: target, .. } | MeshCmd::FillHoles { target, .. }
+        | MeshCmd::FillSelectedHole { target, .. } | MeshCmd::SmoothMesh { target, .. }
+        | MeshCmd::DecimateMesh { target, .. } | MeshCmd::ComputeTexture { target }
+            if super::precision::protected(state, *target) => return Err(super::precision::LOCKED.into()),
+        _ => {}
+    }
+    let cmd = if let MeshCmd::Precision { project_epoch, recipe, action } = cmd {
+        use scan_api::PrecisionAction;
+        if project_epoch != state.project_epoch || matches!(state.device.session_state, scan_api::ScanSessionState::Scanning | scan_api::ScanSessionState::Paused) {
+            return Err("Präzision: Projekt gewechselt oder Scan aktiv".into());
+        }
+        if action == PrecisionAction::Preview { state.precision_preview = None; }
+        let wall = super::precision::fit(store, state, recipe)?;
+        if action == PrecisionAction::Preview {
+            state.precision_preview = Some(wall.preview);
+            return Ok(());
+        }
+        if !state.precision_preview.as_ref().is_some_and(|p| p.recipe == recipe && p.revision == wall.preview.revision) {
+            return Err("Präzision: Vorschau zuerst aktualisieren".into());
+        }
+        if action == PrecisionAction::Save {
+            let before = store.capture_snapshot(state, "Präzisionsrezept");
+            state.precision_history.push(scan_api::PrecisionRevision { recipe, result: None });
+            store.push_undo(before, state);
+            return Ok(());
+        }
+        let source = wall.source;
+        precision = Some(wall);
+        MeshCmd::GoalMesh { source, goals: recipe.goals, topology: Some(recipe.topology), method: Some(recipe.method) }
+    } else { cmd };
     match cmd {
+        MeshCmd::WithHoleLimit { .. } => unreachable!(),
+        MeshCmd::RepairCopy { .. } | MeshCmd::Precision { .. } | MeshCmd::FeatureMesh { .. } | MeshCmd::DetectFeatures { .. } | MeshCmd::RemoveFeatures { .. } => unreachable!(),
+        MeshCmd::DetachPrecision { project_epoch, index, expected } => {
+            if state.project_epoch != project_epoch || state.precision_history.get(index) != Some(&expected) {
+                return Err("Präzisionsrezept geändert".into());
+            }
+            let before = store.capture_snapshot(state, "Präzisionsrezept lösen");
+            state.precision_history.remove(index);
+            store.push_undo(before, state);
+        }
         #[cfg(feature = "experimental-t14")]
         MeshCmd::ReconstructMeasured { raw, derived, mode, project_epoch } => {
             measured::reconstruct(store, state, events, &raw, &derived, mode, project_epoch)?;
@@ -247,7 +448,7 @@ pub fn handle_mesh_cmd(
                 None
             } else {
                 Some(
-                    super::sources::encode_sources(&sources)
+                    super::sources::freeze_sources(&sources)
                         .map_err(|e| format!("Freeze retained sources failed: {e}"))?,
                 )
             };
@@ -274,11 +475,15 @@ pub fn handle_mesh_cmd(
                     return Err("Source node is empty".into());
                 }
                 // Imported-cloud fallback uses the shared resolution domain selector.
-                let voxel = match store.mesh_resolution {
+                let voxel = if let Some(plan) = &features {
+                    scan_api::resolution::normalize_voxel_mm(plan.1.import_mm).effective_mm
+                } else if let Some(wall) = &precision {
+                    scan_api::resolution::normalize_voxel_mm(wall.preview.recipe.import_mm).effective_mm
+                } else { match store.mesh_resolution {
                     scan_api::ResolutionMode::Fixed { voxel_mm } => voxel_mm,
                     scan_api::ResolutionMode::Adaptive { max_mm, .. } => max_mm,
                 }
-                .max(0.2);
+                .max(0.2) };
                 let recipe = scan_api::derive_mesh_recipe(&goals, voxel);
                 let method_api = method.unwrap_or(recipe.method);
                 let pts64: Vec<[f64; 3]> = pts
@@ -291,7 +496,8 @@ pub fn handle_mesh_cmd(
                     .map_err(|error| format!("imported-cloud TSDF fusion rejected: {error}"))?;
                 let opts = scan_slam::ExtractOptions {
                     min_weight: recipe.min_weight,
-                    min_obs_frames: recipe.min_obs_frames,
+                    // A cloud import has exactly one integration, not multiple scan frames.
+                    min_obs_frames: 1,
                     min_component_faces: 24,
                     topology: slam_topology(topology_api),
                     method: slam_method(method_api),
@@ -312,6 +518,11 @@ pub fn handle_mesh_cmd(
                 return Err("Extraction produced 0 vertices — scan may be too sparse".into());
             }
             let mut recipe = scan_api::derive_mesh_recipe(&goals, voxel_mm);
+            if let Some(limit) = hole_limit {
+                recipe.hole_fill_max_perimeter_mm = limit;
+            } else if features.is_some() {
+                recipe.hole_fill_max_perimeter_mm = 0.;
+            }
             let extracted_at = started.elapsed();
             let method_api = method.unwrap_or(recipe.method);
             recipe.method = method_api;
@@ -334,7 +545,7 @@ pub fn handle_mesh_cmd(
                 quad_faces: extracted.quads,
                 quality,
             };
-            let repair_params = scan_geom::RepairParams {
+            let mut repair_params = scan_geom::RepairParams {
                 smooth_iterations_flat: recipe.smooth_iterations_flat,
                 smooth_iterations_round: recipe.smooth_iterations_round,
                 smooth_lambda: recipe.smooth_lambda,
@@ -351,7 +562,27 @@ pub fn handle_mesh_cmd(
             };
             let budget_mm =
                 voxel_mm * (0.25 + 1.75 * (1.0 - goals.dimensional_accuracy.clamp(0.0, 1.0)));
-            let safe = safety::run(&mut rmesh, recipe, repair_params, budget_mm)?;
+            let mut effective = recipe;
+            if features.is_some() {
+                // Only feature interiors may move. Filling requires explicit opt-in.
+                repair_params.smooth_iterations_flat = 0;
+                repair_params.smooth_iterations_round = 0;
+                repair_params.artifact_extra_iterations = 0;
+                repair_params.spike_max_pull_mm = 0.;
+                repair_params.sharpen_iterations = 0;
+                effective.decimate_keep_ratio = 1.;
+            }
+            if !used_retained { effective.min_obs_frames = 1; }
+            let safe = safety::run(&mut rmesh, effective, repair_params, budget_mm, hole_limit.is_some(), |reference, mesh| {
+                if let Some(plan) = &features {
+                    mesh.positions.clone_from(&reference.positions);
+                    plan.apply(reference,mesh,&store.clouds[&source],voxel_mm,budget_mm)?;
+                }
+                if let Some(wall) = &precision {
+                    wall.apply(reference, mesh, &store.clouds[&source], voxel_mm, budget_mm)?;
+                }
+                Ok(())
+            })?;
             let repaired_at = started.elapsed();
             let repair = safe.repair;
             let holes_filled = safe.holes;
@@ -526,7 +757,7 @@ pub fn handle_mesh_cmd(
                     parameters,
                     report: report_bytes,
                 };
-                detail.validate().map_err(|e| format!("Archive candidate is not representable: {e}; shorten the source name or adjust the request before retrying"))?;
+                detail.validate().map_err(|e| format!("Archive candidate is not representable: {e}"))?;
                 u32::try_from(vcount)
                     .map_err(|_| "Archive candidate vertex count exceeds project format")?;
                 u32::try_from(tcount + qcount)
@@ -539,7 +770,7 @@ pub fn handle_mesh_cmd(
             let iteration = scan_io::project::ProjectIteration {
                 id: next_iteration,
                 created_us: scan_driver::monotonic_us(),
-                algorithm: format!("goal-mesh/1:{method_api:?}:{topology_api:?}"),
+                algorithm: format!("goal-mesh/1:{method_api:?}:{topology_api:?}{}", if features.is_some() { ":features/1" } else if precision.is_some() { ":precision/1" } else { "" }),
                 calibration_ref: "unknown (not bound to retained TSDF)".into(),
                 source_raw: None,
                 goals: [goals.edge_sharpness, goals.surface_smoothness, goals.burr_suppression,
@@ -550,6 +781,13 @@ pub fn handle_mesh_cmd(
             };
             let selected_detail = archive_codec::selected_detail(&iteration)?;
             let before = store.capture_snapshot(state, "Goal Mesh");
+            if let Some(plan) = features {
+                state.feature_meshes.push(scan_api::FeatureMesh { recipe: plan.1, result: mesh_id });
+            }
+            if let Some(wall) = precision {
+                state.precision_history.push(scan_api::PrecisionRevision { recipe: wall.preview.recipe, result: Some(mesh_id) });
+                state.precision_preview = None;
+            }
             store.next_id = next_node;
             store.meshes.insert(mesh_id, result);
             state.scene.push(result_node);
@@ -674,33 +912,116 @@ pub fn handle_mesh_cmd(
         }
         MeshCmd::FillHoles { target, params } => {
             store.require_editable_result(target)?;
-            let Some(mesh_arc) = store.meshes.get_mut(&target) else {
-                return Err("Target node is not a mesh".into());
-            };
-            let mesh = Arc::make_mut(mesh_arc);
-            let added = scan_geom::fill_holes(
-                &mut mesh.positions,
-                &mut mesh.indices,
-                params.max_perimeter_mm,
-            );
-            mesh.normals = scan_geom::recompute_normals(&mesh.positions, &mesh.indices);
+            offline(state.project_epoch)?;
+            // Batch commands explicitly identify their target; only picked previews depend on selection.
+            if !(0.1..=2000.).contains(&params.max_perimeter_mm)
+                || !state.scene.iter().any(|n| n.id == target && n.visible && !n.locked) {
+                return Err("Lochumfang oder Netzauswahl ungültig".into());
+            }
+            let mut mesh = store.meshes.get(&target).ok_or("Netz fehlt")?.as_ref().clone();
+            let quads = mesh.quad_indices.as_deref().unwrap_or(&[]);
+            let added = holes::fill(&mut mesh.positions, &mut mesh.indices, quads,
+                params.max_perimeter_mm, params.curvature_continuous);
+            if added == 0 {
+                push_log(state, events, LogLevel::Info,"Keine geeigneten Lücken innerhalb des Umfangs gefunden");
+                return Ok(());
+            }
+            mesh.normals = scan_geom::recompute_normals_mixed(&mesh.positions, &mesh.indices,quads);
             if !mesh.colors_rgba.is_empty() && mesh.colors_rgba.len() < mesh.positions.len() {
                 mesh.colors_rgba
                     .resize(mesh.positions.len(), [204, 218, 234, 255]);
             }
-            mesh.uvs = compute_planar_uvs(&mesh.positions);
-            mesh.revision += 1;
+            if !mesh.uvs.is_empty() { mesh.uvs.resize(mesh.positions.len(),[0.;2]); }
+            mesh.revision = mesh.revision.checked_add(1).ok_or("Mesh revision exhausted")?;
+            mesh.deviation_mm = None;
+            let before = store.capture_snapshot(state,"Löcher automatisch schließen");
             if let Some(n) = state.scene.iter_mut().find(|n| n.id == target) {
                 n.vertex_count = mesh.positions.len();
-                n.triangle_count = mesh.indices.len();
+                n.triangle_count = mesh.indices.len()+2*quads.len();
+                n.bounds_mm = compute_bounds(&mesh.positions);
             }
+            store.meshes.insert(target,Arc::new(mesh));
+            if state.mesh_report_node == Some(target) {
+                state.mesh_report_node = None;
+                state.mesh_report = None;
+            }
+            if state.active_node == Some(target) && state.shading_mode == ShadingMode::DeviationHeatmap { state.shading_mode = ShadingMode::Solid; }
+            store.push_undo(before,state);
             events.push(BackendEvent::NodeUpdated(target));
             push_log(
                 state,
                 events,
                 LogLevel::Info,
-                format!("Filled boundary holes (+{added} triangles)"),
+                format!("{added} Lücken geschlossen · ergänzte Flächen sind geschätzt"),
             );
+        }
+        MeshCmd::FillSelectedHole {
+            target, project_epoch, revision, rim, max_perimeter_mm, follow, preview_center,
+        } => {
+            use scan_geom::hole_patch;
+            store.require_editable_result(target)?;
+            offline(project_epoch)?;
+            if project_epoch != state.project_epoch
+                || state.active_node != Some(target)
+                || !state.scene.iter().any(|n| n.id == target && n.visible && !n.locked)
+                || state.device.session_state == scan_api::ScanSessionState::Scanning
+            {
+                return Err("Lochvorschau ist nicht mehr aktuell oder das Netz ist gesperrt.".into());
+            }
+            if !(3..=1024).contains(&rim.len()) || !(0.0..=2000.0).contains(&max_perimeter_mm) {
+                return Err("Ungültiger Lochrand oder maximaler Umfang.".into());
+            }
+            let mesh = store.meshes.get(&target).ok_or("Kein Netz ausgewählt.")?;
+            if mesh.revision != revision || rim.iter().any(|(i, p)| mesh.positions.get(*i as usize) != Some(p)) {
+                return Err("Netz geändert. Lochrand bitte erneut auswählen.".into());
+            }
+            let quads = mesh.quad_indices.as_deref().unwrap_or(&[]);
+            let found = hole_patch::boundary_rims(&mesh.positions, &mesh.indices, quads)
+                .into_iter().find(|r| r.perimeter_mm <= f64::from(max_perimeter_mm)
+                    && r.vertices.iter().copied().eq(rim.iter().map(|(i, _)| *i)))
+                .ok_or("Lochrand ist nicht mehr offen oder liegt über dem maximalen Umfang.")?;
+            let patch = hole_patch::preview(&mesh.positions, &mesh.normals, &found, follow)?;
+            if patch.center != preview_center || !hole_patch::compatible(&found, &patch, &mesh.indices, quads) {
+                return Err("Lochvorschau passt nicht mehr zur Geometrie.".into());
+            }
+            let next_revision = revision.checked_add(1).ok_or("Mesh revision exhausted")?;
+            let before = store.capture_snapshot(state, "Loch füllen");
+            let mesh = Arc::make_mut(store.meshes.get_mut(&target).unwrap());
+            if let Some(center) = patch.center {
+                let count = mesh.positions.len();
+                if mesh.colors_rgba.len() == count {
+                    let color = std::array::from_fn(|k| (found.vertices.iter()
+                        .map(|&i| u32::from(mesh.colors_rgba[i as usize][k])).sum::<u32>()
+                        / found.vertices.len() as u32) as u8);
+                    mesh.colors_rgba.push(color);
+                }
+                if mesh.uvs.len() == count {
+                    let uv = std::array::from_fn(|k| found.vertices.iter()
+                        .map(|&i| mesh.uvs[i as usize][k]).sum::<f32>() / found.vertices.len() as f32);
+                    mesh.uvs.push(uv);
+                }
+                mesh.positions.push(center);
+            }
+            mesh.indices.extend(patch.triangles);
+            let quads = mesh.quad_indices.as_deref().unwrap_or(&[]);
+            mesh.normals = scan_geom::recompute_normals_mixed(&mesh.positions, &mesh.indices, quads);
+            mesh.deviation_mm = None;
+            mesh.revision = next_revision;
+            if let Some(node) = state.scene.iter_mut().find(|n| n.id == target) {
+                node.vertex_count = mesh.positions.len();
+                node.triangle_count = mesh.indices.len() + 2 * quads.len();
+                node.bounds_mm = super::compute_bounds(&mesh.positions);
+            }
+            if state.mesh_report_node == Some(target) {
+                state.mesh_report = None;
+                state.mesh_report_node = None;
+                if state.shading_mode == ShadingMode::DeviationHeatmap {
+                    state.shading_mode = ShadingMode::Solid;
+                }
+            }
+            store.push_undo(before, state);
+            events.push(BackendEvent::NodeUpdated(target));
+            push_log(state, events, LogLevel::Info, "Ausgewähltes Loch gefüllt");
         }
         MeshCmd::SmoothMesh {
             target,

@@ -4,6 +4,7 @@
 //! locally under `~/.config/open3dscan/calibrations/` and lets the user toggle instantly between
 //! `Factory (Flash)` and `Custom (CBR1)`.
 
+mod finish;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -24,7 +25,7 @@ use crate::theme::{
     WELL_BG,
 };
 use crate::ui_kit::{
-    card, danger_button, primary_button, secondary_button, section_title, status_pill,
+    card, primary_button, secondary_button, section_title, status_pill,
 };
 
 pub struct CalibrationWizard {
@@ -38,6 +39,7 @@ pub struct CalibrationWizard {
     preview_rot_quarters: u8,
     preview_flip_h: bool,
     refine_stereo: bool,
+    retake_slot: Option<usize>,
     target: Option<scan_api::ScannerId>,
     idle_buttons_suspended: bool,
 }
@@ -64,6 +66,7 @@ impl Default for CalibrationWizard {
             preview_rot_quarters: 1,
             preview_flip_h: false,
             refine_stereo: false,
+            retake_slot: None,
             target:None,
             idle_buttons_suspended: false,
         }
@@ -98,6 +101,7 @@ fn save_qr_text_to_config(payload: &str) {
 
 impl CalibrationWizard {
     pub fn begin(&mut self, s:&scan_api::AppStateSnapshot){
+        self.retake_slot = None;
         if crate::calibration_library::can_open(s){self.target=s.device.active_scanner_id.clone();self.open=true;}
     }
     /// Render the CBR1 Calibration Wizard in its own dedicated OS window when `self.open` is true.
@@ -150,6 +154,30 @@ impl CalibrationWizard {
                 vp_ctx.request_repaint_after(Duration::from_millis(33));
             }
             egui::CentralPanel::default().show(vp_ctx, |ui| {
+                if let Some(s) = &snap && s.capture_complete {
+                    if !open { return; }
+                    match finish::show(ui, s, &mut self.refine_stereo, &mut self.retake_slot) {
+                        Some(finish::Action::Close) => open = false,
+                        Some(finish::Action::Retake(slot)) if is_idle => {
+                            if let (Some(board),Some(id),Some(dir)) = (&self.parsed_board,&self.target,&s.raw_directory) {
+                                if let Some(mut old) = self.worker.take() { old.stop(); }
+                                self.retake_slot = None;
+                                let w = CalibrationWorker::retake(board.clone(),id.clone(),dir.clone(),slot);
+                                w.send(CalibrationWorkerCmd::SetRefineStereo(self.refine_stereo));
+                                self.worker = Some(w);
+                            }
+                        }
+                        Some(finish::Action::Activate) => {
+                            if let Some(w)=&self.worker {w.send(CalibrationWorkerCmd::SaveAndActivateOverride);}
+                        }
+                        Some(finish::Action::Solve) => {
+                            self.retake_slot = None;
+                            if let Some(w)=&self.worker {w.send(CalibrationWorkerCmd::Solve {refine_stereo:self.refine_stereo});}
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
                 // Header: Board QR & Safety Notice
                 ui.horizontal(|ui| {
                     if let Some(ref b) = self.parsed_board {
@@ -162,7 +190,7 @@ impl CalibrationWizard {
                         status_pill(ui, "CBR1 QR Required", STATUS_YELLOW);
                     }
                     if ui
-                        .small_button(if self.qr_editor_open { "Hide QR" } else { "Edit QR" })
+                        .add_enabled(self.worker.is_none(), egui::Button::new(if self.qr_editor_open { "Hide QR" } else { "Edit QR" }).small())
                         .clicked()
                     {
                         self.qr_editor_open = !self.qr_editor_open;
@@ -178,7 +206,7 @@ impl CalibrationWizard {
                     });
                 });
 
-                if self.qr_editor_open {
+                if self.qr_editor_open && self.worker.is_none() {
                     ui.add_space(4.0);
                     card(ui, |ui| {
                         ui.label(
@@ -215,13 +243,19 @@ impl CalibrationWizard {
 
                 ui.small(format!("{} · {}",state.device.product_name,self.target.as_ref().unwrap()));
                 // Connection / Session Control Strip
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if self.worker.is_none() {
                         let can_start = open && self.parsed_board.is_some() && is_idle;
-                        if primary_button(ui, "Start Calibration Camera · Laser", can_start).clicked() {
+                        if ui.add_enabled(can_start,egui::Button::new("Neue Kalibrierung · Laser starten")).clicked() {
                             if let Some(ref board) = self.parsed_board {
-                                self.worker = Some(CalibrationWorker::start(board.clone(),self.target.clone().expect("bound wizard")));
+                                let worker = CalibrationWorker::start(board.clone(),self.target.clone().expect("bound wizard"));
+                                worker.send(CalibrationWorkerCmd::SetRefineStereo(self.refine_stereo));
+                                self.worker = Some(worker);
                             }
+                        }
+                        if ui.add_enabled(can_start,egui::Button::new("Letzten RAW-Satz prüfen")).clicked()
+                            && let (Some(board),Some(id))=(&self.parsed_board,&self.target) {
+                            self.worker=Some(CalibrationWorker::review_latest(board.clone(),id.clone()));
                         }
                         if !is_idle {
                             ui.label(
@@ -231,7 +265,8 @@ impl CalibrationWizard {
                             );
                         }
                     } else {
-                        if danger_button(ui, "Stop Calibration Camera", true).clicked() {
+                        let stop_label = if snap.as_ref().is_some_and(|s|s.review_only) { "Zurück" } else { "Kamera stoppen" };
+                        if ui.button(stop_label).clicked() {
                             if let Some(mut w) = self.worker.take() {
                                 w.stop();
                             }
@@ -242,6 +277,12 @@ impl CalibrationWizard {
                     }
                 });
 
+                if let Some(s) = &snap && let Some(dir) = &s.raw_directory {
+                    let count = s.captured_slots.iter().flatten().count();
+                    ui.small(format!("RAW · {count}/9 Positionen gespeichert · {}", dir.display()));
+                } else {
+                    ui.small("RAW: Jede akzeptierte Position wird mit beiden IR-Originalbildern lokal gespeichert. Reset behält die Dateien.");
+                }
                 if let Some(ref s) = snap
                     && let Some(ref err) = s.last_error
                 {
@@ -453,7 +494,7 @@ impl CalibrationWizard {
                                 [0.0, (sign * mid_d / 32.0) as f32]
                             };
                             let [tx, ty] = transform_tilt_vec(
-                                raw_t,
+                                preview_axes(raw_t, s.preview_flip_x),
                                 self.preview_rot_quarters,
                                 self.preview_flip_h,
                             );
@@ -461,8 +502,7 @@ impl CalibrationWizard {
                             let tr = ((half_d / 32.0) as f32 * br).max(9.0);
                             bp.circle_filled(tc, tr, ACCENT_CYAN.linear_multiply(0.28));
                             bp.circle_stroke(tc, tr, Stroke::new(1.6, ACCENT_CYAN));
-                            let cur = s.live_tilt_xy_deg[axis] * sign;
-                            (tc, tr, cur >= min_d && cur <= max_d)
+                            (tc, tr, scan_backend::calibration_worker::tilt_matches(active_spec, s.live_tilt_xy_deg))
                         } else {
                             let flat_r = br * (11.0 / 32.0);
                             bp.circle_filled(bc, flat_r, STATUS_GREEN.linear_multiply(0.18));
@@ -477,7 +517,7 @@ impl CalibrationWizard {
                             (s.live_tilt_xy_deg[1] as f32 / 32.0).clamp(-1.0, 1.0),
                         ];
                         let [nx, ny] = transform_tilt_vec(
-                            raw_xy,
+                            preview_axes(raw_xy, s.preview_flip_x),
                             self.preview_rot_quarters,
                             self.preview_flip_h,
                         );
@@ -577,7 +617,7 @@ impl CalibrationWizard {
                         ui.add_space(3.0);
                         ui.label(
                             RichText::new(
-                                "Lift smoothly ~18 → 40 cm over flat board (5 zones auto-snap in any order; tilts 6–9 optional).",
+                                "5 Abstände und 4 Neigungen. Nach 9/9 beginnt die Prüfung automatisch.",
                             )
                             .size(10.0)
                             .color(TEXT_MUTED),
@@ -586,8 +626,12 @@ impl CalibrationWizard {
                 });
 
                 ui.add_space(4.0);
-                let bar_text = if s.stability_progress > 0.01 {
-                    format!("Snapping {}…", GUIDED_POSES[s.active_slot.min(8)].label)
+                if let Some((axis,sign,lo,hi)) = GUIDED_POSES[s.active_slot].target_tilt_axis {
+                    let direction = tilt_direction(s.active_slot,self.preview_rot_quarters,self.preview_flip_h,s.preview_flip_x);
+                    ui.label(format!("Kugel {direction} · {:.1}° / {lo:.0}–{hi:.0}° · 235–335 mm",s.live_tilt_xy_deg[axis]*sign));
+                }
+                let bar_text = if s.stability_progress > 0.01 && s.auto_capture {
+                    format!("Position {} · stabilisieren …", s.active_slot + 1)
                 } else if !s.target_hint.is_empty() {
                     s.target_hint.clone()
                 } else {
@@ -602,7 +646,7 @@ impl CalibrationWizard {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     let mut exp = s.exposure_us;
-                    ui.label(RichText::new("Fixed Exposure (ISO 100):").size(10.5).color(TEXT_MUTED));
+                    ui.label(RichText::new("Belichtung fix (µs):").size(10.5).color(TEXT_MUTED));
                     for (lbl, preset_us) in [("1800", 1800u32), ("2700", 2700u32), ("4000", 4000u32)]
                     {
                         let sel = exp.abs_diff(preset_us) <= 100;
@@ -628,9 +672,10 @@ impl CalibrationWizard {
 
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
+                    ui.colored_label(if s.live_clipped_pct > 10. { STATUS_YELLOW } else { TEXT_SECONDARY }, format!("Überstrahlte Punkte: {:.1} %", s.live_clipped_pct));
                     let mut auto_cap = s.auto_capture;
                     if ui
-                        .checkbox(&mut auto_cap, "Auto-Capture on Steady Hold")
+                        .checkbox(&mut auto_cap, "Automatisch auslösen")
                         .changed()
                     {
                         if let Some(ref w) = self.worker {
@@ -678,8 +723,14 @@ impl CalibrationWizard {
                 card(ui, |ui| {
                     for spec in &GUIDED_POSES {
                         let slot_sum = snap.and_then(|s| s.captured_slots[spec.index].as_ref());
-                        let is_active = snap.is_some_and(|s| s.active_slot == spec.index);
+                        let done = snap.is_some_and(|s| s.capture_complete);
+                        let is_active = snap.is_some_and(|s| !done && s.active_slot == spec.index);
+                        let label = if spec.target_tilt_axis.is_some() {
+                            let dir = tilt_direction(spec.index, self.preview_rot_quarters, self.preview_flip_h, snap.is_some_and(|s|s.preview_flip_x));
+                            format!("{}. Kugel {dir}", spec.index+1)
+                        } else { spec.label.to_owned() };
                         ui.horizontal(|ui| {
+                            if done { ui.disable(); }
                             let icon = if slot_sum.is_some() { "✓" } else if is_active { "▶" } else { "○" };
                             let col = if slot_sum.is_some() {
                                 STATUS_GREEN
@@ -691,7 +742,7 @@ impl CalibrationWizard {
                             if ui
                                 .selectable_label(
                                     is_active,
-                                    RichText::new(format!("{icon} {}", spec.label))
+                                    RichText::new(format!("{icon} {label}"))
                                         .size(11.5)
                                         .color(col),
                                 )
@@ -733,10 +784,12 @@ impl CalibrationWizard {
                     ui.separator();
                     ui.add_space(4.0);
 
-                    ui.checkbox(
+                    if ui.checkbox(
                         &mut self.refine_stereo,
                         "Also refine Stereo IR1↔IR2 (off = keep factory stereo, calibrate 7 laser planes)",
-                    );
+                    ).changed() && let Some(w) = &self.worker {
+                        w.send(CalibrationWorkerCmd::SetRefineStereo(self.refine_stereo));
+                    }
 
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
@@ -755,7 +808,7 @@ impl CalibrationWizard {
                                 });
                             }
                         }
-                        if secondary_button(ui, "Reset All", captured_count > 0 && !busy).clicked()
+                        if secondary_button(ui, "Reset All", captured_count > 0 && !busy && !snap.is_some_and(|s| s.capture_complete)).clicked()
                         {
                             if let Some(ref w) = self.worker {
                                 w.send(CalibrationWorkerCmd::ClearAllSlots);
@@ -1024,6 +1077,28 @@ fn transform_norm_uv(uv: [f32; 2], rot_quarters: u8, flip_h: bool) -> [f32; 2] {
         tx = 1.0 - tx;
     }
     [tx, ty]
+}
+
+fn preview_axes([x,y]: [f32;2], flip_x: bool) -> [f32;2] {
+    [if flip_x { -x } else { x }, y]
+}
+
+fn tilt_direction(slot: usize, rotation: u8, mirror: bool, flip_x: bool) -> &'static str {
+    let Some((axis,sign,_,_)) = GUIDED_POSES[slot].target_tilt_axis else { return "Mitte" };
+    let mut v = [0.;2];
+    v[axis] = sign as f32;
+    let [x,y] = transform_tilt_vec(preview_axes(v,flip_x),rotation,mirror);
+    if x < 0. { "← links" } else if x > 0. { "→ rechts" } else if y < 0. { "↑ oben" } else { "↓ unten" }
+}
+
+#[test]
+fn tilt_guidance_matches_preview_orientation() {
+    assert_eq!(tilt_direction(7, 0, false, false), "↑ oben");
+    assert_eq!(tilt_direction(8, 0, false, false), "↓ unten");
+    assert_eq!(tilt_direction(7, 1, false, true), "→ rechts");
+    assert_eq!(tilt_direction(8, 1, false, true), "← links");
+    assert_eq!(tilt_direction(7, 1, true, true), "← links");
+    assert_eq!(tilt_direction(5, 1, false, true), "↓ unten");
 }
 
 /// Apply the exact same rotation + horizontal mirror to a centered 2D vector `[-1..1, -1..1]`

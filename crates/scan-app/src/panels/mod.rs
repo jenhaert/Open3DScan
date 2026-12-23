@@ -56,7 +56,7 @@ impl WorkflowStage {
     pub fn full_title(self) -> &'static str {
         match self {
             Self::Scan => "Live Capture",
-            Self::Edit => "Point Cloud Cleanup",
+            Self::Edit => "Point Cloud & Mesh",
             Self::Align => "Multi-Scan Alignment",
             Self::Mesh => "Meshing & Repair",
             Self::Texture => "UV & Texturing",

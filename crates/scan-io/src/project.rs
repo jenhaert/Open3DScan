@@ -98,6 +98,11 @@ pub struct ProjectIteration {
     pub detail: Option<ProjectIterationDetail>,
 }
 
+/// Only versioned compressed TSDF snapshots may exceed the legacy 512 MiB cap.
+pub const PACKED_SOURCE_MAGIC: &[u8; 8] = b"SCNZLIB1";
+pub const RAW_SOURCE_LIMIT: usize = 512 * 1024 * 1024;
+pub const PACKED_SOURCE_LIMIT: usize = u32::MAX as usize;
+
 /// Versioned, result-owned retained-TSDF archive data. The byte payloads are
 /// canonical backend encodings; scan-io intentionally does not depend on API
 /// recipe/report types.
@@ -110,7 +115,7 @@ pub struct ProjectIterationDetail {
     /// `None` is an explicit historical unknown, never a manufactured value.
     pub source_revision: Option<u64>,
     pub algorithm_version: String,
-    /// Exact `SCNSRC01` bytes used for extraction, including poses/support.
+    /// Exact extraction input (`SCNSRC01`, optionally wrapped in `SCNZLIB1`).
     pub frozen_sources: Arc<[u8]>,
     pub input_sha256: [u8; 32],
     pub parameter_sha256: [u8; 32],
@@ -141,6 +146,8 @@ pub struct RaptorProject {
 pub struct ProjectCaptureMetadata {
     pub dependencies: Vec<ProjectDependency>,
     pub integrity_report: Option<String>,
+    /// Optional versioned offline measurement archive, independent of capture history.
+    pub cylinders: Vec<u8>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectDependency {
@@ -148,6 +155,7 @@ pub struct ProjectDependency {
     pub kind: crate::archive::ArchiveEntryKind,
 }
 const CAPTURE_MAGIC: &[u8; 8] = b"RAPTCAP1";
+pub const MAX_CYLINDER_BYTES: usize = 128 * 1024 * 1024;
 fn capture_string(r: &mut impl Read) -> io::Result<String> {
     let n = read_u32(r)? as usize;
     if n > 4 * 1024 * 1024 {
@@ -208,6 +216,16 @@ impl RaptorProject {
         if let Some(report) = &metadata.integrity_report {
             write_capture_string(&mut w, report)?;
         }
+        if !metadata.cylinders.is_empty() {
+            use sha2::{Digest, Sha256};
+            if metadata.cylinders.len() > MAX_CYLINDER_BYTES {
+                return Err(io::Error::other("measurement archive too large"));
+            }
+            w.write_all(b"RAPTCYL1")?;
+            w.write_all(&(metadata.cylinders.len() as u32).to_le_bytes())?;
+            w.write_all(&Sha256::digest(&metadata.cylinders))?;
+            w.write_all(&metadata.cylinders)?;
+        }
         w.flush()
     }
     pub fn load_with_metadata(mut r: impl Read) -> io::Result<(Self, ProjectCaptureMetadata)> {
@@ -263,11 +281,20 @@ impl RaptorProject {
                 ));
             }
         }
-        if r.read(&mut flag)? != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "trailing project metadata bytes",
-            ));
+        if r.read(&mut magic[..1])? != 0 {
+            use sha2::{Digest, Sha256};
+            r.read_exact(&mut magic[1..])?;
+            let len = read_u32(&mut r)? as usize;
+            if &magic != b"RAPTCYL1" || !(1..=MAX_CYLINDER_BYTES).contains(&len) {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid measurement trailer"));
+            }
+            let mut checksum = [0; 32];
+            r.read_exact(&mut checksum)?;
+            r.by_ref().take(len as u64).read_to_end(&mut metadata.cylinders)?;
+            if metadata.cylinders.len() != len || Sha256::digest(&metadata.cylinders)[..] != checksum
+                || r.read(&mut flag)? != 0 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "damaged measurement archive"));
+            }
         }
         Ok((project, metadata))
     }
@@ -668,7 +695,7 @@ impl RaptorProject {
                                     };
                                     let algorithm_version = read_iteration_string(&mut r)?;
                                     let frozen_sources: Arc<[u8]> =
-                                        Arc::from(read_iteration_blob(&mut r, 512 * 1024 * 1024)?);
+                                        Arc::from(read_iteration_blob(&mut r, PACKED_SOURCE_LIMIT)?);
                                     let parameters = read_iteration_blob(&mut r, 1024 * 1024)?;
                                     let report = read_iteration_blob(&mut r, 1024 * 1024)?;
                                     let detail = ProjectIterationDetail {
@@ -798,8 +825,19 @@ fn read_iteration_blob(r: &mut impl Read, max: usize) -> io::Result<Vec<u8>> {
             "iteration blob too large",
         ));
     }
-    let mut b = vec![0; len as usize];
-    r.read_exact(&mut b)?;
+    // A truncated input claiming GiBs must not allocate its advertised length.
+    let mut b = Vec::new();
+    if len > RAW_SOURCE_LIMIT as u64 {
+        let tag = bytes::<8>(r)?;
+        if &tag != PACKED_SOURCE_MAGIC {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "oversize uncompressed mesh source"));
+        }
+        b.extend_from_slice(&tag);
+    }
+    r.take(len - b.len() as u64).read_to_end(&mut b)?;
+    if b.len() as u64 != len {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated iteration blob"));
+    }
     Ok(b)
 }
 fn validate_iteration_detail(d: &ProjectIterationDetail, on_read: bool) -> io::Result<()> {
@@ -823,17 +861,16 @@ fn validate_iteration_detail(d: &ProjectIterationDetail, on_read: bool) -> io::R
             "invalid iteration detail binding",
         ));
     }
-    if d.frozen_sources.is_empty()
-        || d.frozen_sources.len() > 512 * 1024 * 1024
-        || d.parameters.is_empty()
-        || d.parameters.len() > 1024 * 1024
-        || d.report.is_empty()
-        || d.report.len() > 1024 * 1024
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid iteration detail payload length",
-        ));
+    let limit = if d.frozen_sources.starts_with(PACKED_SOURCE_MAGIC) { PACKED_SOURCE_LIMIT } else { RAW_SOURCE_LIMIT };
+    for (name, size, max) in [
+        ("TSDF source", d.frozen_sources.len(), limit),
+        ("parameters", d.parameters.len(), 1024 * 1024),
+        ("report", d.report.len(), 1024 * 1024),
+    ] {
+        if size == 0 || size > max {
+            return Err(io::Error::new(io::ErrorKind::InvalidData,
+                format!("invalid mesh archive {name} length: {size} bytes (limit {max})")));
+        }
     }
     if Sha256::digest(&d.frozen_sources).as_slice() != d.input_sha256
         || Sha256::digest(&d.parameters).as_slice() != d.parameter_sha256
@@ -984,12 +1021,17 @@ mod tests {
                 path: "take.raptor-raw".into(),
                 kind: crate::archive::ArchiveEntryKind::RawRecording,
             }],
+            cylinders: vec![1, 2, 3],
             integrity_report: Some("RawRecordReplay: PASS\nRGB: MISSING".into()),
         };
         let mut bytes = Vec::new();
         project.save_with_metadata(&mut bytes, &metadata).unwrap();
         let (loaded, capture) = RaptorProject::load_with_metadata(bytes.as_slice()).unwrap();
         assert_eq!(loaded, project);
+        let mut damaged = bytes.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        assert!(RaptorProject::load_with_metadata(damaged.as_slice()).is_err());
+        assert!(RaptorProject::load_with_metadata(&bytes[..bytes.len()-1]).is_err());
         assert_eq!(capture, metadata);
         assert_eq!(RaptorProject::load(bytes.as_slice()).unwrap(), project);
         let mut legacy = Vec::new();

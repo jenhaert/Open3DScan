@@ -181,7 +181,8 @@ impl ViewportPane {
                 SceneNodeKind::PointCloud
                 | SceneNodeKind::FittedPrimitive
                 | SceneNodeKind::CrossSection => {
-                    if let Some(pc) = backend.point_cloud_buffer(node.id) {
+                    let preview = snap.timeline_preview.as_ref().filter(|(id,_)| *id == node.id);
+                    if let Some(pc) = preview.map(|(_,pc)|pc.as_ref()).or_else(||backend.point_cloud_buffer(node.id)) {
                         renderer.sync_point_cloud(&rs.device, &rs.queue, node.id, pc);
                         items.push(RenderItem {
                             id: node.id,
@@ -193,7 +194,7 @@ impl ViewportPane {
             }
         }
 
-        let marker_items: Vec<MarkerRenderItem> = if show_markers {
+        let marker_items: Vec<MarkerRenderItem> = if show_markers && snap.timeline_preview.is_none() {
             let is_scanning = snap.device.session_state == ScanSessionState::Scanning;
             markers
                 .iter()
@@ -309,11 +310,11 @@ mod tests {
                     events: std::iter::once(Event::ModifiersChanged(modifiers)).chain(events).collect(),
                     ..Default::default()
                 };
-                let _ = ctx.run_ui(input, |ui| {
+                ctx.run_ui(input, |ui| {
                     let (_, response) =
                         ui.allocate_exact_size(vec2(180., 180.), Sense::click_and_drag());
                     pane.handle_camera_input(ui, &response, selection);
-                });
+                }).textures_delta.clear();
             }
             pane.camera
         };

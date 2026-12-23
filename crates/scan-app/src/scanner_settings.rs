@@ -417,9 +417,9 @@ mod tests {
         editor.entries[0].draft.auto_exposure = !snap.device.auto_exposure;
         let draft = editor.entries[0].draft.clone();
         snap.available_scanners[0].usb_speed_mbps = "480".into();
-        let _ = egui::Context::default().run_ui(Default::default(), |ui| {
+        egui::Context::default().run_ui(Default::default(), |ui| {
             editor.show_with_loader(ui, &snap, &mut vec![], false, |_| panic!("draft reloaded"));
-        });
+        }).textures_delta.clear();
         assert_eq!(editor.entries.len(), 1);
         assert_eq!(editor.entries[0].draft, draft);
         assert_eq!(editor.entries[0].reload_target(&snap), Some(device.id.clone()));
@@ -455,7 +455,9 @@ mod tests {
     fn click(label: &str, mut show: impl FnMut(&mut Ui)) {
         let ctx = egui::Context::default();
         let mut frame = |events| {
-            ctx.run_ui(egui::RawInput { events, ..Default::default() }, &mut show)
+            let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, &mut show);
+            output.textures_delta.clear();
+            output
         };
         let pos = frame(vec![]).shapes.into_iter().find_map(|s| match s.shape {
             egui::Shape::Text(t) if t.galley.text() == label => {

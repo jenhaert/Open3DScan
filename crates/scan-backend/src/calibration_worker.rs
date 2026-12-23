@@ -2,8 +2,13 @@
 //!
 //! Runs exclusively while normal scanning is idle, opens the discovered scanner in
 //! `BlueLaser7Line` mode (strictly read-only with respect to SPI flash), streams live IR1
-//! previews with topological 38-dot overlays, executes 2-phase (Laser-OFF median dots +
-//! Laser-ON 7-sheet) pose bursts, and runs [`scan_cal::calibrate_solve::solve_cbr1_calibration`].
+//! previews with 38-dot overlays, archives the original pair for each accepted pose,
+//! and runs [`scan_cal::calibrate_solve::solve_cbr1_calibration`].
+
+mod archive;
+mod restore;
+#[cfg(test)]
+mod guidance_tests;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
@@ -144,6 +149,9 @@ pub struct CapturedPoseSummary {
     pub distance_mm: f64,
     pub tilt_deg: f64,
     pub factory_cmm_rms_mm: f64,
+    pub clipped_pct: f32,
+    pub laser_rms_mm: f64,
+    pub solved_rms_mm: Option<f64>,
 }
 
 /// Downscaled live IR1 preview frame with normalized `(0..1)` dot overlay coordinates.
@@ -203,12 +211,20 @@ pub struct CalibrationWizardSnapshot {
     pub quick_health: Option<QuickHealthResult>,
     pub solve_report: Option<CalibrationSolveReport>,
     pub saved_override_path: Option<String>,
+    pub raw_directory: Option<std::path::PathBuf>,
+    pub preview_flip_x: bool,
+    pub capture_complete: bool,
+    pub review_only: bool,
+    pub solved_with_stereo: bool,
 }
 
 impl CalibrationWizardSnapshot {
     fn invalidate_solution(&mut self) {
         self.solve_report = None;
         self.saved_override_path = None;
+        for slot in self.captured_slots.iter_mut().flatten() {
+            slot.solved_rms_mm = None;
+        }
     }
 
     pub(super) fn save_and_activate(&mut self, id: &scan_api::ScannerId) {
@@ -265,6 +281,11 @@ impl Default for CalibrationWizardSnapshot {
             quick_health: None,
             solve_report: None,
             saved_override_path: None,
+            raw_directory: None,
+            preview_flip_x: false,
+            capture_complete: false,
+            review_only: false,
+            solved_with_stereo: false,
         }
     }
 }
@@ -275,6 +296,7 @@ pub enum CalibrationWorkerCmd {
     SetExposureUs(u32),
     AutoExpose,
     SetAutoCapture(bool),
+    SetRefineStereo(bool),
     SelectSlot(usize),
     ClearSlot(usize),
     ClearAllSlots,
@@ -293,21 +315,43 @@ pub struct CalibrationWorker {
     handle: Option<JoinHandle<()>>,
 }
 
+enum Launch {
+    New,
+    Review,
+    Retake(std::path::PathBuf, usize),
+}
+
 impl CalibrationWorker {
     /// Start a live read-only CBR1 calibration session for `board`.
     pub fn start(board: CalibrationBoard, id: scan_api::ScannerId) -> Self {
+        Self::spawn(board,id,Launch::New)
+    }
+
+    pub fn review_latest(board: CalibrationBoard, id: scan_api::ScannerId) -> Self {
+        Self::spawn(board,id,Launch::Review)
+    }
+
+    pub fn retake(board: CalibrationBoard, id: scan_api::ScannerId, dir:std::path::PathBuf, slot:usize) -> Self {
+        Self::spawn(board,id,Launch::Retake(dir,slot))
+    }
+
+    fn spawn(board: CalibrationBoard, id: scan_api::ScannerId, launch:Launch) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let stop_flag = Arc::new(AtomicBool::new(false));
         let mut init = CalibrationWizardSnapshot::default();
         init.board_serial = board.serial.clone();
         init.status_message = "Connecting to scanner…".into();
+        if matches!(launch, Launch::Review) {
+            init.review_only = true;
+            init.status_message = "RAW-Satz wird geprüft …".into();
+        }
         let snapshot = Arc::new(Mutex::new(init));
 
         let snap_clone = Arc::clone(&snapshot);
         let stop_clone = Arc::clone(&stop_flag);
         let handle = thread::Builder::new()
             .name("cbr1-calib-worker".into())
-            .spawn(move || worker_main(board, id, cmd_rx, snap_clone, stop_clone))
+            .spawn(move || worker_main(board, id, cmd_rx, snap_clone, stop_clone, launch))
             .expect("failed to spawn cbr1-calib-worker");
 
         Self {
@@ -356,6 +400,44 @@ fn downsample_4x(gray: &[u8], w: u32, h: u32) -> (u32, u32, Vec<u8>) {
         }
     }
     (dw, dh, out)
+}
+
+type DotPositions = [Option<[f64; 2]>; 38];
+
+fn common_dot_motion(previous: &DotPositions, current: &DotPositions) -> Option<f64> {
+    let mut distances = [0.; 38];
+    let mut count = 0;
+    for (a, b) in previous.iter().zip(current) {
+        if let (Some(a), Some(b)) = (a, b) {
+            distances[count] = (a[0]-b[0]).hypot(a[1]-b[1]);
+            count += 1;
+        }
+    }
+    if count < 4 { return None; }
+    distances[..count].sort_unstable_by(f64::total_cmp);
+    Some(distances[count/2])
+}
+
+// Diagnostic only. Do not change exposure automatically or reject a valid pose.
+fn too_bright(left: &[u8], right: &[u8]) -> bool {
+    [left, right].into_iter().any(|gray| {
+        let mut saturated = 0;
+        let mut bright = 0;
+        let mut n = 0;
+        for &v in gray.iter().step_by(61) {
+            saturated += usize::from(v >= 253);
+            bright += usize::from(v > 85);
+            n += 1;
+        }
+        saturated * 100 > n * 2 || bright * 2 > n
+    })
+}
+
+pub fn tilt_matches(spec: &GuidedPoseSpec, tilt: [f64; 2]) -> bool {
+    spec.target_tilt_axis.is_some_and(|(axis, sign, lo, hi)| {
+        let value = tilt[axis] * sign;
+        (lo..=hi).contains(&value) && value > tilt[1-axis].abs()
+    })
 }
 
 fn check_pose_target(spec: &GuidedPoseSpec, ev: &StereoCbr1Evaluation) -> (bool, String) {
@@ -411,6 +493,9 @@ fn check_pose_target(spec: &GuidedPoseSpec, ev: &StereoCbr1Evaluation) -> (bool,
                 false,
                 format!("Tilt slightly less ({:.1}° → {:.0}–{:.0}°)", val, min_d, max_d),
             );
+        }
+        if !tilt_matches(spec, ev.board_tilt_xy_deg) {
+            return (false, "Seitliche Neigung reduzieren – Kugel zum Zielring bewegen".into());
         }
     }
     (true, "In target! Hold steady…".into())
@@ -486,6 +571,9 @@ fn capture_instant_genlocked_pose(
         distance_mm: ev.board_distance_mm,
         tilt_deg: ev.board_tilt_deg,
         factory_cmm_rms_mm: ev.cmm_rms_3d_mm,
+        clipped_pct: 100. * ev.ir1.clipped_dot_fraction.max(ev.ir2.clipped_dot_fraction),
+        laser_rms_mm: laser_eval.overall_rms_depth_mm,
+        solved_rms_mm: None,
     };
 
     let capture = CalibrationPoseCapture {
@@ -523,7 +611,27 @@ fn worker_main(
     cmd_rx: mpsc::Receiver<CalibrationWorkerCmd>,
     snapshot: Arc<Mutex<CalibrationWizardSnapshot>>,
     stop_flag: Arc<AtomicBool>,
+    launch: Launch,
 ) {
+    if matches!(launch, Launch::Review) {
+        let mut result = snapshot.lock().unwrap().clone();
+        let review = (|| {
+            let source = archive::Archive::latest(&id.0, &board.serial).map_err(|e|e.to_string())?;
+            let set = restore::load(&source,&board,&id,None)?;
+            result.raw_directory = Some(source.dir);
+            set.review(&board,false,&mut result)
+        })();
+        match review {
+            Ok(report) => {
+                result.capture_complete=true;
+                result.solve_report=Some(report);
+                result.status_message="RAW-Analyse · Werkstereo · keine Aktivierung".into();
+            }
+            Err(e) => { result.last_error=Some(e); result.status_message="RAW-Analyse fehlgeschlagen".into(); }
+        }
+        *snapshot.lock().unwrap()=result;
+        return;
+    }
     let registry = ScannerRegistry::with_builtin_drivers();
     let dev = match registry.discover_all().map_err(|e| format!("USB discovery failed: {e}"))
         .and_then(|devices| wizard_target(devices, &id))
@@ -541,8 +649,8 @@ fn worker_main(
         s.last_error = Some(format!("Driver '{}' not registered", dev.info.driver_id));
         return;
     };
-    let factory_cal = match driver.load_calibration(&dev, ScanMode::BlueLaser7Line) {
-        Ok((cal, _)) => cal,
+    let (factory_cal, mut blobs) = match driver.load_calibration(&dev, ScanMode::BlueLaser7Line) {
+        Ok(data) => data,
         Err(e) => {
             let mut s = snapshot.lock().unwrap();
             s.last_error = Some(format!("Failed to read factory flash calibration: {e}"));
@@ -563,6 +671,53 @@ fn worker_main(
         start_armed: false,
         ..Default::default()
     };
+    let mut archive = match archive::Archive::start() {
+        Ok(a) => a,
+        Err(e) => {
+            snapshot.lock().unwrap().last_error = Some(format!("CBR1 RAW: {e}"));
+            return;
+        }
+    };
+    let mut captured_data: [Option<CalibrationPoseCapture>; 9] = Default::default();
+    let mut active_slot = 0usize;
+    if let Launch::Retake(dir,slot) = launch {
+        let restored = (|| {
+            let source=archive::Archive::open_complete(&dir).map_err(|e|e.to_string())?;
+            let mut set=restore::load(&source,&board,&id,Some(&factory_cal))?;
+            source.copy_except(&mut archive,slot).map_err(|e|e.to_string())?;
+            set.poses[slot]=None;
+            set.summaries[slot]=None;
+            Ok::<_,String>(set)
+        })();
+        match restored {
+            Ok(set) => {
+                captured_data=set.poses;
+                active_slot=slot;
+                let mut s=snapshot.lock().unwrap();
+                s.captured_slots=set.summaries;
+                s.active_slot=slot;
+            }
+            Err(e) => {
+                let mut s=snapshot.lock().unwrap();
+                s.last_error=Some(e);
+                s.status_message="Wiederholung abgebrochen · Original unverändert".into();
+                return;
+            }
+        }
+        if stop_flag.load(Ordering::Acquire) { return; }
+    }
+    let cache = archive::Cache::default();
+    blobs.push((scan_cal::capture::ACTIVE_CALIBRATION_RECORD_ID,
+        scan_cal::capture::encode_active_calibration(&factory_cal)));
+    let context = archive::context(&board, &id.0, &dev.info.driver_id, &cfg);
+    let capture = |archive: &mut archive::Archive, slot: usize, frame: &archive::Input| {
+        let (pose, mut summary, laser) = capture_instant_genlocked_pose(
+            &frame.g1, &frame.g2, frame.width, frame.height, &factory_cal, &board, GUIDED_POSES[slot].label,
+        )?;
+        summary.slot_index = slot;
+        archive.save(frame, &blobs, &context, &pose, &summary, &laser)?;
+        Ok::<_, String>((pose, summary))
+    };
     let mut session = match driver.start_session_cancellable(&dev, cfg, Arc::clone(&stop_flag)) {
         Ok(s) => s,
         Err(e) => {
@@ -571,6 +726,7 @@ fn worker_main(
             return;
         }
     };
+    session.set_record_sink(Some(cache.sink()));
     let _ = session.set_white_led_level(0);
     // Keep 7 blue laser sheets + 450 nm marker LEDs ON simultaneously: every 2.4 ms genlocked
     // stereo frame captures both the 38 CMM dots and all 7 laser lines at the EXACT same instant,
@@ -580,6 +736,8 @@ fn worker_main(
     {
         let mut s = snapshot.lock().unwrap();
         s.connected = true;
+        s.raw_directory = Some(archive.dir.clone());
+        s.preview_flip_x = factory_cal.frame_mapping.flip_x;
         s.driver_id = dev.info.driver_id.clone();
         s.exposure_us = exposure_us;
         s.status_message = format!(
@@ -589,14 +747,17 @@ fn worker_main(
     }
 
     let mut sync = StereoSynchronizer::with_tolerance_us(15_000);
-    let mut captured_data: [Option<CalibrationPoseCapture>; 9] = Default::default();
-    let mut active_slot = 0usize;
     let mut auto_capture = true;
+    let mut refine_on_finish = false;
+    let mut completed = false;
+    let mut stability_slot = None;
     let mut stability_acc = 0.0f32;
     let mut last_capture_at = Instant::now() - Duration::from_secs(2);
-    let mut prev_centroid: Option<[f64; 2]> = None;
+    let mut previous_dots: Option<DotPositions> = None;
+    let mut settle_until = 0i64;
+    let mut last_diagnostic = Instant::now() - Duration::from_secs(3);
     let mut last_preview_time = Instant::now() - Duration::from_millis(100);
-    let mut last_frame: Option<(u32, u32, Vec<u8>, Vec<u8>)> = None;
+    let mut last_frame: Option<archive::Input> = None;
     let mut smooth_dist_mm: Option<f64> = None;
     let mut smooth_tilt_deg: Option<f64> = None;
     let mut smooth_tilt_xy: Option<[f64; 2]> = None;
@@ -607,16 +768,53 @@ fn worker_main(
     // Once streaming, honor FIFO order: Stop must not overtake a queued Save.
     // The atomic flag independently cancels driver startup and hardware I/O.
     'stream: loop {
-        let stopping = stop_flag.load(Ordering::Acquire);
+        // The driver shares stop_flag. Once stopped, keep only the solver and
+        // explicit activation available, without polling a dead camera.
+        let mut next = None;
+        if completed {
+            next = cmd_rx.recv().ok();
+            if next.is_none() { break; }
+        } else if captured_data.iter().all(Option::is_some) {
+            if stop_flag.load(Ordering::Acquire) { break; }
+            session.set_record_sink(None);
+            session.stop();
+            last_frame = None;
+            completed = true;
+            let mut s = snapshot.lock().unwrap();
+            s.connected = false;
+            s.live_locked = false;
+            s.capture_complete = true;
+            s.stability_progress = 1.0;
+            s.status_message = "9/9 Positionen gespeichert – Aufnahme beendet".into();
+            if let Some(error) = session.health().fatal_error {
+                s.last_error = Some(error);
+                break;
+            }
+            next = Some(CalibrationWorkerCmd::Solve { refine_stereo: refine_on_finish });
+        }
+        let stopping = !completed && stop_flag.load(Ordering::Acquire);
         // Process UI commands
         let mut do_capture_now = false;
         let mut do_quick_health = false;
-        while let Ok(cmd) = cmd_rx.try_recv() {
+        while let Some(cmd) = next.take().or_else(|| cmd_rx.try_recv().ok()) {
+            if completed && !matches!(cmd, CalibrationWorkerCmd::Stop | CalibrationWorkerCmd::Solve { .. } | CalibrationWorkerCmd::SaveAndActivateOverride) {
+                continue;
+            }
             match cmd {
                 CalibrationWorkerCmd::Stop => break 'stream,
+                CalibrationWorkerCmd::SetRefineStereo(value) => refine_on_finish = value,
                 CalibrationWorkerCmd::SetExposureUs(us) => {
-                    exposure_us = us.clamp(350, 9000);
-                    let _ = session.set_exposure_us(exposure_us);
+                    let requested = us.clamp(350, 9000);
+                    if let Err(e) = session.set_exposure_us(requested) {
+                        snapshot.lock().unwrap().last_error = Some(format!("Belichtung: {e}"));
+                        continue;
+                    }
+                    exposure_us = requested;
+                    settle_until = scan_driver::monotonic_us() + 120_000;
+                    last_frame = None;
+                    stability_acc = 0.;
+                    previous_dots = None;
+                    sync = StereoSynchronizer::with_tolerance_us(15_000);
                     snapshot.lock().unwrap().exposure_us = exposure_us;
                 }
                 CalibrationWorkerCmd::AutoExpose => {
@@ -641,6 +839,10 @@ fn worker_main(
                 }
                 CalibrationWorkerCmd::ClearSlot(idx) => {
                     if idx < GUIDED_POSES.len() {
+                        if let Err(e) = archive.clear(Some(idx)) {
+                            snapshot.lock().unwrap().last_error = Some(format!("CBR1 RAW: {e}"));
+                            continue;
+                        }
                         captured_data[idx] = None;
                         let mut s = snapshot.lock().unwrap();
                         s.captured_slots[idx] = None;
@@ -648,6 +850,10 @@ fn worker_main(
                     }
                 }
                 CalibrationWorkerCmd::ClearAllSlots => {
+                    if let Err(e) = archive.clear(None) {
+                        snapshot.lock().unwrap().last_error = Some(format!("CBR1 RAW: {e}"));
+                        continue;
+                    }
                     captured_data = Default::default();
                     active_slot = 0;
                     stability_acc = 0.0;
@@ -663,6 +869,10 @@ fn worker_main(
                     do_quick_health = true;
                 }
                 CalibrationWorkerCmd::Solve { refine_stereo } => {
+                    if let Err(e) = archive.record_solve(refine_stereo) {
+                        snapshot.lock().unwrap().last_error = Some(format!("CBR1 RAW: {e}"));
+                        continue;
+                    }
                     let poses: Vec<CalibrationPoseCapture> = captured_data
                         .iter()
                         .filter_map(|c| c.clone())
@@ -681,7 +891,11 @@ fn worker_main(
                     match solve_cbr1_calibration(&factory_cal, &board, &poses, &cfg) {
                         Ok(report) => {
                             let passed = report.safety_passed;
+                            let mut summaries = snapshot.lock().unwrap().captured_slots.clone();
+                            restore::scores(&mut summaries, &poses, &board, &factory_cal, &report);
                             let mut s = snapshot.lock().unwrap();
+                            s.captured_slots = summaries;
+                            s.solved_with_stereo = refine_stereo;
                             s.solving = false;
                             s.solve_report = Some(report);
                             s.status_message = if passed {
@@ -706,14 +920,15 @@ fn worker_main(
         if stopping {
             break;
         }
+        if completed { continue; }
 
         if do_quick_health {
-            if let Some((w, h, ref g1, ref g2)) = last_frame {
+            if let Some(frame) = &last_frame {
                 match capture_instant_genlocked_pose(
-                    g1,
-                    g2,
-                    w,
-                    h,
+                    &frame.g1,
+                    &frame.g2,
+                    frame.width,
+                    frame.height,
                     &factory_cal,
                     &board,
                     "Quick Health Check",
@@ -743,19 +958,16 @@ fn worker_main(
         }
 
         if do_capture_now {
-            if let Some((w, h, ref g1, ref g2)) = last_frame {
+            if let Some(frame) = &last_frame {
                 let spec = &GUIDED_POSES[active_slot];
-                match capture_instant_genlocked_pose(
-                    g1,
-                    g2,
-                    w,
-                    h,
-                    &factory_cal,
-                    &board,
-                    spec.label,
-                ) {
-                    Ok((cap, mut sum, _)) => {
-                        sum.slot_index = active_slot;
+                let ev = evaluate_cbr1_stereo_frame(&frame.g1, &frame.g2, frame.width, frame.height, &factory_cal, &board);
+                let (valid, hint) = check_pose_target(spec, &ev);
+                if !valid {
+                    snapshot.lock().unwrap().last_error = Some(hint);
+                    continue;
+                }
+                match capture(&mut archive, active_slot, frame) {
+                    Ok((cap, sum)) => {
                         captured_data[active_slot] = Some(cap);
                         let next_slot = (0..GUIDED_POSES.len())
                             .find(|&i| captured_data[i].is_none())
@@ -781,7 +993,7 @@ fn worker_main(
         }
 
         // Drain stereo frames and keep the freshest pair for responsive 20 Hz UI preview
-        let mut latest_pair: Option<(u32, u32, Vec<u8>, Vec<u8>)> = None;
+        let mut latest_pair = None;
         let mut handled = 0usize;
         while handled < 8
             && let Some(pkt) = session.try_recv()
@@ -794,21 +1006,26 @@ fn worker_main(
                         width,
                         height,
                         gray8: g1,
+                        sequence: seq1, timestamp_us: ts1,
                         ..
                     },
-                    SessionPacket::Ir2 { gray8: g2, .. },
+                    SessionPacket::Ir2 { gray8: g2, sequence: seq2, timestamp_us: ts2, .. },
                 ) = (pair.ir1, pair.ir2)
             {
-                latest_pair = Some((width, height, g1, g2));
+                if ts1.min(ts2) < settle_until { continue; }
+                latest_pair = Some(archive::Input {
+                    width, height, g1, g2, exposure_us,
+                    raw: cache.pair([(seq1, ts1), (seq2, ts2)]),
+                });
             }
         }
 
-        let Some((w, h, g1, g2)) = latest_pair else {
+        let Some(frame) = latest_pair else {
             thread::sleep(Duration::from_millis(5));
             continue;
         };
-
-        let ev = evaluate_cbr1_stereo_frame(&g1, &g2, w, h, &factory_cal, &board);
+        let (w, h, g1, g2) = (frame.width, frame.height, &frame.g1, &frame.g2);
+        let ev = evaluate_cbr1_stereo_frame(g1, g2, w, h, &factory_cal, &board);
 
         // Free-flow slot matching (like CrealityScan): if the user sweeps into ANY uncaptured
         // depth/tilt zone, automatically target that slot instead of forcing rigid order!
@@ -822,39 +1039,60 @@ fn worker_main(
             }
         }
         let target_slot = matched_slot.unwrap_or(active_slot);
+        if stability_slot != Some(target_slot) {
+            stability_acc = 0.0;
+            previous_dots = None;
+            stability_slot = Some(target_slot);
+        }
         let spec = &GUIDED_POSES[target_slot];
-        let (in_target, hint) = check_pose_target(spec, &ev);
+        let (in_target, mut hint) = check_pose_target(spec, &ev);
         let quality_ok =
             ev.board_to_ir1.is_some() && ev.cmm_rms_3d_mm <= 0.14 && ev.stereo_reproj_rms_px <= 0.45;
+        if in_target && !quality_ok {
+            hint = format!("Messfehler: CMM {:.3}/0.140 mm · Stereo {:.2}/0.45 px", ev.cmm_rms_3d_mm, ev.stereo_reproj_rms_px);
+        }
+        let clipped = ev.ir1.clipped_dot_fraction.max(ev.ir2.clipped_dot_fraction);
+        if !quality_ok || ev.stereo_dots.len() < spec.min_stereo_dots {
+            let bright = clipped > 0.1 || too_bright(g1, g2);
+            if bright {
+                hint = "Bild zu hell? Reflexion vermeiden oder Belichtung senken.".into();
+            }
+            if last_diagnostic.elapsed() >= Duration::from_secs(2) {
+                let mean = |g: &[u8]| {
+                    let samples = g.iter().step_by(61);
+                    let count = samples.len().max(1);
+                    samples.map(|&b| usize::from(b)).sum::<usize>() / count
+                };
+                eprintln!("CBR1 slot={} requested_us={exposure_us} mean_dn={}/{} bright={bright} clipped={:.1}% dots={} tilt={:.1?} cmm={:.3} reproj={:.3}",
+                    target_slot+1, mean(g1), mean(g2), 100. * clipped, ev.stereo_dots.len(), ev.board_tilt_xy_deg,
+                    ev.cmm_rms_3d_mm, ev.stereo_reproj_rms_px);
+                last_diagnostic = Instant::now();
+            }
+        }
 
         // Handheld anti-shake stability accumulator:
         // - Tolerates normal human hand tremor up to 12 px/frame without resetting!
         // - Fills in ~0.15 s (3 clean frames) once inside ANY uncaptured target zone.
         let cooldown_ok = last_capture_at.elapsed() >= Duration::from_millis(450);
         if in_target && quality_ok && cooldown_ok && !ev.stereo_dots.is_empty() {
-            let mut mean_uv = [0.0f64; 2];
+            let mut dots = [None; 38];
             for d in &ev.stereo_dots {
-                mean_uv[0] += d.ir1_cal_uv[0];
-                mean_uv[1] += d.ir1_cal_uv[1];
+                if let Some(slot) = dots.get_mut(d.dot_index) { *slot = Some(d.ir1_cal_uv); }
             }
-            mean_uv[0] /= ev.stereo_dots.len() as f64;
-            mean_uv[1] /= ev.stereo_dots.len() as f64;
-
-            let moved = prev_centroid
-                .map(|p| (p[0] - mean_uv[0]).hypot(p[1] - mean_uv[1]))
-                .unwrap_or(0.0);
-            prev_centroid = Some(mean_uv);
-
-            if moved < 12.0 {
+            let motion = previous_dots.as_ref().map(|old| common_dot_motion(old, &dots)).unwrap_or(Some(0.));
+            previous_dots = Some(dots);
+            if motion.is_some_and(|px| px < 12.) {
                 stability_acc = (stability_acc + 0.35).clamp(0.0, 1.0);
             } else {
-                stability_acc = (stability_acc - 0.12).max(0.0);
+                stability_acc = 0.;
+                hint = match motion {
+                    Some(px) => format!("Bewegung: {px:.1} px – unter 12 px bleiben"),
+                    None => "Zu wenige gemeinsame Punkte – Platte zentrieren".into(),
+                };
             }
         } else {
-            stability_acc = (stability_acc - 0.25).max(0.0);
-            if !in_target {
-                prev_centroid = None;
-            }
+            stability_acc = 0.;
+            previous_dots = None;
         }
         let progress = stability_acc;
 
@@ -864,9 +1102,9 @@ fn worker_main(
             last_preview_time = Instant::now();
             // Display calibration IR1 image (which is cam2 when `swap_cameras` is true)
             let ir1_raw = if factory_cal.frame_mapping.swap_cameras {
-                &g2
+                g2
             } else {
-                &g1
+                g1
             };
             let (pw, ph, pgray) = downsample_4x(ir1_raw, w, h);
             let wf = w as f32;
@@ -953,14 +1191,13 @@ fn worker_main(
         {
             let mut s = snapshot.lock().unwrap();
             s.live_locked = has_lock || lock_hold_frames > 0;
+            s.live_clipped_pct = 100.0 * clipped;
             if has_lock || lock_hold_frames == 0 {
                 s.live_ir1_dots = ev.ir1.indexed_dots.len();
                 s.live_ir2_dots = ev.ir2.indexed_dots.len();
                 s.live_stereo_dots = ev.stereo_dots.len();
                 s.live_cmm_rms_mm = ev.cmm_rms_3d_mm;
                 s.live_reproj_px = ev.stereo_reproj_rms_px;
-                s.live_clipped_pct =
-                    100.0 * ev.ir1.clipped_dot_fraction.max(ev.ir2.clipped_dot_fraction);
             }
             if let Some(d) = smooth_dist_mm {
                 s.live_distance_mm = d;
@@ -988,12 +1225,10 @@ fn worker_main(
         }
 
         // Instant single-frame genlocked auto-capture (~2.4 ms frozen snapshot — 100% immune to hand tremor!)
-        if auto_capture && progress >= 1.0 && captured_data[target_slot].is_none() {
+        if auto_capture && progress >= 1.0 && matched_slot.is_some() && in_target && quality_ok {
             let spec = &GUIDED_POSES[target_slot];
-            match capture_instant_genlocked_pose(&g1, &g2, w, h, &factory_cal, &board, spec.label)
-            {
-                Ok((cap, mut sum, _)) => {
-                    sum.slot_index = target_slot;
+            match capture(&mut archive, target_slot, &frame) {
+                Ok((cap, sum)) => {
                     captured_data[target_slot] = Some(cap);
                     let next_slot = (0..GUIDED_POSES.len())
                         .find(|&i| captured_data[i].is_none())
@@ -1016,10 +1251,13 @@ fn worker_main(
                 }
             }
         }
-        last_frame = Some((w, h, g1, g2));
+        last_frame = Some(frame);
     }
 
-    session.stop();
+    if !completed {
+        session.set_record_sink(None);
+        session.stop();
+    }
 }
 
 fn auto_trim_exposure(

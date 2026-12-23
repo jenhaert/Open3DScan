@@ -5,10 +5,15 @@ use crate::panels::mesh::variants::tests::{click, configured_panel, fixture, loc
 use scan_api::*;
 use std::sync::{Arc, Mutex};
 
+#[path = "edit_actions_tests.rs"]
+mod edit_actions_tests;
+
 #[derive(Default)]
 struct Control {
     fail_enqueue: bool,
+    edits: Vec<UiCommand>,
     events: Vec<BackendEvent>,
+    hole_fills: Vec<(SceneNodeId, HoleFillParams)>,
 }
 struct SnapshotBackend(Arc<Mutex<AppStateSnapshot>>, Arc<Mutex<Control>>);
 impl ScannerBackend for SnapshotBackend {
@@ -17,6 +22,13 @@ impl ScannerBackend for SnapshotBackend {
         self.0.lock().unwrap().clone()
     }
     fn send(&mut self, command: UiCommand) -> Result<(), String> {
+        if matches!(command, UiCommand::Mesh(MeshCmd::SmoothMesh { .. }) | UiCommand::Edit(EditCmd::RemoveOutliers { .. })) {
+            self.1.lock().unwrap().edits.push(command);
+            return Ok(());
+        }
+        if let UiCommand::Mesh(MeshCmd::FillHoles { target, params }) = &command {
+            self.1.lock().unwrap().hole_fills.push((*target, params.clone()));
+        }
         if matches!(command, UiCommand::Scene(SceneCmd::ShowArchivedVariant(_)))
             && self.1.lock().unwrap().fail_enqueue
         {
@@ -46,7 +58,7 @@ fn mesh_stage_is_accessible_for_surviving_results_without_cloud() {
         true,
         true
     ));
-    assert!(!RaptorStudioApp::stage_enabled(
+    assert!(RaptorStudioApp::stage_enabled(
         WorkflowStage::Edit,
         false,
         true,
@@ -119,6 +131,7 @@ fn actual_app_dispatch_and_disconnect_clear_pending_show() {
     let control = Arc::new(Mutex::new(Control {
         fail_enqueue: true,
         events: vec![],
+        ..Default::default()
     }));
     let creation = eframe::CreationContext::_new_kittest(ctx.clone());
     let mut app = RaptorStudioApp::new(
@@ -128,7 +141,7 @@ fn actual_app_dispatch_and_disconnect_clear_pending_show() {
         None,
     );
     app.mesh_panel = configured_panel(&state.lock().unwrap());
-    app.stage = WorkflowStage::Mesh;
+    app.stage = WorkflowStage::Metrology;
     for fail in [true, false] {
         control.lock().unwrap().fail_enqueue = fail;
         let text = app_frame_events(&mut app, &ctx, vec![]);
@@ -226,6 +239,61 @@ fn actual_hidden_mesh_panel_frames_invalidate_epoch_deletion_and_not_source_or_u
     assert!(local_state(&app.mesh_panel).0[1].is_some());
     app.stage = WorkflowStage::Mesh;
     let text = app_frame(&mut app, &ctx);
+    assert!(!text.contains("Gespeicherte Varianten"));
+    assert!(!text.contains("Abweichungsanalyse"));
+    assert!(text.contains("Löcher schließen"));
+    app.stage = WorkflowStage::Metrology;
+    let text = app_frame(&mut app, &ctx);
     assert!(text.contains("Gespeicherte Varianten"));
     assert!(text.contains("A wählen"));
+    assert!(text.contains("Abweichungsanalyse"));
+}
+
+#[test]
+fn mesh_ribbon_is_contextual_and_only_auto_fill_edits_the_selected_mesh() {
+    let ctx = egui::Context::default();
+    let mut snap = fixture();
+    let mut editable = snap.scene[0].clone();
+    editable.id = SceneNodeId(99);
+    snap.scene.push(editable);
+    snap.active_node = Some(SceneNodeId(11)); // archived
+    let state = Arc::new(Mutex::new(snap));
+    let control = Arc::new(Mutex::new(Control::default()));
+    let creation = eframe::CreationContext::_new_kittest(ctx.clone());
+    let mut app = RaptorStudioApp::new(
+        &creation,
+        Box::new(SnapshotBackend(state.clone(), control.clone())),
+        WindowState::default(),
+        None,
+    );
+    const AUTO: &str = "Löcher automatisch schließen";
+    let press = |app: &mut RaptorStudioApp, label| {
+        let (_, pos) = app_frame_events(app, &ctx, vec![])
+            .into_iter()
+            .find(|(t, _)| t == label)
+            .unwrap_or_else(|| panic!("missing {label}"));
+        let mut events = vec![egui::Event::PointerMoved(pos)];
+        for pressed in [true, false] {
+            events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        app_frame_events(app, &ctx, events);
+    };
+    app.stage = WorkflowStage::Metrology;
+    assert!(!app_frame(&mut app, &ctx).contains("Pinsel glätten"));
+    app.stage = WorkflowStage::Mesh;
+    press(&mut app, AUTO);
+    state.lock().unwrap().active_node = Some(SceneNodeId(99));
+    press(&mut app, "Pinsel glätten");
+    press(&mut app, "Löcher füllen");
+    assert!(control.lock().unwrap().hole_fills.is_empty());
+    press(&mut app, AUTO);
+    let control = control.lock().unwrap();
+    assert_eq!(control.hole_fills.len(), 1);
+    assert_eq!(control.hole_fills[0].0, SceneNodeId(99));
+    assert_eq!(control.hole_fills[0].1.max_perimeter_mm, 40.0);
 }

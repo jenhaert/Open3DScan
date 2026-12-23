@@ -1786,6 +1786,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
+name = "open3dscan-setup"
+version = "0.1.0"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "orbclient"
 version = "0.3.55"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2197,14 +2204,18 @@ dependencies = [
  "eframe",
  "egui",
  "egui-wgpu",
+ "libc",
  "pollster",
  "scan-api",
  "scan-backend",
  "scan-cal",
  "scan-compute",
  "scan-driver",
+ "scan-geom",
  "scan-io",
  "scan-slam",
+ "serde_json",
+ "sha2",
  "wgpu",
 ]
 
@@ -2212,6 +2223,7 @@ dependencies = [
 name = "scan-backend"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "pollster",
  "scan-api",
  "scan-cal",
@@ -2220,6 +2232,7 @@ dependencies = [
  "scan-geom",
  "scan-io",
  "scan-slam",
+ "serde_json",
  "sha2",
 ]
 

@@ -47,6 +47,29 @@ impl Default for CleanupTool {
 }
 
 impl CleanupTool {
+    pub(super) fn outlier_action(
+        &mut self,
+        ui: &mut egui::Ui,
+        snap: &scan_api::AppStateSnapshot,
+        commands: &mut Vec<UiCommand>,
+    ) {
+        let target = super::action_target(snap, scan_api::SceneNodeKind::PointCloud);
+        if let Some(target) = super::action_button(
+            ui,
+            "Ausreißer entfernen",
+            target,
+            format!("Grenze {:.2} σ", self.outlier_std_ratio),
+        ) {
+            commands.push(UiCommand::Edit(EditCmd::RemoveOutliers {
+                target,
+                std_ratio: self.outlier_std_ratio,
+            }));
+            if self.live_preview {
+                self.preview_dirty = true;
+            }
+        }
+    }
+
     fn emit_preview(&mut self, target: SceneNodeId, commands: &mut Vec<UiCommand>) {
         let (std_ratio, min_island_ratio, min_quality) = match self.preview_mode {
             CleanupPreviewMode::Outliers => (Some(self.outlier_std_ratio), None, None),
@@ -139,7 +162,7 @@ impl CleanupTool {
 
             if labeled_slider(
                 ui,
-                "Outlier Std Ratio",
+                "Ausreißergrenze",
                 &mut self.outlier_std_ratio,
                 0.5..=5.0,
                 |v| format!("{v:.2} σ"),
@@ -150,17 +173,7 @@ impl CleanupTool {
                 }
                 self.preview_dirty = true;
             }
-            if secondary_button(ui, "Remove Statistical Outliers", target_id.is_some()).clicked()
-                && let Some(target) = target_id
-            {
-                ctx.commands.push(UiCommand::Edit(EditCmd::RemoveOutliers {
-                    target,
-                    std_ratio: self.outlier_std_ratio,
-                }));
-                if self.live_preview {
-                    self.preview_dirty = true;
-                }
-            }
+            ui.small("Ausreißer oben in der Werkzeugleiste entfernen.");
 
             ui.add_space(8.0);
             if labeled_slider(

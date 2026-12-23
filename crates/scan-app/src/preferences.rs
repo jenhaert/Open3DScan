@@ -32,6 +32,7 @@ pub struct Preferences {
     pub scale: f32,
     pub compact: bool,
     pub performance: u8,
+    pub classic_capture: bool,
     pub controls: Controls,
 }
 
@@ -45,6 +46,7 @@ impl Default for Preferences {
             scale: 1.0,
             compact: false,
             performance: 0,
+            classic_capture: false,
             controls: Controls::default(),
         }
     }
@@ -89,6 +91,7 @@ impl Preferences {
                     prefs.performance = v.parse().ok().filter(|n: &u8| *n <= 5).unwrap_or(0)
                 }
                 ("compact", v) => prefs.compact = v == "true",
+                ("capture", v) => prefs.classic_capture = v == "classic",
                 _ => {}
             }
         }
@@ -115,13 +118,14 @@ impl Preferences {
             Design::Graphite => "graphite",
         };
         format!(
-            "render={}\ncompute={}\nlanguage={}\ndesign={design}\nscale={}\ncompact={}\nperformance={}\n{}",
+            "render={}\ncompute={}\nlanguage={}\ndesign={design}\nscale={}\ncompact={}\nperformance={}\ncapture={}\n{}",
             device_name(&prefs.render),
             device_name(&prefs.compute),
             prefs.text("de", "en"),
             prefs.scale,
             prefs.compact,
             prefs.performance,
+            if prefs.classic_capture { "classic" } else { "high-end" },
             prefs.controls.serialize(),
         )
     }
@@ -209,6 +213,16 @@ mod tests {
     }
 
     #[test]
+    fn classic_capture_is_opt_in_and_independent_of_preview() {
+        for value in ["performance=1", "capture=unknown", "capture=high-end"] {
+            assert!(!Preferences::parse(value).classic_capture);
+        }
+        let prefs = Preferences::parse("performance=5\ncapture=classic\n");
+        assert!(prefs.classic_capture);
+        assert_eq!(prefs.performance, 5);
+        assert_eq!(Preferences::parse(&prefs.serialize()), prefs);
+    }
+    #[test]
     fn performance_round_trip_and_default() {
         assert!(
             Preferences::default()
@@ -238,6 +252,7 @@ mod tests {
             scale: 1.25,
             compact: true,
             performance: 4,
+            classic_capture: true,
             controls: Controls::parse("navigation=right,middle,-2\nhotkey.open=Ctrl+P"),
         };
         prefs.save_to(&path).unwrap();

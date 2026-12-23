@@ -12,7 +12,15 @@ pub mod mock;
 pub mod ops;
 mod performance;
 mod surface;
+mod timeline;
 pub mod worker;
+
+/// Studio opt-in. Read only on arm; never interrupt an existing recording.
+static CLASSIC_CAPTURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_classic_capture(classic: bool) {
+    CLASSIC_CAPTURE.store(classic, std::sync::atomic::Ordering::Relaxed);
+}
 
 /// Presentation only. Default keeps CLI and non-Studio clients at native cadence.
 static PREVIEW_LEVEL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(5);

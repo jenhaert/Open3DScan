@@ -4,10 +4,10 @@ use std::path::PathBuf;
 
 use super::resolution::ResolutionMode;
 use super::types::{
-    AlignMethod, ButtonMappingConfig, CoordAlignAction, DecimateParams, DetectionTuning,
-    ExportFormat, HoleFillParams, MeshGoals, MeshOutputTopology, MeshParams, PrimitiveKind,
-    ReconstructionMethod, ScanMode, ScannerId, SceneNodeId, SelectionTool, ShadingMode,
-    TrackingMode,
+    AlignMethod, ButtonMappingConfig, CoordAlignAction, DatumId, DecimateParams,
+    DetectionTuning, ExportFormat, HoleFillParams, MeshGoals, MeshOutputTopology, MeshParams,
+    PrimitiveKind, ReconstructionMethod, ScanMode, ScannerId, SceneNodeId, SelectionTool,
+    ShadingMode, TrackingMode,
 };
 
 /// Top-level command envelope routed by domain.
@@ -33,6 +33,8 @@ pub enum CaptureCmd {
     SetColorMapping(bool),
     SetLaserEnabled(bool),
     SetLaserPower(u8),
+    /// Software plane selection and optional binary marker illumination override.
+    SetBlueOptions { mask: u8, marker_light: Option<bool> },
     SetLedLevel(u8),
     /// 12 white texture/illumination LEDs (`0` = off, `1..=4` = brightness).
     SetWhiteLedLevel(u8),
@@ -52,6 +54,10 @@ pub enum CaptureCmd {
     SetManualResolution(f32),
     SetButtonConfig(ButtonMappingConfig),
     StartScan,
+    /// Resume the chosen retained marker scan, never a new node.
+    ContinueScan { node: SceneNodeId, epoch: u64 },
+    /// One-based journal ID; archived suffixes remain addressable.
+    SeekScan { node: SceneNodeId, epoch: u64, frame: usize },
     PauseScan,
     /// Same semantics as the physical scanner Start button: armed → active scanning,
     /// scanning → pause, paused → resume. Lets the user drive pause/resume from the UI
@@ -160,6 +166,14 @@ pub enum EditCmd {
 /// Surface reconstruction, mesh repair, decimation, and UV texture mapping commands.
 #[derive(Debug, Clone)]
 pub enum MeshCmd {
+    RepairCopy { target: SceneNodeId, project_epoch: u64 },
+    /// Explicit meshing override. Zero disables filling; not applicable to edits.
+    WithHoleLimit { max_perimeter_mm: f32, command: Box<MeshCmd> },
+    DetectFeatures { source: SceneNodeId, project_epoch: u64 },
+    FeatureMesh { recipe: crate::FeatureRecipe, project_epoch: u64 },
+    RemoveFeatures { source: SceneNodeId, project_epoch: u64 },
+    DetachPrecision { project_epoch: u64, index: usize, expected: crate::PrecisionRevision },
+    Precision { project_epoch: u64, recipe: crate::PrecisionRecipe, action: crate::PrecisionAction },
     /// Store the shared mesh resolution mode (persisted with scan profiles; displayed
     /// in the meshing panel and reported with every generated mesh).
     SetResolution {
@@ -198,6 +212,16 @@ pub enum MeshCmd {
         target: SceneNodeId,
         params: HoleFillParams,
     },
+    /// Apply only the explicitly previewed rim on the same project and mesh revision.
+    FillSelectedHole {
+        target: SceneNodeId,
+        project_epoch: u64,
+        revision: u64,
+        rim: Vec<(u32, [f32; 3])>,
+        max_perimeter_mm: f32,
+        follow: f32,
+        preview_center: Option<[f32; 3]>,
+    },
     SmoothMesh {
         target: SceneNodeId,
         iterations: u32,
@@ -215,10 +239,68 @@ pub enum MeshCmd {
 /// Pro reverse-engineering and metrology inspection commands.
 #[derive(Debug, Clone)]
 pub enum MetrologyCmd {
+    PickPrecision { target: SceneNodeId, project_epoch: u64, seed_mm: [f32; 3] },
     ImportCadStep(PathBuf),
     FitPrimitive {
         target: SceneNodeId,
         kind: PrimitiveKind,
+    },
+    /// Free Gauß cylinder measurement from a clicked seed point (AP 1b first
+    /// slice): nearest source point → robust patch estimate → region growing
+    /// → clipped best fit → signed residual map + report. Same fit service as
+    /// [`MetrologyCmd::FitPrimitive`] and brush selections; computed on the
+    /// unedited source revision, never on smoothed or decimated previews.
+    FitCylinderFromPoint {
+        target: SceneNodeId,
+        /// Seed position in the node's local frame (mm); the nearest point wins.
+        seed_mm: [f32; 3],
+        /// Sigma-exclusion factor of the final fit (0 = use all points).
+        sigma_factor: f32,
+        /// Hold the radius at this nominal value (known bore), mm.
+        held_radius_mm: Option<f32>,
+        /// Axial evaluation window `[inset_lo, inset_hi]` in mm from the
+        /// region's two axial ends (excludes e.g. chamfer, counterbore, bottom).
+        window_inset_mm: Option<[f32; 2]>,
+    },
+    /// Re-evaluate the exact original selection, appending a new measurement.
+    RefitCylinder {
+        report_index: usize,
+        project_epoch: u64,
+        sigma_factor: f32,
+        held_radius_mm: Option<f32>,
+        window_inset_mm: Option<[f32; 2]>,
+    },
+    /// Fit a project datum plane from a clicked seed (matrix row 16):
+    /// least-squares plane (row 1) over the deterministic nearest patch of
+    /// the node's unedited source revision. Creates a named, persistent
+    /// datum object.
+    AddDatumFromSeed {
+        target: SceneNodeId,
+        /// Seed position in the node's local frame (mm); the nearest point wins.
+        seed_mm: [f32; 3],
+        name: String,
+    },
+    /// Display-only rename of a datum. Never bumps the geometry revision
+    /// and never marks dependents stale.
+    RenameDatum {
+        datum: DatumId,
+        name: String,
+    },
+    /// Geometry change of a datum (move/reorient): bumps `geometry_revision`
+    /// and marks dependent measurements as needing recomputation —
+    /// transitively along the dependency chain (B parallel to A, A
+    /// perpendicular to this datum ⇒ both stale).
+    MoveDatum {
+        datum: DatumId,
+        point: [f64; 3],
+        /// New normal; stored normalized. Zero length is refused.
+        normal: [f64; 3],
+    },
+    /// Delete a datum. Refused while measurements depend on it unless
+    /// `force` — dependents are marked stale, never silently deleted.
+    DeleteDatum {
+        datum: DatumId,
+        force: bool,
     },
     DatumAlign321 {
         target: SceneNodeId,

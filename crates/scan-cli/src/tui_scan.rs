@@ -317,6 +317,7 @@ pub fn cmd_scan(args: &[String]) -> Result<(), String> {
 
     let session_cfg = SessionConfig {
         scan_mode: cfg.scan_mode,
+        blue_marker_light: None,
         tracking_mode: if cfg.enable_blue_markers {
             TrackingMode::Marker
         } else {

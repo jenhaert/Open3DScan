@@ -21,6 +21,13 @@ remain unarchived rather than being labelled as complete retained history.
 `Arc<[u8]>` shares large frozen payloads across in-memory history/Undo clones;
 those payloads never enter UI snapshots.
 
+Large GoalMesh snapshots are streamed through lossless zlib (`SCNZLIB1`, u64
+little-endian expanded length, then a single zlib stream containing `SCNSRC01`).
+The input digest covers the exact stored bytes including that envelope. The
+decoder bounds the expanded snapshot at 16 GiB. Uncompressed iteration sources
+retain the 512 MiB limit; compressed sources are limited to 2^32−1 bytes. This
+requires a reader with `SCNZLIB1` support. Recipe and report limits are unchanged.
+
 The result mesh owns its record, so source removal does not lose a surviving
 result's saved archive. Raw, Derived, frame-pose and calibration bindings remain
 unknown unless existing capture records bind them; neither current device state
@@ -313,7 +320,7 @@ physical explanation for scan diamonds and did not change GoalMesh's reconstruct
 version. No geometry, archive encoding, sampler or acquisition algorithm changes
 are part of this UI slice.
 
-- The existing native Egui MeshPanel has a saved-variants card with initially empty
+- The Messen inspector has a saved-variants card with initially empty
   local A/B pickers. Candidates require a current-project summary and an existing
   result mesh; there is no first-mesh or inferred-source choice. Picker changes
   alone send no command. Self-comparison is marked and activation disabled.

@@ -117,7 +117,7 @@ impl Hardware {
  let (fixed,adaptive)=mesh_rate::rates(p.mesh_ms(120),p.mesh_ms(500),p.mesh_ms(1000),de);
  ui.label(format!("{}: {fixed} · {}: {adaptive}",t("Live-Mesh · Fix","Live mesh · Fixed"),t("Adaptiv / Manuell","Adaptive / Manual")));
  ui.small(t("FPS-Limits für die Mesh-Vorschau, nicht die Sensorrate. Weniger FPS entlasten die CPU.","Mesh preview FPS limits, not sensor rate. Lower FPS reduce CPU load."));
- ui.separator();ui.strong(t("Unverändert","Unchanged"));
+ ui.separator();ui.strong(t("Vom Vorschau-Regler unabhängig","Independent of the preview slider"));
  ui.label(t("Sensorrate, RAW-Aufzeichnung, Tracking, Voxelgröße, adaptive Fusion und finales Mesh.","Sensor rate, RAW recording, tracking, voxel size, adaptive fusion and final mesh."));
  });
         ui.small(t("Auto schätzt beim Start anhand der Hardware. Verschieben wählt manuell. Übernehmen wirkt ohne Neustart.","Auto estimates at startup from hardware. Drag to override. Apply without restarting."));

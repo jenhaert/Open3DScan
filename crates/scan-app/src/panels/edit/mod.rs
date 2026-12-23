@@ -20,7 +20,90 @@ pub struct EditPanel {
     cleanup: CleanupTool,
 }
 
+// Both entry points resolve only the explicit selection, never the first matching node.
+pub(super) fn action_target(
+    snap: &scan_api::AppStateSnapshot,
+    kind: SceneNodeKind,
+) -> Result<&scan_api::SceneNode, String> {
+    if let Some(job) = &snap.active_job {
+        return Err(format!("Bitte warten: {}", job.label));
+    }
+    match snap.device.session_state {
+        scan_api::ScanSessionState::Scanning => return Err("Scan läuft – zuerst beenden.".into()),
+        scan_api::ScanSessionState::Paused => return Err("Scan pausiert – zuerst beenden.".into()),
+        _ => {}
+    }
+    let id = snap.active_node.ok_or("Kein Objekt ausgewählt.")?;
+    let node = snap
+        .scene
+        .iter()
+        .find(|n| n.id == id)
+        .ok_or("Auswahl nicht mehr vorhanden.")?;
+    if node.kind != kind {
+        return Err(if kind == SceneNodeKind::Mesh {
+            "Netz auswählen."
+        } else {
+            "Punktwolke auswählen."
+        }
+        .into());
+    }
+    if snap.archived_variants.iter().any(|v| v.result_node == id) {
+        return Err("Netz archiviert – bearbeitbares Netz auswählen.".into());
+    }
+    if node.locked {
+        return Err("Objekt gesperrt – zuerst entsperren.".into());
+    }
+    if !node.visible {
+        return Err("Objekt ausgeblendet – zuerst einblenden.".into());
+    }
+    if kind == SceneNodeKind::PointCloud && node.vertex_count < 3 {
+        return Err("Mindestens drei Punkte erforderlich.".into());
+    }
+    if kind == SceneNodeKind::Mesh && (node.triangle_count == 0 || node.vertex_count < 3) {
+        return Err("Netz enthält keine Dreiecke.".into());
+    }
+    Ok(node)
+}
+
+pub(super) fn action_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    target: Result<&scan_api::SceneNode, String>,
+    settings: String,
+) -> Option<scan_api::SceneNodeId> {
+    let button = secondary_button(ui, label, target.is_ok());
+    match target {
+        Ok(node) => {
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(format!("{} · {settings}", node.name)).small(),
+                )
+                .truncate(),
+            );
+            button.clicked().then_some(node.id)
+        }
+        Err(reason) => {
+            button.on_disabled_hover_text(&reason);
+            ui.small(reason);
+            None
+        }
+    }
+}
+
 impl EditPanel {
+    pub(crate) fn ui_ribbon(
+        &mut self,
+        ui: &mut egui::Ui,
+        snap: &scan_api::AppStateSnapshot,
+        mesh: &super::mesh::MeshPanel,
+        commands: &mut Vec<UiCommand>,
+    ) {
+        ui.columns(2, |cols| {
+            self.cleanup.outlier_action(&mut cols[0], snap, commands);
+            mesh.smooth_action(&mut cols[1], snap, commands, "Ganzes Netz glätten");
+        });
+    }
+
     pub fn ui(&mut self, ui: &mut egui::Ui, ctx: &mut PanelCtx<'_>) {
         if let Some(job) = &ctx.snap.active_job {
             ui.label(&job.label);
@@ -37,7 +120,7 @@ impl EditPanel {
 
         target_badge(ui, "Target Cloud", active_cloud.map(|n| n.name.as_str()));
         if active_cloud.is_none() {
-            ui.label("Punktbearbeitung benötigt eine ausgewählte Punktwolke, kein Mesh. Bitte oben oder im Szenenbaum die gewünschte Punktwolke wählen.");
+            ui.label("Für die Punktwerkzeuge unten eine Punktwolke wählen.");
         } else if let Some(cloud) = active_cloud.filter(|n| !n.visible) {
             ui.label("Die gewählte Punktwolke ist ausgeblendet.");
             if ui.button("Punktwolke einblenden").clicked() {

@@ -6,6 +6,9 @@ use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke, Vec2};
 use scan_api::{ExportFormat, ProjectCmd, SceneCmd, SceneNodeId, SceneNodeKind, UiCommand};
 
 use super::PanelCtx;
+mod details;
+pub(crate) use details::feature_tree;
+use details::node_details;
 use super::file_dialog::{AsyncFileDialog, format_meta, sanitize_filename};
 use crate::icons::Icon;
 use crate::theme::{
@@ -13,6 +16,49 @@ use crate::theme::{
     STATUS_YELLOW, TEXT_DISABLED, TEXT_MUTED, TEXT_PRIMARY, WELL_BG,
 };
 use crate::ui_kit::{card, format_count, icon_button, section_title};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use scan_api::*;
+
+    #[test]
+    fn features_and_mesh_filters_do_not_cross_trees() {
+        let mut snap = AppStateSnapshot::default();
+        for id in [1, 2] {
+            snap.scene.push(SceneNode {
+                id: SceneNodeId(id), name: format!("Testnetz {id}"), kind: SceneNodeKind::Mesh,
+                visible: true, locked: false, vertex_count: 8, triangle_count: 12,
+                bounds_mm: [[0.; 3]; 2], transform: [[0.; 4]; 4],
+            });
+        }
+        snap.datums.push(DatumPlane {
+            id: DatumId(1), name: "Auflage".into(), node: SceneNodeId(1), source_revision: 0,
+            point: [0.; 3], normal: [0., 0., 1.], geometry_revision: 0, provenance: DatumProvenance::Manual,
+        });
+        snap.precision_history.push(PrecisionRevision { recipe: Default::default(), result: Some(SceneNodeId(2)) });
+        let render = |right: bool| {
+            let ctx = egui::Context::default();
+            let mut out = ctx.run_ui(Default::default(), |ui| {
+                if right {
+                    feature_tree(ui, &snap, &mut vec![]);
+                } else {
+                    for n in &snap.scene { ui.push_id(n.id.0, |ui| node_details(ui, &snap, n, &mut vec![])); }
+                }
+            });
+            out.textures_delta.clear();
+            out.shapes.iter().filter_map(|s| match &s.shape {
+                egui::epaint::Shape::Text(t) => Some(t.galley.text().to_owned()), _ => None,
+            }).collect::<Vec<_>>().join(" ")
+        };
+        let features = render(true);
+        assert!(features.contains("Auflage") && features.contains("Bohrungen"));
+        assert!(!features.contains("Testnetz") && !features.contains("Filter"));
+        let left = render(false);
+        assert_eq!(left.matches("Präzisionsfilter").count(), 1);
+        assert!(!left.contains("Auflage"));
+    }
+}
 
 #[derive(Default)]
 pub struct SceneTreePanel {
@@ -36,7 +82,7 @@ impl SceneTreePanel {
 
         card(ui, |ui| {
             ui.horizontal(|ui| {
-                section_title(ui, "Scene Outliner");
+                section_title(ui, "Szene");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     Frame::new()
                         .fill(WELL_BG)
@@ -67,10 +113,23 @@ impl SceneTreePanel {
             ui.add_space(4.0);
             egui::ScrollArea::vertical()
                 .id_salt("scene_tree_scroll")
-                .max_height(172.0)
+                .max_height((ui.available_height() * 0.4).clamp(172.0, 360.0))
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 3.0;
-                    for node in &ctx.snap.scene {
+                    for (kind, title) in [
+                        (SceneNodeKind::PointCloud, "Punktwolken"),
+                        (SceneNodeKind::Mesh, "Vernetzungen"),
+                        (SceneNodeKind::CadReference, "CAD-Referenzen"),
+                        (SceneNodeKind::CrossSection, "Schnitte"),
+                        (SceneNodeKind::FittedPrimitive, "Formelemente"),
+                    ] {
+                        let nodes = ctx.snap.scene.iter().filter(|n| n.kind == kind);
+                        let count = nodes.clone().count();
+                        if count == 0 { continue; }
+                        egui::CollapsingHeader::new(format!("{title} ({count})"))
+                            .id_salt((ctx.snap.project_epoch, title)).default_open(true)
+                            .show(ui, |ui| {
+                    for node in nodes {
                         let is_active = ctx.snap.active_node == Some(node.id);
                         let row_fill = if is_active {
                             ACCENT_ACTIVE_BG
@@ -83,6 +142,9 @@ impl SceneTreePanel {
                             Stroke::NONE
                         };
 
+                        let id = ui.make_persistent_id(("scene-node", node.id.0));
+                        egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false)
+                            .show_header(ui, |ui| {
                         Frame::new()
                             .fill(row_fill)
                             .stroke(row_stroke)
@@ -149,11 +211,12 @@ impl SceneTreePanel {
                                         });
 
                                     // Name or inline rename input
+                                    let name_width = (ui.available_width() - 112.0).max(38.0);
                                     if let Some((rid, buf)) = &mut self.renaming
                                         && *rid == node.id
                                     {
                                         let resp = ui.add(
-                                            egui::TextEdit::singleline(buf).desired_width(110.0),
+                                            egui::TextEdit::singleline(buf).desired_width(name_width),
                                         );
                                         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                                             self.renaming = None;
@@ -177,7 +240,8 @@ impl SceneTreePanel {
                                             TEXT_MUTED
                                         };
                                         let name_resp = ui
-                                            .add(
+                                            .add_sized(
+                                                [name_width, 20.0],
                                                 egui::Label::new(
                                                     RichText::new(&node.name)
                                                         .size(12.0)
@@ -186,9 +250,7 @@ impl SceneTreePanel {
                                                 .truncate()
                                                 .sense(egui::Sense::click()),
                                             )
-                                            .on_hover_text(
-                                                "Click to select & isolate · Right-click for actions",
-                                            );
+                                            .on_hover_text(format!("{}\nKlick: isolieren · Rechtsklick: Aktionen", node.name));
                                         if name_resp.clicked() {
                                             ctx.commands.push(UiCommand::Scene(
                                                 SceneCmd::SelectNode(Some(node.id)),
@@ -220,6 +282,13 @@ impl SceneTreePanel {
                                             );
                                             ui.separator();
 
+                                            if ctx.snap.timelines.iter().any(|t|t.node==node_id) {
+                                                if ui.add_enabled(ctx.snap.device.connected && ctx.snap.active_job.is_none(),egui::Button::new("Weiter scannen · Laser")).clicked() {
+                                                    ctx.commands.push(UiCommand::Capture(scan_api::CaptureCmd::ContinueScan{node:node_id,epoch:ctx.snap.project_epoch}));
+                                                    ui.close();
+                                                }
+                                                ui.separator();
+                                            }
                                             let export_options = [
                                                 (ExportFormat::Stl, "Export as STL…", is_mesh),
                                                 (ExportFormat::Ply, "Export as PLY…", true),
@@ -371,6 +440,9 @@ impl SceneTreePanel {
                                     );
                                 });
                             });
+                            }).body(|ui| node_details(ui, ctx.snap, node, ctx.commands));
+                    }
+                        });
                     }
                 });
 

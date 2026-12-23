@@ -102,6 +102,7 @@ pub fn record(args: &[String]) -> Result<(), String> {
     let cfg = SessionConfig {
         scan_mode: mode,
         tracking_mode,
+        blue_marker_light: None,
         exposure_us: 1200,
         gain: 1000,
         laser_power: 4,

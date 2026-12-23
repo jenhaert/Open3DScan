@@ -45,6 +45,8 @@ pub(super) fn run(
     recipe: MeshRecipe,
     params: RepairParams,
     budget: f32,
+    small_gaps: bool,
+    finish: impl FnOnce(&RepairMesh, &mut RepairMesh) -> Result<(), String>,
 ) -> Result<SafeOutcome, String> {
     let metrics = scan_geom::safety::geometry_metrics(m);
     if metrics.invalid > 0 || metrics.degenerate > 0 || m.face_count() == 0 {
@@ -124,10 +126,16 @@ pub(super) fn run(
     let before = m.clone();
     let mut perimeter = recipe.hole_fill_max_perimeter_mm;
     out.effective.hole_fill_max_perimeter_mm = 0.0;
-    if perimeter > 2.0 {
+    let fill_requested = perimeter > if small_gaps { 0.0 } else { 2.0 };
+    if fill_requested {
         for attempt in 0..4 {
             let mut candidate = before.clone();
-            let added = scan_geom::fill_boundary_holes(&mut candidate, perimeter);
+            let added = if small_gaps {
+                super::holes::fill(&mut candidate.positions, &mut candidate.tri_faces,
+                    &candidate.quad_faces, perimeter, false)
+            } else {
+                scan_geom::fill_boundary_holes(&mut candidate, perimeter)
+            };
             let result =
                 scan_geom::safety::validate_stage(&original, &before, &candidate, budget, true)
                     .map(|_| ());
@@ -149,7 +157,7 @@ pub(super) fn run(
     }
     let before = m.clone();
     let count = before.tri_faces.len();
-    if recipe.hole_fill_max_perimeter_mm > 2.0 && out.effective.hole_fill_max_perimeter_mm == 0.0 {
+    if fill_requested && out.effective.hole_fill_max_perimeter_mm == 0.0 {
         record(&mut out.attempts, "fill rollback", 4, m, 0.0, Ok(()));
         out.attempts.last_mut().unwrap().reason =
             "all fill candidates rejected; retained complete stage input".into();
@@ -201,5 +209,6 @@ pub(super) fn run(
         out.attempts.last_mut().unwrap().reason =
             "all simplification candidates rejected; retained complete stage input".into();
     }
+    finish(&reference, m)?;
     Ok(out)
 }

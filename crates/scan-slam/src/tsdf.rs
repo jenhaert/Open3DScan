@@ -486,6 +486,14 @@ pub struct TsdfVolume {
     dirty_chunks: HashSet<[i32; 3]>,
 }
 
+// Surface Nets requires all eight samples of the cell containing the hit.
+// At fine spacing a stripe may have no adjacent sample to fill the far corner.
+// Cover only that cell in addition to the normal tangent disc, never extend the SDF band.
+#[inline]
+fn covers_hit_cell(vs: f64, x: f64, y: f64, z: f64) -> bool {
+    vs <= f64::from(0.2_f32) && [x, y, z].iter().all(|&d| d >= -vs && d < vs)
+}
+
 impl TsdfVolume {
     pub fn new(voxel_size_mm: f32) -> Self {
         let vs = voxel_size_mm.max(0.02);
@@ -706,7 +714,7 @@ impl TsdfVolume {
                             continue;
                         }
                         let d_perp2 = vx * vx + dyz2 - signed_d * signed_d;
-                        if d_perp2 > r_tan2 {
+                        if d_perp2 > r_tan2 && !covers_hit_cell(vs, vx, vy, vz) {
                             continue;
                         }
                         let key = [cx + dx, cy + dy, cz + dz];
@@ -863,7 +871,7 @@ impl TsdfVolume {
                             continue;
                         }
                         let d_perp2 = vx * vx + dyz2 - signed_d * signed_d;
-                        if d_perp2 > r_tan2 {
+                        if d_perp2 > r_tan2 && !covers_hit_cell(vs, vx, vy, vz) {
                             continue;
                         }
                         let key = [cx + dx, cy + dy, cz + dz];
@@ -2525,6 +2533,20 @@ mod tests {
         ));
         assert_eq!(volume.voxel_count(), before_count);
         assert_eq!(volume.frame_counter, before_frame);
+    }
+
+    #[test]
+    fn fine_grid_does_not_drop_hits_near_voxel_centers() {
+        for mm in [0.02_f32, 0.05, 0.1, 0.2] {
+            for offset in [-0.51, -0.49, 0.0, 0.49, 0.51] {
+                let mut vol = TsdfVolume::new(mm);
+                let x = offset * f64::from(mm);
+                vol.integrate_points_world(&[[x, x, 0.]], &[[0., 0., 1.]], None, None, 2.).unwrap();
+                let mesh = vol.extract_mesh(1.);
+                assert!(!mesh.vertices.is_empty(), "mm={mm} offset={offset}");
+                assert!(mesh.vertices.iter().all(|v| v[2].abs() < 1e-6));
+            }
+        }
     }
 
     #[test]

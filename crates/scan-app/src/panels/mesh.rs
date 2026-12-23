@@ -20,6 +20,8 @@ use scan_api::{
 
 use super::PanelCtx;
 pub(crate) mod variants;
+mod precision;
+mod features;
 use crate::theme::{
     ACCENT_CYAN, BORDER_SUBTLE, STATUS_GREEN, STATUS_RED, STATUS_YELLOW, TEXT_MUTED, TEXT_SECONDARY,
 };
@@ -51,7 +53,20 @@ enum ResolutionModeTag {
     Adaptive,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum GapMode { Profile, Off, Small }
+
+fn reconstruction(command: MeshCmd, limit: Option<f32>) -> UiCommand {
+    UiCommand::Mesh(match limit {
+        Some(max_perimeter_mm) => MeshCmd::WithHoleLimit { max_perimeter_mm, command: Box::new(command) },
+        None => command,
+    })
+}
+
 pub struct MeshPanel {
+    gap_mode: GapMode,
+    gap_mm: f32,
+    precision: precision::Editor,
     #[cfg(feature = "experimental-t14")]
     measured_dialog: super::file_dialog::AsyncFileDialog<(u64, ResolutionMode)>,
     variants: variants::SavedVariants,
@@ -85,6 +100,9 @@ impl Default for MeshPanel {
             #[cfg(feature = "experimental-t14")]
             measured_dialog: Default::default(),
             variants: variants::SavedVariants::default(),
+            precision: Default::default(),
+            gap_mode: GapMode::Profile,
+            gap_mm: 6.,
             analysis_reference: None,
             reference_epoch: None,
             goals: MeshGoals::default(),
@@ -112,7 +130,7 @@ fn voxel_size_input(ui: &mut egui::Ui, label: &str, value: &mut f32) -> bool {
         ui.label(label);
         ui.spacing_mut().slider_width = 100.0;
         ui.add(egui::Slider::new(value, MIN_VOXEL_MM..=MAX_VOXEL_MM)
-            .suffix(" mm").fixed_decimals(3)).changed()
+            .custom_parser(super::scan::parse_mm).suffix(" mm").fixed_decimals(3)).changed()
     }).inner
 }
 
@@ -217,7 +235,121 @@ fn source_cloud(snap: &scan_api::AppStateSnapshot) -> Option<&scan_api::SceneNod
     })
 }
 
+fn editable_mesh(snap: &scan_api::AppStateSnapshot) -> Option<&scan_api::SceneNode> {
+    snap.active_node
+        .and_then(|id| snap.scene.iter().find(|n| n.id == id && n.kind == SceneNodeKind::Mesh))
+        .filter(|mesh| !snap.archived_variants.iter().any(|v| v.result_node == mesh.id))
+        .filter(|mesh| !snap.precision_history.iter().any(|v| v.result == Some(mesh.id)))
+        .filter(|mesh| !snap.feature_meshes.iter().any(|v| v.result == mesh.id))
+}
+
 impl MeshPanel {
+    pub(super) fn smooth_action(
+        &self,
+        ui: &mut egui::Ui,
+        snap: &scan_api::AppStateSnapshot,
+        commands: &mut Vec<UiCommand>,
+        label: &str,
+    ) {
+        let target = super::edit::action_target(snap, SceneNodeKind::Mesh).and_then(|node| {
+            if self.smooth_iterations == 0 {
+                Err("Glättung aus – unter Netz eine Stärke wählen.".into())
+            } else {
+                Ok(node)
+            }
+        });
+        let settings = format!("Taubin · {} Durchläufe · λ {:.2}", self.smooth_iterations, self.smooth_lambda);
+        if let Some(target) = super::edit::action_button(ui, label, target, settings) {
+            commands.push(UiCommand::Mesh(MeshCmd::SmoothMesh {
+                target,
+                iterations: self.smooth_iterations,
+                lambda: self.smooth_lambda,
+            }));
+        }
+    }
+
+    fn gap_limit(&self) -> Option<f32> {
+        match self.gap_mode {
+            GapMode::Profile => None,
+            GapMode::Off => Some(0.),
+            GapMode::Small => Some(self.gap_mm),
+        }
+    }
+
+    fn goal_mesh_command(&self, source: scan_api::SceneNodeId) -> UiCommand {
+        reconstruction(MeshCmd::GoalMesh {
+            source,
+            goals: self.goals,
+            topology: Some(self.topology),
+            method: Some(self.method),
+        },self.gap_limit())
+    }
+
+    fn fill_holes_command(&self, target: scan_api::SceneNodeId) -> UiCommand {
+        UiCommand::Mesh(MeshCmd::FillHoles {
+            target,
+            params: HoleFillParams {
+                max_perimeter_mm: self.max_hole_perimeter_mm,
+                curvature_continuous: self.curvature_continuous,
+            },
+        })
+    }
+
+    pub(crate) fn ui_ribbon(
+        &self,
+        ui: &mut egui::Ui,
+        snap: &scan_api::AppStateSnapshot,
+        mesh: Option<&scan_api::MeshBuffer>,
+        hole_tool: &mut crate::hole_tool::HoleTool,
+        commands: &mut Vec<UiCommand>,
+    ) {
+        let ready = snap.active_job.is_none()
+            && snap.device.session_state != scan_api::ScanSessionState::Scanning;
+        let source = source_cloud(snap);
+        let target = crate::hole_tool::HoleTool::target(snap);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("NETZWERKZEUGE").strong().color(ACCENT_CYAN));
+            ui.separator();
+            if ui
+                .add_enabled(
+                    ready && source.is_some() && !self.precision.open,
+                    egui::Button::new(RichText::new("Vernetzen").strong()),
+                )
+                .on_disabled_hover_text("Eine Quell-Punktwolke wählen und laufende Verarbeitung abwarten.")
+                .clicked()
+                && let Some(source) = source
+            {
+                commands.push(self.goal_mesh_command(source.id));
+            }
+            if ui
+                .add_enabled(
+                    ready && target.is_some(),
+                    egui::Button::new("Löcher automatisch schließen"),
+                )
+                .on_hover_text("Verwendet Lochumfang und Füllmethode aus „Netz reparieren“.")
+                .on_disabled_hover_text("Ein bearbeitbares, ungesperrtes Netz wählen und laufende Verarbeitung abwarten.")
+                .clicked()
+                && let Some(target) = target
+            {
+                commands.push(self.fill_holes_command(target.id));
+            }
+            if ui.add_enabled(mesh.is_some() || hole_tool.active,
+                egui::Button::new("Löcher füllen").selected(hole_tool.active))
+                .on_hover_text("Lochrand im 3D-View auswählen, Vorschau prüfen und einzeln füllen.")
+                .on_disabled_hover_text("Ein sichtbares, bearbeitbares Netz auswählen.")
+                .clicked()
+            {
+                if hole_tool.active { hole_tool.close(); } else { hole_tool.active = true; }
+                ui.ctx().request_repaint();
+            }
+            ui.separator();
+            ui.label(RichText::new("Geplant").small().color(TEXT_MUTED));
+            ui.add_enabled(false, egui::Button::new("Pinsel glätten"))
+                .on_disabled_hover_text("Punktuell über die Oberfläche malen; noch nicht verfügbar.");
+        });
+        hole_tool.controls(ui, mesh, commands);
+    }
+
     /// Called after every application snapshot, including while this panel is hidden.
     pub fn sync_snapshot(&mut self, snap: &scan_api::AppStateSnapshot) {
         self.variants.sync_snapshot(snap);
@@ -254,13 +386,18 @@ impl MeshPanel {
                 project_epoch: result.payload.0, mode: result.payload.1,
             }));
         }
-        self.variants.ui(ui, ctx.snap, ctx.commands);
         if let Some(job) = &ctx.snap.active_job {
             ui.label(&job.label);
             ui.disable();
         }
         card(ui, |ui| {
-            section_title(ui, "Voxelauflösung");
+            section_title(ui, "Voxelauflösung · Mesh");
+            ui.small("Raster für die Neufusion im Expertenmodus. Kein maximaler Punktabstand. Das Zielprofil nutzt bei vorhandener TSDF-Quelle deren Raster.");
+            let dev = &ctx.snap.device;
+            ui.small(match dev.live_resolution {
+                ResolutionMode::Fixed { voxel_mm } => format!("Live Fusion: Fix {voxel_mm:.3} mm"),
+                ResolutionMode::Adaptive { min_mm, max_mm } => format!("Live Fusion: {min_mm:.3}–{max_mm:.3} mm"),
+            });
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Auflösung").size(10.5).color(TEXT_MUTED));
                 let mode_tag = match self.resolution_mode {
@@ -311,7 +448,12 @@ impl MeshPanel {
                                 mode: self.resolution_mode,
                             }));
                     }
-                    let norm = normalize_voxel_mm(voxel_mm);
+                    let unlocked = matches!(dev.session_state, scan_api::ScanSessionState::Ready | scan_api::ScanSessionState::Disconnected);
+                    if ui.add_enabled(unlocked && dev.live_resolution != self.resolution_mode,
+                        egui::Button::new("Für nächsten Live-Scan übernehmen")).clicked() {
+                        super::scan::set_fixed_live(requested, ctx.commands);
+                    }
+                    let norm = normalize_voxel_mm(requested);
                     if norm.clamped {
                         ui.label(
                             RichText::new(format!(
@@ -400,25 +542,51 @@ impl MeshPanel {
         ui.add_space(8.0);
         super::cloud_selector(ui, ctx, "mesh_source_cloud");
         let active_cloud = source_cloud(ctx.snap);
+        let retained_pitch = active_cloud.and_then(|c| ctx.snap.timelines.iter()
+            .find(|t| t.node == c.id).map(|t| t.voxel_mm));
         if active_cloud.is_none() {
             ui.label("Bitte die Quell-Punktwolke ausdrücklich wählen. Die Quelle eines ausgewählten Meshes wird nicht geraten.");
         }
 
-        let active_mesh = ctx
-            .snap
-            .active_node
-            .and_then(|id| {
-                ctx.snap
-                    .scene
-                    .iter()
-                    .find(|n| n.id == id && n.kind == SceneNodeKind::Mesh)
-            })
-            .filter(|mesh| !ctx.snap.archived_variants.iter().any(|v| v.result_node == mesh.id));
-        if ctx.snap.active_node.is_some_and(|id| ctx.snap.archived_variants.iter().any(|v| v.result_node == id)) {
-            ui.label("Archiviertes Ergebnis: In-place-Änderungen und Neuanalyse gesperrt. Quell-Punktwolke ausdrücklich wählen und mit geändertem Entwurf eine neue Variante rekonstruieren; kein Kopierbefehl verfügbar.");
+        let active_mesh = editable_mesh(ctx.snap);
+        if let Some(node) = ctx.snap.scene.iter().find(|n| Some(n.id) == ctx.snap.active_node && n.kind == SceneNodeKind::Mesh) {
+            card(ui, |ui| {
+                section_title(ui, "Löcher schließen");
+                if active_mesh.is_none() {
+                    ui.label("Geschütztes Netz: zuerst eine Reparaturkopie erstellen. Das Original bleibt erhalten.");
+                } else {
+                    ui.small("Manuell: oben „Löcher füllen“ wählen, blauen Rand anklicken und gelbe Vorschau übernehmen. Automatisch: Umfang unter „Netz reparieren“ einstellen.");
+                }
+                let ready = node.visible && !node.locked && ctx.snap.active_job.is_none()
+                    && !matches!(ctx.snap.device.session_state, scan_api::ScanSessionState::Scanning | scan_api::ScanSessionState::Paused);
+                if secondary_button(ui,"Reparaturkopie erstellen",ready).clicked() {
+                    ctx.interaction.hole_tool.close();
+                    ctx.commands.push(UiCommand::Mesh(MeshCmd::RepairCopy { target: node.id, project_epoch: ctx.snap.project_epoch }));
+                }
+            });
         }
 
         target_badge(ui, "Source Scan", active_cloud.map(|n| n.name.as_str()));
+        if active_cloud.is_some() {
+            card(ui, |ui| {
+                section_title(ui,"Lochfüllung beim Vernetzen");
+                ui.horizontal_wrapped(|ui| {
+                    ui.selectable_value(&mut self.gap_mode, GapMode::Profile,"Profil");
+                    ui.selectable_value(&mut self.gap_mode, GapMode::Off,"Aus");
+                    ui.selectable_value(&mut self.gap_mode, GapMode::Small,"Kleine Löcher");
+                });
+                match self.gap_mode {
+                    GapMode::Small => {
+                        ui.add(egui::Slider::new(&mut self.gap_mm,0.5..=50.).logarithmic(true).suffix(" mm").text("Max. Umfang"));
+                        ui.small("Nur geschlossene Ränder. Ergänzte Flächen sind geschätzt. Kleine echte Öffnungen prüfen!");
+                    }
+                    GapMode::Profile => { ui.small("Zielprofil bzw. Einzelwandprofil verwenden. Bei Feature-Netzen bleibt die Lochfüllung aus."); }
+                    GapMode::Off => { ui.small("Keine zusätzlichen Füllflächen erzeugen."); }
+                }
+            });
+        }
+        let limit = self.gap_limit();
+        card(ui, |ui| self.precision.ui(ui, ctx, limit));
         ui.add_space(8.0);
 
         // ---------------------------------------------------------------
@@ -470,10 +638,13 @@ impl MeshPanel {
 
             // Derived recipe readout.
             ui.add_space(4.0);
-            let voxel_hint = match self.resolution_mode {
+            if let Some(mm) = retained_pitch {
+                ui.small(format!("Zielprofil · gespeichertes Scanraster: {mm:.3} mm"));
+            }
+            let voxel_hint = retained_pitch.unwrap_or(match self.resolution_mode {
                 ResolutionMode::Fixed {voxel_mm} => voxel_mm,
                 ResolutionMode::Adaptive {min_mm, ..} => min_mm,
-            };
+            });
             let recipe = scan_api::derive_mesh_recipe(&self.goals, voxel_hint);
             let mono = |s: String| RichText::new(s).monospace().size(10.2).color(TEXT_MUTED);
             ui.label(mono(format!(
@@ -491,27 +662,179 @@ impl MeshPanel {
                 "Grat σ {:.1} · Pull ≤ {:.2} mm · Loch ≤ {:.0} mm · Vereinf. {:.0}%",
                 recipe.spike_sigma,
                 recipe.spike_max_pull_mm,
-                recipe.hole_fill_max_perimeter_mm,
+                limit.unwrap_or(recipe.hole_fill_max_perimeter_mm),
                 (1.0 - recipe.decimate_keep_ratio) * 100.0
             )));
 
             ui.add_space(5.0);
-            if primary_button(ui, "Rekonstruieren (zielgerichtet)", active_cloud.is_some())
+            if primary_button(ui, "Rekonstruieren (zielgerichtet)", active_cloud.is_some() && !self.precision.open)
                 .clicked()
                 && let Some(source) = active_cloud
             {
-                ctx.commands.push(UiCommand::Mesh(MeshCmd::GoalMesh {
-                    source: source.id,
-                    goals: self.goals,
-                    topology: Some(self.topology),
-                    method: Some(self.method),
-                }));
+                ctx.commands.push(self.goal_mesh_command(source.id));
             }
         });
 
 
         ui.add_space(8.0);
 
+        // Card: Repair & Smooth
+        card(ui, |ui| {
+            section_title(ui, "Netz reparieren");
+            ui.add_space(3.0);
+            labeled_slider(
+                ui,
+                "Max. Lochumfang",
+                &mut self.max_hole_perimeter_mm,
+                2.0..=200.0,
+                |v| format!("{v:.0} mm"),
+            );
+            ui.checkbox(&mut self.curvature_continuous, "Krümmungsstetig schließen");
+            ui.add_space(3.0);
+            let repair_target = crate::hole_tool::HoleTool::target(ctx.snap);
+            if secondary_button(ui, "Löcher schließen", repair_target.is_some()).clicked()
+                && let Some(m) = repair_target
+            {
+                ctx.commands.push(self.fill_holes_command(m.id));
+            }
+
+            ui.add_space(8.0);
+            section_title(ui, "Ganzes Netz glätten (Taubin)");
+            ui.add_space(2.0);
+            let presets = [
+                (SmoothPreset::None, "Off"),
+                (SmoothPreset::Low, "Low"),
+                (SmoothPreset::Medium, "Med"),
+                (SmoothPreset::High, "High"),
+                (SmoothPreset::Custom, "Custom"),
+            ];
+            if let Some(p) = segmented_pills(ui, self.smooth_preset, &presets) {
+                self.smooth_preset = p;
+                match p {
+                    SmoothPreset::None => self.smooth_iterations = 0,
+                    SmoothPreset::Low => {
+                        self.smooth_iterations = 2;
+                        self.smooth_lambda = 0.35;
+                    }
+                    SmoothPreset::Medium => {
+                        self.smooth_iterations = 5;
+                        self.smooth_lambda = 0.50;
+                    }
+                    SmoothPreset::High => {
+                        self.smooth_iterations = 12;
+                        self.smooth_lambda = 0.60;
+                    }
+                    SmoothPreset::Custom => {}
+                }
+            }
+            if self.smooth_preset == SmoothPreset::Custom {
+                labeled_slider(
+                    ui,
+                    "Iterations",
+                    &mut self.smooth_iterations,
+                    1..=30,
+                    |v| format!("{v}"),
+                );
+                labeled_slider(ui, "Lambda", &mut self.smooth_lambda, 0.1..=0.8, |v| {
+                    format!("{v:.2}")
+                });
+            }
+            ui.add_space(4.0);
+            self.smooth_action(ui, ctx.snap, ctx.commands, "Netz glätten");
+        });
+
+        ui.add_space(8.0);
+
+        // ---------------------------------------------------------------
+        // Expert mode: previous technical controls, unchanged.
+        // ---------------------------------------------------------------
+        collapsible_card(
+            ui,
+            "mesh_expert",
+            "Expertenmodus — technische Einstellungen",
+            false,
+            |ui| {
+                // Card: Surface Reconstruction
+                card(ui, |ui| {
+                    section_title(ui, "Surface Reconstruction (Wolke → TSDF)");
+                    ui.add_space(3.0);
+                    ui.label(
+                        RichText::new(
+                            "Neue Fusion der Punktwolke mit der oben gewählten festen Voxelgröße. Das ursprüngliche Scanraster bleibt erhalten.",
+                        )
+                        .size(10.0)
+                        .color(TEXT_MUTED),
+                    );
+                    ui.add_space(4.0);
+                    labeled_slider(ui, "Octree Depth", &mut self.poisson_depth, 6..=11, |v| {
+                        format!("{v}")
+                    });
+                    ui.checkbox(&mut self.watertight, "Watertight Surface");
+                    ui.add_space(5.0);
+                    if primary_button(ui, "Fuse & Generate Mesh", active_cloud.is_some() && !self.precision.open).clicked()
+                        && let Some(source) = active_cloud
+                    {
+                        ctx.commands.push(UiCommand::Mesh(MeshCmd::FuseAndMesh {
+                            source: source.id,
+                            params: MeshParams {
+                                resolution: self.resolution_mode,
+                                watertight: self.watertight,
+                                poisson_depth: self.poisson_depth,
+                            },
+                        }));
+                    }
+                });
+
+                ui.add_space(8.0);
+
+                // Card: QEM Decimation
+                card(ui, |ui| {
+                    section_title(ui, "Decimation (QEM)");
+                    ui.add_space(3.0);
+                    labeled_slider(
+                        ui,
+                        "Keep Ratio",
+                        &mut self.decimate_keep_ratio,
+                        0.01..=1.0,
+                        |v| format!("{:.0}%", v * 100.0),
+                    );
+                    if let Some(m) = active_mesh {
+                        let est =
+                            ((m.triangle_count as f32) * self.decimate_keep_ratio).round() as usize;
+                        ui.label(
+                            RichText::new(format!(
+                                "Target ~{} tris (current {})",
+                                format_count(est),
+                                format_count(m.triangle_count)
+                            ))
+                            .monospace()
+                            .size(10.8)
+                            .color(TEXT_MUTED),
+                        );
+                    }
+                    ui.checkbox(&mut self.preserve_sharp_edges, "Preserve Sharp Edges");
+                    ui.add_space(3.0);
+                    if secondary_button(ui, "Decimate Mesh", active_mesh.is_some()).clicked()
+                        && let Some(m) = active_mesh
+                    {
+                        ctx.commands.push(UiCommand::Mesh(MeshCmd::DecimateMesh {
+                            target: m.id,
+                            params: DecimateParams {
+                                keep_ratio: self.decimate_keep_ratio,
+                                preserve_sharp_edges: self.preserve_sharp_edges,
+                            },
+                        }));
+                    }
+                });
+            },
+        );
+    }
+
+    pub fn ui_measurement(&mut self, ui: &mut egui::Ui, ctx: &mut PanelCtx<'_>) {
+        self.sync_snapshot(ctx.snap);
+        self.variants.ui(ui, ctx.snap, ctx.commands);
+        ui.add_space(8.0);
+        let active_mesh = editable_mesh(ctx.snap);
         // ---------------------------------------------------------------
         // Card 2: Deviation analysis (colored, vs. original TSDF surface).
         // ---------------------------------------------------------------
@@ -686,175 +1009,6 @@ impl MeshPanel {
         });
 
         ui.add_space(8.0);
-
-        // ---------------------------------------------------------------
-        // Expert mode: previous technical controls, unchanged.
-        // ---------------------------------------------------------------
-        collapsible_card(
-            ui,
-            "mesh_expert",
-            "Expertenmodus — technische Einstellungen",
-            false,
-            |ui| {
-                // Card: Surface Reconstruction
-                card(ui, |ui| {
-                    section_title(ui, "Surface Reconstruction (Wolke → TSDF)");
-                    ui.add_space(3.0);
-                    ui.label(
-                        RichText::new(
-                            "Auflösung kommt vom Zielprofil oben (shared Auflösungsdomain 0.02–2.00 mm)",
-                        )
-                        .size(10.0)
-                        .color(TEXT_MUTED),
-                    );
-                    ui.add_space(4.0);
-                    labeled_slider(ui, "Octree Depth", &mut self.poisson_depth, 6..=11, |v| {
-                        format!("{v}")
-                    });
-                    ui.checkbox(&mut self.watertight, "Watertight Surface");
-                    ui.add_space(5.0);
-                    if primary_button(ui, "Fuse & Generate Mesh", active_cloud.is_some()).clicked()
-                        && let Some(source) = active_cloud
-                    {
-                        ctx.commands.push(UiCommand::Mesh(MeshCmd::FuseAndMesh {
-                            source: source.id,
-                            params: MeshParams {
-                                resolution: self.resolution_mode,
-                                watertight: self.watertight,
-                                poisson_depth: self.poisson_depth,
-                            },
-                        }));
-                    }
-                });
-
-                ui.add_space(8.0);
-
-                // Card: Repair & Smooth
-                card(ui, |ui| {
-                    section_title(ui, "Repair & Smooth");
-                    ui.add_space(3.0);
-                    labeled_slider(
-                        ui,
-                        "Max Hole Perimeter",
-                        &mut self.max_hole_perimeter_mm,
-                        2.0..=200.0,
-                        |v| format!("{v:.0} mm"),
-                    );
-                    ui.checkbox(&mut self.curvature_continuous, "Curvature-Continuous Fill");
-                    ui.add_space(3.0);
-                    if secondary_button(ui, "Fill Holes", active_mesh.is_some()).clicked()
-                        && let Some(m) = active_mesh
-                    {
-                        ctx.commands.push(UiCommand::Mesh(MeshCmd::FillHoles {
-                            target: m.id,
-                            params: HoleFillParams {
-                                max_perimeter_mm: self.max_hole_perimeter_mm,
-                                curvature_continuous: self.curvature_continuous,
-                            },
-                        }));
-                    }
-
-                    ui.add_space(8.0);
-                    section_title(ui, "Taubin Smoothing");
-                    ui.add_space(2.0);
-                    let presets = [
-                        (SmoothPreset::None, "Off"),
-                        (SmoothPreset::Low, "Low"),
-                        (SmoothPreset::Medium, "Med"),
-                        (SmoothPreset::High, "High"),
-                        (SmoothPreset::Custom, "Custom"),
-                    ];
-                    if let Some(p) = segmented_pills(ui, self.smooth_preset, &presets) {
-                        self.smooth_preset = p;
-                        match p {
-                            SmoothPreset::None => self.smooth_iterations = 0,
-                            SmoothPreset::Low => {
-                                self.smooth_iterations = 2;
-                                self.smooth_lambda = 0.35;
-                            }
-                            SmoothPreset::Medium => {
-                                self.smooth_iterations = 5;
-                                self.smooth_lambda = 0.50;
-                            }
-                            SmoothPreset::High => {
-                                self.smooth_iterations = 12;
-                                self.smooth_lambda = 0.60;
-                            }
-                            SmoothPreset::Custom => {}
-                        }
-                    }
-                    if self.smooth_preset == SmoothPreset::Custom {
-                        labeled_slider(
-                            ui,
-                            "Iterations",
-                            &mut self.smooth_iterations,
-                            1..=30,
-                            |v| format!("{v}"),
-                        );
-                        labeled_slider(ui, "Lambda", &mut self.smooth_lambda, 0.1..=0.8, |v| {
-                            format!("{v:.2}")
-                        });
-                    }
-                    ui.add_space(4.0);
-                    if secondary_button(
-                        ui,
-                        "Apply Taubin Smooth",
-                        active_mesh.is_some() && self.smooth_iterations > 0,
-                    )
-                    .clicked()
-                        && let Some(m) = active_mesh
-                    {
-                        ctx.commands.push(UiCommand::Mesh(MeshCmd::SmoothMesh {
-                            target: m.id,
-                            iterations: self.smooth_iterations,
-                            lambda: self.smooth_lambda,
-                        }));
-                    }
-                });
-
-                ui.add_space(8.0);
-
-                // Card: QEM Decimation
-                card(ui, |ui| {
-                    section_title(ui, "Decimation (QEM)");
-                    ui.add_space(3.0);
-                    labeled_slider(
-                        ui,
-                        "Keep Ratio",
-                        &mut self.decimate_keep_ratio,
-                        0.01..=1.0,
-                        |v| format!("{:.0}%", v * 100.0),
-                    );
-                    if let Some(m) = active_mesh {
-                        let est =
-                            ((m.triangle_count as f32) * self.decimate_keep_ratio).round() as usize;
-                        ui.label(
-                            RichText::new(format!(
-                                "Target ~{} tris (current {})",
-                                format_count(est),
-                                format_count(m.triangle_count)
-                            ))
-                            .monospace()
-                            .size(10.8)
-                            .color(TEXT_MUTED),
-                        );
-                    }
-                    ui.checkbox(&mut self.preserve_sharp_edges, "Preserve Sharp Edges");
-                    ui.add_space(3.0);
-                    if secondary_button(ui, "Decimate Mesh", active_mesh.is_some()).clicked()
-                        && let Some(m) = active_mesh
-                    {
-                        ctx.commands.push(UiCommand::Mesh(MeshCmd::DecimateMesh {
-                            target: m.id,
-                            params: DecimateParams {
-                                keep_ratio: self.decimate_keep_ratio,
-                                preserve_sharp_edges: self.preserve_sharp_edges,
-                            },
-                        }));
-                    }
-                });
-            },
-        );
     }
 }
 
@@ -872,14 +1026,14 @@ mod target_tests {
         let mut output = egui::Context::default().run_ui(egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 2500.0))),
             ..Default::default()
-        }, |ui| panel.ui(ui, &mut PanelCtx {snap: &snap, commands: &mut commands, fit_node: &mut fit, selected_points: 0, interaction: &mut interaction}));
+        }, |ui| panel.ui_measurement(ui, &mut PanelCtx {snap: &snap, commands: &mut commands, fit_node: &mut fit, selected_points: 0, interaction: &mut interaction}));
         output.textures_delta.clear();
         let text = output.shapes.iter().filter_map(|s| match &s.shape {
             egui::epaint::Shape::Text(t) => Some(t.galley.text().to_string()), _ => None,
         }).collect::<Vec<_>>().join("\n");
         assert!(text.contains("Gespeicherte Varianten"), "{text}");
-        assert!(text.contains("A wählen"));
-        assert!(text.contains("B wählen"));
+        assert!(text.contains("noch keine Netzvarianten"));
+        assert!(!text.contains("A wählen"));
         assert!(commands.is_empty());
         assert!(fit.is_none());
     }

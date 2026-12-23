@@ -6,7 +6,8 @@
 
 mod versions;
 pub use versions::{
-    list_versions, save_version, select_version, selected_override, selected_version,
+    export_version, import_version, list_versions, save_version, select_version, selected_override,
+    selected_version,
 };
 
 use std::path::{Path, PathBuf};
@@ -380,6 +381,7 @@ mod tests {
         assert_eq!(selected_version(d, s).unwrap(), None);
         select_version(d, s, Some(&id)).unwrap();
         assert_eq!(std::fs::read(&first).unwrap(), bytes);
+        version_file_round_trip(d, s, &id, &id2, &second);
         ov.laser_planes.pop();
         assert!(save_version(s, &ov).is_err());
         std::fs::write(&second, "broken").unwrap();
@@ -389,6 +391,32 @@ mod tests {
         assert!(selected_version(d, s).is_err());
         select_version(d, s, None).unwrap();
         assert_eq!(selected_version(d, s).unwrap(), None);
+    }
+
+    fn version_file_round_trip(d: &str, s: &str, active_id: &str, id: &str, stored: &Path) {
+        let file = PathBuf::from(std::env::var_os("XDG_CONFIG_HOME").unwrap()).join("export.cal");
+        export_version(d, s, id, &file).unwrap();
+        let original = std::fs::read(&file).unwrap();
+        assert_eq!(original, std::fs::read(stored).unwrap());
+        assert!(export_version(d, s, active_id, &file).is_err());
+        assert_eq!(original, std::fs::read(&file).unwrap());
+        std::fs::remove_file(stored).unwrap();
+        assert!(import_version(d, "usb:1234:abcd:other", &file).is_err());
+        assert!(import_version("other", s, &file).is_err());
+        assert!(!stored.exists());
+        assert_eq!(import_version(d, s, &file).unwrap(), id);
+        assert_eq!(import_version(d, s, &file).unwrap(), id);
+        assert_eq!(original, std::fs::read(stored).unwrap());
+        assert_eq!(selected_version(d, s).unwrap().as_deref(), Some(active_id));
+        let modified = String::from_utf8(original.clone()).unwrap().replace("CBR1", "BAD1");
+        std::fs::write(&file, modified).unwrap();
+        assert!(import_version(d, s, &file).is_err());
+        let modified = String::from_utf8(original.clone())
+            .unwrap()
+            .replace("BCDH741002Y", "OTHER_BOARD");
+        std::fs::write(&file, modified).unwrap();
+        assert!(import_version(d, s, &file).is_err());
+        assert_eq!(original, std::fs::read(stored).unwrap());
     }
 
     fn sample() -> SavedCalibrationOverride {

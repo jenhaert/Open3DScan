@@ -69,6 +69,37 @@ fn aggressive_goal_order_must_not_cap_exterior_plane_with_giant_fans() {
 }
 
 #[test]
+#[ignore = "large retained archive regression; needs several GiB of RAM"]
+fn large_sparse_goal_mesh_archive_roundtrip() {
+    let mut store = SceneStore::new();
+    let mut state = AppStateSnapshot::default();
+    let source = plane(&mut store, &mut state);
+    // Sparse measurements allocate complete 8³ chunks. The old snapshot exceeded
+    // 512 MiB even with a small, well-supported mesh and a short source name.
+    let samples: Vec<_> = (0..30_000).map(|i| [
+        (i%200*8+100) as f32, (i/200*8+100) as f32, 100., 0.8,
+    ]).collect();
+    store.volumes[&source].lock().unwrap().integrate_samples(&samples);
+    let count = store.volumes[&source].lock().unwrap().voxel_count();
+    state.active_node = Some(source);
+    goal(&mut store, &mut state, source).unwrap();
+    let result = state.active_node.unwrap();
+    let detail = store.iterations[&result][0].detail.as_ref().unwrap();
+    eprintln!("archive bytes={} vertices={}",detail.frozen_sources.len(),store.meshes[&result].positions.len());
+    assert!(detail.frozen_sources.len() < 512*1024*1024);
+    let decoded = super::sources::decode_sources(&detail.frozen_sources).unwrap();
+    assert_eq!(decoded[0].volume.lock().unwrap().voxel_count(),count);
+    drop(decoded);
+    store.delete_node(source,&mut state,&mut Vec::new());
+    let path=std::env::temp_dir().join(format!("large-goal-{}.raptor-proj",std::process::id()));
+    assert!(!path.exists());
+    handle_project_cmd(&mut store,&mut state,&mut vec![],ProjectCmd::SaveProject(path.clone())).unwrap();
+    handle_project_cmd(&mut store,&mut state,&mut vec![],ProjectCmd::OpenProject(path.clone())).unwrap();
+    assert!(store.iterations[&result][0].detail.as_ref().unwrap().validate().is_ok());
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn lifecycle_creation_is_one_atomic_undo_and_frozen_redo() {
     let mut store = SceneStore::new();
     let mut state = AppStateSnapshot::default();
@@ -811,6 +842,36 @@ fn goal(
             method: None,
         },
     )
+}
+
+#[test]
+fn automatic_features_retained_source_and_undo() {
+    let mut store = SceneStore::new();
+    let mut state = AppStateSnapshot::default();
+    let source = plane(&mut store, &mut state);
+    let initial = sources::freeze_sources(&store.sources_for(source)).unwrap();
+    let mut events = Vec::new();
+    let project_epoch = state.project_epoch;
+    handle_mesh_cmd(&mut store, &mut state, &mut events, MeshCmd::DetectFeatures {source, project_epoch}).unwrap();
+    assert_eq!(state.feature_maps[0].regions.len(),1);
+    let recipe = scan_api::FeatureRecipe::new(&state.feature_maps[0]);
+    handle_mesh_cmd(&mut store, &mut state, &mut events, MeshCmd::WithHoleLimit {
+        max_perimeter_mm: 6., command: Box::new(MeshCmd::FeatureMesh {recipe, project_epoch})
+    }).unwrap();
+    assert_eq!(state.mesh_report.as_ref().unwrap().requested_recipe.unwrap().hole_fill_max_perimeter_mm,6.);
+    assert_eq!(state.mesh_report.as_ref().unwrap().effective_recipe.unwrap().hole_fill_max_perimeter_mm,6.);
+    assert!(state.mesh_report.as_ref().unwrap().used_retained_volume);
+    assert_eq!(initial,sources::freeze_sources(&store.sources_for(source)).unwrap());
+    assert!(store.undo(&mut state,&mut events));
+    assert!(state.feature_meshes.is_empty());
+    assert!(store.redo(&mut state,&mut events));
+    assert_eq!(state.feature_meshes[0].recipe,recipe);
+    let path = std::env::temp_dir().join(format!("retained-feature-{}.raptor-proj", std::process::id()));
+    handle_project_cmd(&mut store,&mut state,&mut events,ProjectCmd::SaveProject(path.clone())).unwrap();
+    handle_project_cmd(&mut store,&mut state,&mut events,ProjectCmd::OpenProject(path.clone())).unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(state.feature_meshes[0].recipe,recipe);
+    assert_eq!(state.archived_variants[0].result_node,state.feature_meshes[0].result);
 }
 
 #[test]

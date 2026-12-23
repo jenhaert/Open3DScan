@@ -64,6 +64,7 @@ fn portable_save_relocate_import_open_replays_original_capture() {
     .unwrap();
     let project_path = original.join("source.raptor-proj");
     let meta = ProjectCaptureMetadata {
+        cylinders: Vec::new(),
         dependencies: vec![
             ProjectDependency {
                 path: "take.raptor-raw".into(),
@@ -352,6 +353,7 @@ fn invalid_portable_dependencies_do_not_replace_scene_or_leave_import_directory(
         .enumerate()
     {
         let meta = ProjectCaptureMetadata {
+            cylinders: Vec::new(),
             dependencies: vec![ProjectDependency {
                 path: (*reference).into(),
                 kind: K::Derived,

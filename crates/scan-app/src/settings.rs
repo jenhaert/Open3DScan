@@ -1,3 +1,5 @@
+mod about;
+
 use crate::{
     panels::WorkflowStage,
     preferences::{Design, Language, Preferences},
@@ -12,6 +14,7 @@ pub struct Settings {
     pub launch_calibration: bool,
     library: crate::calibration_library::Library,
     scanners: crate::scanner_settings::ScannerEditor,
+    setup: crate::hardware::Wizard,
     startup: Preferences,
     draft: Preferences,
     pub open: bool,
@@ -62,11 +65,13 @@ impl Settings {
         let render=state.map(|s|s.adapter.get_info());
         let hardware=crate::performance_profile::Hardware::detect(render.as_ref());
         hardware.apply(p.performance);
+        scan_backend::set_classic_capture(p.classic_capture);
         let mut this = Self {
             saved: p.clone(),
             launch_calibration: false,
             library: Default::default(),
             scanners: Default::default(),
+            setup: Default::default(),
             startup: p.clone(),
             draft: p,
             open: false,
@@ -87,10 +92,17 @@ impl Settings {
         } else if std::env::args().any(|a| a == "--calibration-settings") {
             this.begin();
             this.page = Page::Calibration;
+        } else if std::env::args().any(|a| a == "--hardware-settings") {
+            this.begin();
+            this.page = Page::Hardware;
         } else if std::env::args().any(|a| a == "--scanner-settings") {
             this.begin_scanners();
         } else if std::env::args().any(|a| a == "--settings") {
             this.begin();
+        } else if !cfg!(test) && !std::env::args().any(|a| matches!(a.as_str(), "--mock" | "--smoke-frames"))
+            && this.setup.needs_setup() {
+            this.begin();
+            this.page = Page::Hardware;
         }
         this
     }
@@ -124,7 +136,7 @@ impl Settings {
         }
         let (a, b) = match s {
             Scan => ("Scan", "Live-Aufnahme"),
-            Edit => ("Bearbeiten", "Punktwolke bearbeiten"),
+            Edit => ("Bearbeiten", "Punktwolke & Netz"),
             Align => ("Ausrichten", "Scans ausrichten"),
             Mesh => ("Netz", "Vernetzung & Reparatur"),
             Texture => ("Textur", "UV & Textur"),
@@ -139,6 +151,7 @@ impl Settings {
         snap: &scan_api::AppStateSnapshot,
         commands: &mut Vec<scan_api::UiCommand>,
     ) {
+        self.setup.poll(ctx, snap, commands);
         if !self.open {
             return;
         }
@@ -147,6 +160,13 @@ impl Settings {
         if modal.inner || modal.should_close() {
             self.open = false;
         }
+        if !self.open || self.page != Page::Calibration {
+            self.library.cancel_transfer();
+        }
+    }
+
+    pub fn take_calibration_imported(&mut self) -> bool {
+        self.library.take_imported()
     }
     fn contents(
         &mut self,
@@ -186,9 +206,11 @@ impl Settings {
             Page::Hotkeys => "Hotkeys",
             Page::Calibration => t("Kalibrierung", "Calibration"),
             Page::Scanner => t("Scanner", "Scanners"),
+            Page::Hardware => "Hardware",
             Page::Performance => t("Leistung", "Performance"),
             Page::Gpu => t("Grafik & GPU", "Graphics & GPU"),
             Page::System => t("Systeminfo", "System info"),
+            Page::About => t("Über Open3DScan", "About Open3DScan"),
         };
         ui.allocate_ui_with_layout(vec2(w,h),egui::Layout::left_to_right(egui::Align::Min),|ui|{
             ui.set_max_height(h);
@@ -200,8 +222,12 @@ impl Settings {
                     let mut group=None;
                     for p in Page::ALL.into_iter().filter(|p|p.matches(&self.query)) {
                         if !self.page.matches(&self.query){self.page=p;}
-                        let key=matches!(p,Page::Scanner|Page::Calibration|Page::Performance|Page::Gpu|Page::System);
-                        if group!=Some(key){ui.add_space(12.);ui.small(if key{t("HARDWARE","HARDWARE")}else{t("OBERFLÄCHE","INTERFACE")});group=Some(key);}
+                        let key = match p {
+                            Page::Scanner|Page::Hardware|Page::Calibration|Page::Performance|Page::Gpu => "HARDWARE",
+                            Page::System|Page::About => "INFORMATION",
+                            _ => t("OBERFLÄCHE","INTERFACE"),
+                        };
+                        if group!=Some(key){ui.add_space(12.);ui.small(key);group=Some(key);}
                         let active=p==self.page;
                         if ui.add_sized([side-8.,29.],egui::Button::selectable(active,caption(p))).clicked(){self.page=p;}
                     }
@@ -230,8 +256,32 @@ impl Settings {
                     Page::Navigation=>crate::controls::navigation(ui,&mut self.draft.controls,de),
                     Page::Hotkeys=>crate::controls::hotkeys(ui,&mut self.draft.controls,de),
                     Page::Calibration=>{ if self.library.page(ui,snap,de,self.saved==self.draft && !self.scanners.dirty()){ self.launch_calibration=true;close=true;} },
-                    Page::Scanner=>self.scanners.show(ui,snap,commands,de),
-                    Page::Performance=>self.hardware.show(ui,&mut self.draft.performance,de),
+                    Page::Scanner=>{
+                        if ui.button(t("Scanner einrichten · USB, Video, HIDRAW", "Set up scanner · USB, video, HIDRAW")).clicked() {
+                            self.query.clear();
+                            self.page=Page::Hardware;
+                        }
+                        ui.separator();
+                        self.scanners.show(ui,snap,commands,de);
+                    },
+                    Page::Hardware=>self.setup.show(ui,snap,commands,de),
+                    Page::Performance=>{
+                        ui.strong(t("Aufnahme ab nächster Sitzung", "Capture from next session"));
+                        ui.horizontal_wrapped(|ui| {
+                            ui.selectable_value(&mut self.draft.classic_capture, true, t("Klassisch", "Classic"));
+                            ui.selectable_value(&mut self.draft.classic_capture, false, "High-End");
+                        });
+                        if self.draft.classic_capture {
+                            ui.small(t("Live-Punktwolke ohne automatisches Archiv. Ohne manuelle RAW-Aufnahme ist keine Neuberechnung aus Einzelbildern möglich.",
+                                "Live point cloud without automatic archiving. Record RAW manually to enable reprocessing from individual frames."));
+                        } else {
+                            ui.small(t("Archiviert RAW und berechnete Frames schon in Bereitschaft. Benötigt schnellen Speicher und viel Platz.",
+                                "Archives RAW and derived frames from standby. Requires fast storage and ample disk space."));
+                        }
+                        ui.separator();
+                        ui.strong(t("Vorschauleistung", "Preview performance"));
+                        self.hardware.show(ui,&mut self.draft.performance,de);
+                    },
                     Page::Gpu=>{
                         let r=self.render.as_ref();
                         adapter(ui,"render",t("3D-Ansicht","3D viewport"),&mut self.draft.render,&self.devices,false,de);
@@ -245,6 +295,7 @@ impl Settings {
                         if self.draft.render!=self.startup.render || self.draft.compute!=self.startup.compute {ui.colored_label(STATUS_YELLOW,t("GPU-Wechsel nach Speichern und Neustart.","Save and restart to switch GPUs."));}else{ui.small(t("GPU-Änderungen erfordern einen Neustart.","GPU changes require a restart."));}
                         self.quick_test.show(ui,&self.devices,snap,&mut self.draft,de);
                     },
+                    Page::About=>about::show(ui,de),
                     Page::System=>{
                         ui.label(crate::launch::version());ui.separator();
                         ui.strong(t("Verfügbare Vulkan-Geräte","Available Vulkan devices"));
@@ -275,7 +326,10 @@ impl Settings {
                         self.draft.scale = defaults.scale;
                         self.draft.compact = defaults.compact;
                     }
-                    Page::Performance => self.draft.performance = defaults.performance,
+                    Page::Performance => {
+                        self.draft.performance = defaults.performance;
+                        self.draft.classic_capture = defaults.classic_capture;
+                    }
                     Page::Gpu => {
                         self.draft.render = defaults.render;
                         self.draft.compute = defaults.compute;
@@ -317,6 +371,7 @@ impl Settings {
                             self.saved = self.draft.clone();
                             apply(ctx, &self.saved);
                             self.hardware.apply(self.saved.performance);
+                            scan_backend::set_classic_capture(self.saved.classic_capture);
                             self.error = None;
                             close = ok;
                         }
@@ -383,7 +438,7 @@ mod layout_tests {
                 panel.page = page;
                 let mut bounds = egui::Rect::NOTHING;
                 for _ in 0..3 {
-                    let _ = ctx.run_ui(
+                    let mut output = ctx.run_ui(
                         egui::RawInput {
                             screen_rect: Some(egui::Rect::from_min_size(
                                 egui::Pos2::ZERO,
@@ -401,6 +456,7 @@ mod layout_tests {
                                 .rect;
                         },
                     );
+                    output.textures_delta.clear();
                 }
                 assert!(
                     bounds.height() <= h && bounds.width() <= w,

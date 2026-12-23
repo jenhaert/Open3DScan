@@ -1,7 +1,7 @@
 //! Hybrid Neutral Dark Studio shell for CrealityRaptorReverse:
 //! - Top header bar with brand emblem, icon workflow stepper, hardware pill, and panel toggles
 //! - Left sidebar cleanly split: anchored Scene Outliner (top) + scrollable Workflow Inspector (bottom)
-//! - Right collapsible Camera HUD panel (Live IR/RGB preview, Working Distance gauge, Live Telemetry)
+//! - Right sidebar: camera while scanning, otherwise geometry features only.
 //! - Full-bleed center Vulkan 3D viewport with unobscured tracking banner & bottom glass toolbar
 //! - Always-visible slim bottom Status Bar + collapsible Console drawer with log filtering
 
@@ -175,7 +175,7 @@ impl RaptorStudioApp {
     fn stage_enabled(stage: WorkflowStage, has_cloud: bool, has_mesh: bool, has_any: bool) -> bool {
         match stage {
             WorkflowStage::Scan => true,
-            WorkflowStage::Edit => has_cloud,
+            WorkflowStage::Edit => has_cloud || has_mesh,
             WorkflowStage::Mesh => has_cloud || has_mesh,
             WorkflowStage::Align => has_cloud || has_mesh,
             WorkflowStage::Texture => has_mesh,
@@ -186,7 +186,8 @@ impl RaptorStudioApp {
     fn stage_disabled_reason(stage: WorkflowStage) -> &'static str {
         match stage {
             WorkflowStage::Scan => "",
-            WorkflowStage::Edit | WorkflowStage::Align => {
+            WorkflowStage::Edit => "Eine Punktwolke oder ein Netz mit Geometrie laden.",
+            WorkflowStage::Align => {
                 "Requires at least one non-empty point cloud"
             }
             WorkflowStage::Texture => "Requires a generated mesh",
@@ -205,6 +206,9 @@ impl RaptorStudioApp {
             return;
         }
         self.stage = next;
+        self.interaction.hole_tool.close();
+        self.interaction.precision_overlay = None;
+        self.interaction.feature_overlay = None;
         self.interaction.single_pick_mode = SinglePickMode::None;
         self.interaction.preview_transform = None;
         self.interaction.force_grid = false;
@@ -415,7 +419,7 @@ impl eframe::App for RaptorStudioApp {
 
         self.backend.tick(dt);
         self.drain_events();
-        let snap = self.backend.snapshot();
+        let mut snap = self.backend.snapshot();
         self.mesh_panel.sync_snapshot(&snap);
         if self.wizard.open {
             // No competing capture shortcuts or device selectors in the main window.
@@ -588,12 +592,14 @@ impl eframe::App for RaptorStudioApp {
 
                         if icon_toggle_button(
                             ui,
-                            Icon::Camera,
-                            if narrow { "" } else { self.settings.tr("Kamera", "Camera HUD") },
+                            if self.stage == WorkflowStage::Scan { Icon::Camera } else { Icon::FolderOpen },
+                            if narrow { "" } else if self.stage == WorkflowStage::Scan {
+                                self.settings.tr("Kamera", "Camera HUD")
+                            } else { self.settings.tr("Projektbaum", "Features") },
                             self.show_camera_hud,
                             ACCENT_CYAN,
                         )
-                        .on_hover_text("Toggle Right Camera & Distance HUD Panel (H)")
+                        .on_hover_text(self.settings.tr("Rechte Seitenleiste (H)", "Right sidebar (H)"))
                         .clicked()
                         {
                             self.show_camera_hud = !self.show_camera_hud;
@@ -615,6 +621,32 @@ impl eframe::App for RaptorStudioApp {
                     });
                 });
             });
+
+        if self.stage == WorkflowStage::Edit {
+            egui::Panel::top("studio_edit_ribbon")
+                .default_size(68.0)
+                .frame(Frame::new().fill(PANEL_BG).inner_margin(Margin::symmetric(12, 6)))
+                .resizable(false)
+                .show(ui, |ui| {
+                    ui.push_id((snap.project_epoch, snap.active_node), |ui| {
+                        self.edit_panel.ui_ribbon(ui, &snap, &self.mesh_panel, &mut commands);
+                    });
+                });
+        }
+
+        if self.stage == WorkflowStage::Mesh {
+            let mesh = crate::hole_tool::HoleTool::target(&snap)
+                .and_then(|node| self.backend.mesh_buffer(node.id));
+            self.interaction.hole_tool.sync(ui.ctx(), &snap, mesh);
+            let ribbon_frame = Frame::new()
+                .fill(PANEL_BG)
+                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                .inner_margin(Margin::symmetric(12, 6));
+            egui::Panel::top("studio_mesh_ribbon")
+                .frame(ribbon_frame)
+                .resizable(false)
+                .show(ui, |ui| self.mesh_panel.ui_ribbon(ui, &snap, mesh, &mut self.interaction.hole_tool, &mut commands));
+        }
 
         // 2. Always-Visible Slim Bottom Status Strip
         let status_frame = Frame::new()
@@ -783,20 +815,25 @@ impl eframe::App for RaptorStudioApp {
                             WorkflowStage::Align => self.align_panel.ui(ui, &mut pctx),
                             WorkflowStage::Mesh => self.mesh_panel.ui(ui, &mut pctx),
                             WorkflowStage::Texture => self.texture_panel.ui(ui, &mut pctx),
-                            WorkflowStage::Metrology => self.metrology_panel.ui(ui, &mut pctx),
+                            WorkflowStage::Metrology => {
+                                self.metrology_panel.ui(ui, &mut pctx);
+                                ui.add_space(8.0);
+                                self.mesh_panel.ui_measurement(ui, &mut pctx);
+                            }
                             WorkflowStage::Export => self.export_panel.ui(ui, &mut pctx),
                         }
                         ui.add_space(8.0);
                     });
             });
 
-        // 5. Right Collapsible Camera HUD Panel (never overlaps the 3D viewport)
+        // 5. Acquisition and inspection have separate panel widths and scroll positions.
         if self.show_camera_hud {
+            let scanning = self.stage == WorkflowStage::Scan;
             let right_frame = Frame::new()
                 .fill(PANEL_BG)
                 .stroke(Stroke::new(1.0, BORDER_SUBTLE))
                 .inner_margin(Margin::symmetric(10, 10));
-            egui::Panel::right("studio_right_camera_hud")
+            egui::Panel::right(if scanning { "studio_right_camera_hud" } else { "studio_feature_tree" })
                 .frame(right_frame)
                 .resizable(true)
                 .default_size(296.0)
@@ -804,21 +841,21 @@ impl eframe::App for RaptorStudioApp {
                 .max_size(400.0)
                 .show(ui, |ui| {
                     egui::ScrollArea::vertical()
-                        .id_salt("right_hud_scroll")
+                        .id_salt(("right_hud_scroll", scanning))
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            self.camera_pip.ui(
-                                ui,
-                                self.backend.as_ref(),
-                                &snap.device,
-                                &snap.markers,
-                            );
+                            if scanning {
+                                self.camera_pip.ui(ui, self.backend.as_ref(), &snap.device, &snap.markers);
+                            } else {
+                                crate::panels::scene_tree::feature_tree(ui, &snap, &mut commands);
+                            }
                         });
                 });
         }
 
         // 6. Full-Bleed Center 3D Vulkan Viewport
         let show_selection_tools = self.stage != WorkflowStage::Scan;
+        if !show_selection_tools { self.scan_panel.preview_timeline(&mut snap); }
         egui::CentralPanel::default()
             .frame(Frame::NONE)
             .show(ui, |ui| {
@@ -839,6 +876,9 @@ impl eframe::App for RaptorStudioApp {
             self.settings.begin_scanners();
         }
         self.settings.show(ui.ctx(), &snap, &mut commands);
+        if self.settings.take_calibration_imported() {
+            self.scan_panel.calibrations.invalidate();
+        }
         if std::mem::take(&mut self.settings.launch_calibration) {
             self.wizard.begin(&snap);
             ui.ctx().request_repaint();

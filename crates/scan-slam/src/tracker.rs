@@ -1190,6 +1190,16 @@ impl GlobalMarkerMap {
         f.flush()
     }
 
+    /// Restore a fixed reference from metric point-cloud markers in optical axes.
+    pub fn insert_frozen(&mut self, position: [f64;3], normal: [f64;3], diameter: f64) {
+        self.markers_world.push(position);
+        self.normals_world.push(normal);
+        self.view_dirs_world.push(normal);
+        self.diameters_world.push(diameter);
+        self.obs_counts.push(u32::MAX);
+        self.trust.push(1.0);
+    }
+
     /// Load a saved Global Markers file; all loaded markers are frozen (`obs_count = u32::MAX`)
     /// so static setups lock immediately with zero drift.
     pub fn load_from_file(path: &std::path::Path) -> std::io::Result<Self> {
@@ -1205,18 +1215,13 @@ impl GlobalMarkerMap {
                 .filter_map(|t| t.parse::<f64>().ok())
                 .collect();
             if vals.len() >= 3 {
-                map.markers_world.push([vals[0], vals[1], vals[2]]);
                 let n = if vals.len() >= 6 {
                     normalize([vals[3], vals[4], vals[5]])
                 } else {
                     [0.0, 0.0, -1.0]
                 };
                 let d = vals.get(6).copied().filter(|v| *v > 0.5).unwrap_or(6.0);
-                map.normals_world.push(n);
-                map.view_dirs_world.push(n);
-                map.diameters_world.push(d);
-                map.obs_counts.push(u32::MAX);
-                map.trust.push(1.0);
+                map.insert_frozen([vals[0], vals[1], vals[2]], n, d);
             }
         }
         if map.is_empty() {

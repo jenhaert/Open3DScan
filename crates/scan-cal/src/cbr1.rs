@@ -2141,6 +2141,22 @@ mod tests {
     }
 
     #[test]
+    fn wizard_vertical_tilts_under_blue_light() {
+        let board = CalibrationBoard::from_qr_payload(REAL_USER_CBR1_QR).unwrap();
+        let cal = synthetic_raptor_calibration();
+        for pitch in [-16., 16.] {
+            let mut pose = euler_pose(pitch, -9., 0., [0.;3]);
+            let c = pose.transform_point([90.,75.,0.]);
+            pose.translation = [22.-c[0], -c[1], 285.-c[2]];
+            let (left,right) = render_synthetic_cbr1_stereo(&cal,&board,&pose,true);
+            let ev = evaluate_cbr1_stereo_frame(&left,&right,1920,1200,&cal,&board);
+            eprintln!("pitch={pitch} xy={:?} distance={} dots={} cmm={} reproj={}",ev.board_tilt_xy_deg, ev.board_distance_mm,ev.stereo_dots.len(),ev.cmm_rms_3d_mm,ev.stereo_reproj_rms_px);
+            assert!(ev.stereo_dots.len() >= 12 && ev.cmm_rms_3d_mm <= 0.14 && ev.stereo_reproj_rms_px <= 0.45);
+            assert!((ev.board_tilt_xy_deg[1]+pitch).abs() < 1.0);
+        }
+    }
+
+    #[test]
     fn detects_all_38_cmm_dots_and_recovers_pose_under_tilt_and_both_handedness() {
         let board = CalibrationBoard::from_qr_payload(REAL_USER_CBR1_QR).unwrap();
         let cal = synthetic_raptor_calibration();

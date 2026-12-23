@@ -2,11 +2,14 @@ pub mod app;
 pub mod icons;
 pub mod interaction;
 mod launch;
+mod single_instance;
+mod hole_tool;
 pub mod panels;
 mod preferences;
 mod controls;
 mod calibration_library;
 mod scanner_settings;
+mod hardware;
 mod quick_test;
 mod performance_profile;
 mod settings;
@@ -22,7 +25,15 @@ use scan_backend::{MockScannerBackend, WorkerBackend};
 use window_state::WindowState;
 
 fn main() -> eframe::Result {
+    // Refuse even a setuid launch before reading preferences, USB discovery or eframe.
+    if !hardware::normal_user(unsafe { libc::getuid() }, unsafe { libc::geteuid() }) {
+        eprintln!("Open3DScan darf nicht als root laufen. / Never run Open3DScan as root.");
+        std::process::exit(1);
+    }
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--hardware-check") {
+        std::process::exit(hardware::diagnose());
+    }
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("{}", launch::version());
         return Ok(());
@@ -39,6 +50,22 @@ fn main() -> eframe::Result {
         Err(message) => {
             eprintln!("{message}");
             std::process::exit(2);
+        }
+    };
+    // Keep the OS lock alive through run_native, before preferences or USB access.
+    let _instance_guard = match single_instance::InstanceGuard::acquire() {
+        Ok(Some(guard)) => guard,
+        Ok(None) => {
+            return startup_notice(
+                "Open3DScan läuft bereits",
+                "Es läuft bereits eine andere Instanz von Open3DScan.\n\nBitte verwende das bereits geöffnete Fenster. Diese zusätzliche Instanz wird beendet.".into(),
+            );
+        }
+        Err(error) => {
+            return startup_notice(
+                "Open3DScan konnte nicht gestartet werden",
+                format!("Die Instanzprüfung ist fehlgeschlagen:\n{error}\n\nZum Schutz vor gleichzeitigem Scannerzugriff wird der Start abgebrochen."),
+            );
         }
     };
     eprintln!("{}", launch::version());
@@ -104,7 +131,13 @@ fn main() -> eframe::Result {
     let saved_window = WindowState::load();
     let viewport = saved_window.apply_to_viewport(
         egui::ViewportBuilder::default()
-            .with_title("Open3DScan — Capture RC1 (T14 pausiert)")
+            .with_title(format!("Open3DScan {} — Capture RC1", launch::APP_VERSION))
+            .with_icon(
+                eframe::icon_data::from_png_bytes(include_bytes!(
+                    "../../../assets/branding/app-icon-256.png"
+                ))
+                .expect("bundled Open3DScan app icon must be valid PNG"),
+            )
             .with_min_inner_size([960.0, 620.0]),
     );
 
@@ -129,4 +162,35 @@ fn main() -> eframe::Result {
             )))
         }),
     )
+}
+
+fn startup_notice(title: &str, message: String) -> eframe::Result {
+    eprintln!("{title}: {message}");
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title(title)
+            .with_inner_size([500.0, 200.0])
+            .with_resizable(false),
+        ..Default::default()
+    };
+    eframe::run_native(
+        title,
+        options,
+        Box::new(move |_| Ok(Box::new(StartupNotice(message)))),
+    )
+}
+
+struct StartupNotice(String);
+
+impl eframe::App for StartupNotice {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        ui.add_space(12.0);
+        ui.label(&self.0);
+        ui.add_space(16.0);
+        if ui.button("OK – Schließen").clicked()
+            || ui.input(|input| input.key_pressed(egui::Key::Enter) || input.key_pressed(egui::Key::Escape))
+        {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
 }

@@ -17,6 +17,10 @@ if [ -n "$untracked" ]; then
 fi
 commit=$(git rev-parse HEAD)
 export OPEN3DSCAN_BUILD_ID="$commit"
+if [ -z "${OPEN3DSCAN_SETUP_PACKAGES:-}" ]; then
+    sh tools/udev/build-packages.sh
+    export OPEN3DSCAN_SETUP_PACKAGES="$root/target/setup-packages"
+fi
 cargo build --release --no-default-features -p scan-app -p scan-cli
 stage="$root/target/capture-rc/open3dscan-capture-rc1-linux-x86_64"
 if [ -e "$stage" ]; then

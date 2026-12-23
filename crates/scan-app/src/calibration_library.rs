@@ -1,5 +1,6 @@
 //! The inspection selection is intentionally independent of the live scan choice.
 mod stamp;
+use crate::panels::file_dialog::{AsyncFileDialog, DialogResult};
 use crate::theme::{STATUS_GREEN, STATUS_RED};
 use scan_api::{AppStateSnapshot, CaptureCmd, ScanMode, ScanSessionState, ScannerId, UiCommand};
 use scan_cal::cal_store::{self, SavedCalibrationOverride};
@@ -32,15 +33,79 @@ pub struct Library {
     active: Option<String>,
     inspect: Option<String>,
     error: Option<String>,
+    dialog: AsyncFileDialog<Transfer>,
+    transfer_status: Option<Result<String, String>>,
+    imported: bool,
 }
+
+struct Transfer {
+    driver: String,
+    scanner: ScannerId,
+    export_id: Option<String>,
+}
+
 impl Library {
     pub fn invalidate(&mut self) {
         *self = Self::default();
     }
+    pub fn cancel_transfer(&mut self) {
+        if self.dialog.is_open() {
+            self.dialog = AsyncFileDialog::default();
+        }
+    }
+    pub fn take_imported(&mut self) -> bool {
+        std::mem::take(&mut self.imported)
+    }
+
+    fn complete_transfer(
+        &mut self,
+        result: DialogResult<Transfer>,
+        s: &AppStateSnapshot,
+        de: bool,
+        clean: bool,
+    ) {
+        let Some(path) = result.path else { return };
+        let Transfer { driver, scanner, export_id } = result.payload;
+        if !clean || !can_open(s) || s.device.driver_id != driver
+            || s.device.active_scanner_id.as_ref() != Some(&scanner)
+        {
+            self.transfer_status = Some(Err(if de {
+                "Transfer abgebrochen: Der ausgewählte Scanner ist nicht mehr bereit."
+            } else {
+                "Transfer cancelled: The selected scanner is no longer ready."
+            }.into()));
+            return;
+        }
+        self.transfer_status = Some(if let Some(id) = export_id {
+            cal_store::export_version(&driver, &scanner.0, &id, &path).map(|()| {
+                format!("{}: {}", if de { "Exportiert" } else { "Exported" }, path.display())
+            })
+        } else {
+            cal_store::import_version(&driver, &scanner.0, &path).map(|id| {
+                self.key = None;
+                self.load(s);
+                self.inspect = Some(id);
+                self.imported = true;
+                if de {
+                    "Importiert. Die aktive Kalibrierung bleibt unverändert."
+                } else {
+                    "Imported. The active calibration is unchanged."
+                }.into()
+            })
+        });
+    }
+    fn clear_versions(&mut self) {
+        self.key = None;
+        self.versions.clear();
+        self.active = None;
+        self.inspect = None;
+        self.error = None;
+    }
+
     fn load(&mut self, s: &AppStateSnapshot) {
         let d = &s.device;
         if !unique(s) {
-            self.invalidate();
+            self.clear_versions();
             return;
         }
         let Some(id) = &d.active_scanner_id else {
@@ -53,7 +118,7 @@ impl Library {
         {
             return;
         }
-        self.invalidate();
+        self.clear_versions();
         self.key = Some((d.driver_id.clone(), id.clone()));
         if !id.0.starts_with("usb:") || (id.0.contains(":bus") && id.0.contains(":dev")) {
             return;
@@ -133,6 +198,9 @@ impl Library {
     pub fn page(&mut self, ui: &mut egui::Ui, s: &AppStateSnapshot, de: bool, clean: bool) -> bool {
         let t = |a: &'static str, b: &'static str| if de { a } else { b };
         let d = &s.device;
+        if let Some(result) = self.dialog.poll(ui.ctx()) {
+            self.complete_transfer(result, s, de, clean);
+        }
         self.load(s);
         let mut open = false;
         if self.key.is_some() {
@@ -151,12 +219,12 @@ impl Library {
         ui.horizontal_wrapped(|ui| {
             open = ui
                 .add_enabled(
-                    clean && can_open(s),
+                    clean && can_open(s) && !self.dialog.is_open(),
                     egui::Button::new(t("CBR1-Assistent öffnen …", "Open CBR1 wizard …")),
                 )
                 .clicked();
             if ui
-                .button(t("Versionen neu laden", "Reload versions"))
+                .add_enabled(!self.dialog.is_open(), egui::Button::new(t("Versionen neu laden", "Reload versions")))
                 .clicked()
             {
                 self.invalidate();
@@ -186,6 +254,42 @@ impl Library {
         );
         ui.separator();
         ui.strong(t("Lokale Versionen", "Local versions"));
+        let can_transfer = clean && can_open(s) && !self.dialog.is_open();
+        let selected = self.inspect.clone().filter(|id| self.versions.iter().any(|v| &v.0 == id));
+        ui.horizontal_wrapped(|ui| {
+            for (export, label) in [
+                (false, t("Kalibrierung importieren …", "Import calibration …")),
+                (true, t("Ausgewählte Version exportieren …", "Export selected version …")),
+            ] {
+                if ui.add_enabled(can_transfer && (!export || selected.is_some()), egui::Button::new(label)).clicked()
+                    && let Some(scanner) = &d.active_scanner_id
+                {
+                    self.transfer_status = None;
+                    let mut transfer = Transfer {
+                        driver: d.driver_id.clone(),
+                        scanner: scanner.clone(),
+                        export_id: None,
+                    };
+                    if let Some(id) = selected.as_ref().filter(|_| export) {
+                        let name = format!("cbr1-{id}.cal");
+                        transfer.export_id = Some(id.clone());
+                        self.dialog.pick_save(label, &name, "cal", "CBR1", transfer);
+                    } else {
+                        self.dialog.pick_open(label, "calibration.cal", "cal", "CBR1", transfer);
+                    }
+                }
+            }
+        });
+        ui.small(t(
+            "CBR1-Dateien (.cal) gelten nur für denselben Scanner. Import aktiviert nichts. Export überschreibt keine Dateien.",
+            "CBR1 files (.cal) are bound to the same scanner. Import does not activate. Export never overwrites files.",
+        ));
+        if let Some(status) = &self.transfer_status {
+            match status {
+                Ok(text) => { ui.colored_label(STATUS_GREEN, text); }
+                Err(text) => { ui.colored_label(STATUS_RED, text); }
+            }
+        }
         if let Some(e) = &self.error {
             ui.colored_label(STATUS_RED, e);
         } else if self.versions.is_empty() {
@@ -281,6 +385,30 @@ impl Library {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transfer_completion_rejects_stale_scanner_before_touching_file() {
+        let s = AppStateSnapshot::default();
+        let mut library = Library::default();
+        library.complete_transfer(
+            DialogResult {
+                path: Some("nonexistent.cal".into()),
+                payload: Transfer {
+                    driver: "creality-raptor".into(),
+                    scanner: ScannerId("usb:2bc5:06a8:sample".into()),
+                    export_id: None,
+                },
+            },
+            &s,
+            false,
+            true,
+        );
+        library.load(&s);
+        assert_eq!(library.transfer_status.as_ref().unwrap().as_ref().unwrap_err(),
+            "Transfer cancelled: The selected scanner is no longer ready.");
+        assert!(!library.take_imported());
+    }
+
     #[test]
     fn wizard_requires_one_unique_ready_real_raptor() {
         let mut s = AppStateSnapshot::default();

@@ -7,7 +7,11 @@ mod edit;
 mod goal_stress_tests;
 mod mesh;
 mod metrology;
+mod precision;
+mod features;
 mod project;
+#[cfg(test)]
+pub(crate) mod metrology_fit_tests;
 #[cfg(test)]
 pub(crate) mod source_workflow_tests;
 #[cfg(test)]
@@ -59,6 +63,17 @@ pub fn handle_edit_cmd(
     events: &mut Vec<BackendEvent>,
     cmd: EditCmd,
 ) -> Result<(), String> {
+    let protected = |id: &SceneNodeId| precision::protected(state, *id);
+    let blocked = match &cmd {
+        EditCmd::DeleteSelectedPoints => state.active_node.as_ref().is_some_and(protected),
+        EditCmd::AutoRemoveFloor { target, .. } | EditCmd::RemoveFloorPlane { target, .. }
+        | EditCmd::RemoveOutliers { target, .. } | EditCmd::RemoveIsolatedComponents { target, .. }
+        | EditCmd::RemoveLowQualityPoints { target, .. } | EditCmd::AlignToCoordSystem { target, .. }
+        | EditCmd::AlignPairByPoints { moving: target, .. } => protected(target),
+        EditCmd::AlignScans { sources, .. } => sources.iter().skip(1).any(protected),
+        _ => false,
+    };
+    if blocked { return Err(precision::LOCKED.into()); }
     let before = edit_undo_label(&cmd).map(|label| store.capture_snapshot(state, label));
     let events_before = events.len();
     let scene_len_before = state.scene.len();
@@ -90,6 +105,7 @@ pub fn handle_edit_cmd(
 
 #[derive(Clone)]
 pub(crate) struct SceneSnapshot {
+    timelines: HashMap<SceneNodeId, crate::timeline::Shared>,
     label: String,
     volumes: HashMap<SceneNodeId, Arc<std::sync::Mutex<scan_slam::TsdfVolume>>>,
     volume_poses: HashMap<SceneNodeId, Pose3>,
@@ -103,6 +119,9 @@ pub(crate) struct SceneSnapshot {
     iterations: HashMap<SceneNodeId, Vec<scan_io::project::ProjectIteration>>,
     mesh_report: Option<scan_api::MeshQualityReport>,
     mesh_report_node: Option<SceneNodeId>,
+    precision_history: Vec<scan_api::PrecisionRevision>,
+    feature_maps: Vec<Arc<scan_api::FeatureMap>>,
+    feature_meshes: Vec<scan_api::FeatureMesh>,
     selected_archived_variant: Option<scan_api::ArchivedVariantSelection>,
     selected_archive_detail: Option<scan_api::ArchivedVariantDetail>,
     archived_variants: Vec<scan_api::ArchivedVariantSummary>,
@@ -112,6 +131,7 @@ pub(crate) struct SceneSnapshot {
 /// Mutable scene store shared by both live and mock backends.
 #[derive(Default)]
 pub struct SceneStore {
+    pub(crate) timelines: HashMap<SceneNodeId, crate::timeline::Shared>,
     pub clouds: HashMap<SceneNodeId, Arc<PointCloudBuffer>>,
     pub meshes: HashMap<SceneNodeId, Arc<MeshBuffer>>,
     pub cross_sections: HashMap<SceneNodeId, Vec<[f64; 2]>>,
@@ -225,6 +245,10 @@ impl SceneStore {
         if !state.scene.iter().any(|n| n.id == id) {
             return;
         }
+        if precision::protected(state, id) {
+            events.push(BackendEvent::ToastWarning(precision::LOCKED.into()));
+            return;
+        }
         let before = self.capture_snapshot(state, "Delete Node");
         state.scene.retain(|n| n.id != id);
         self.clouds.remove(&id);
@@ -233,6 +257,7 @@ impl SceneStore {
         self.volumes.remove(&id);
         self.volume_poses.remove(&id);
         self.merged_sources.remove(&id);
+        self.timelines.remove(&id);
         // Result-owned rich archives are deleted with their geometry; legacy
         // source-owned scalar records remain readable when a source is removed.
         self.iterations.remove(&id);
@@ -276,6 +301,7 @@ impl SceneStore {
         label: impl Into<String>,
     ) -> SceneSnapshot {
         SceneSnapshot {
+            timelines: self.timelines.clone(),
             label: label.into(),
             volumes: self.volumes.clone(),
             volume_poses: self.volume_poses.clone(),
@@ -289,6 +315,9 @@ impl SceneStore {
             iterations: self.iterations.clone(),
             mesh_report: state.mesh_report.clone(),
             mesh_report_node: state.mesh_report_node,
+            precision_history: state.precision_history.clone(),
+            feature_maps: state.feature_maps.clone(),
+            feature_meshes: state.feature_meshes.clone(),
             selected_archived_variant: state.selected_archived_variant,
             selected_archive_detail: state.selected_archive_detail.clone(),
             archived_variants: state.archived_variants.clone(),
@@ -326,6 +355,7 @@ impl SceneStore {
         self.volumes = snap.volumes;
         self.volume_poses = snap.volume_poses;
         self.merged_sources = snap.merged_sources;
+        self.timelines = snap.timelines;
         self.meshes = snap.meshes;
         self.cross_sections = snap.cross_sections;
         state.scene = snap.scene;
@@ -334,6 +364,10 @@ impl SceneStore {
         self.iterations = snap.iterations;
         state.mesh_report = snap.mesh_report;
         state.mesh_report_node = snap.mesh_report_node;
+        state.precision_history = snap.precision_history;
+        state.feature_maps = snap.feature_maps;
+        state.feature_meshes = snap.feature_meshes;
+        state.precision_preview = None;
         state.selected_archived_variant = snap.selected_archived_variant;
         state.selected_archive_detail = snap.selected_archive_detail;
         state.archived_variants = snap.archived_variants;

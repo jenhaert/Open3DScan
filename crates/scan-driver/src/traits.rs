@@ -69,6 +69,7 @@ impl DiscoveredScanner {
 pub struct SessionConfig {
     pub scan_mode: ScanMode,
     pub tracking_mode: TrackingMode,
+    pub blue_marker_light: Option<bool>,
     pub exposure_us: u32,
     pub gain: u32,
     pub laser_power: u8,
@@ -83,6 +84,7 @@ impl Default for SessionConfig {
         Self {
             scan_mode: ScanMode::BlueLaser7Line,
             tracking_mode: TrackingMode::Marker,
+            blue_marker_light: None,
             exposure_us: 1200,
             gain: 1000,
             laser_power: 4,
@@ -146,6 +148,8 @@ pub type RecordSink = Box<dyn FnMut(CaptureRecord) -> io::Result<()> + Send>;
 pub struct SessionHealth {
     pub dropped_packets: u64,
     pub rejected_frames: u64,
+    /// Missing intervals between valid IR1 buffers, estimated from kernel timestamps.
+    pub ir1_missing_estimate: u64,
     pub decode_errors: u64,
     pub last_decode_error: Option<String>,
     /// Non-fatal raw recording failure (stops recording without aborting the live scan).

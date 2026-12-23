@@ -34,6 +34,49 @@ pub(crate) fn fixture() -> AppStateSnapshot {
     snap
 }
 
+#[test]
+fn automatic_features_require_review_before_creation() {
+    let mut snap = fixture();
+    snap.scene[0].kind = SceneNodeKind::PointCloud;
+    let source = snap.scene[0].id;
+    snap.active_node = Some(source);
+    let mut panel = MeshPanel::default();
+    let ctx = egui::Context::default();
+    click(&mut panel, &snap, &ctx, "Präzisionsmodus");
+    let cmd = click(&mut panel, &snap, &ctx, "Features automatisch erkennen");
+    assert!(matches!(cmd.as_slice(), [UiCommand::Mesh(MeshCmd::DetectFeatures { source: SceneNodeId(11), project_epoch: 7 })]));
+    snap.feature_maps.push(std::sync::Arc::new(FeatureMap { source, hash: [1;32], labels: vec![1;100].into(), regions: vec![FeatureRegion {
+        shape: FeatureShape::Plane {point:[0.;3], normal:[0.,0.,1.]}, count: 100, rms_mm: 0.003,
+    }] }));
+    assert!(frame(&mut panel, &snap, &ctx, vec![]).0.is_empty());
+    let cmd = click(&mut panel, &snap, &ctx, "Feature-Netz erstellen");
+    assert!(matches!(cmd.as_slice(), [UiCommand::Mesh(MeshCmd::FeatureMesh { recipe, project_epoch: 7 })] if recipe.source == source));
+    click(&mut panel,&snap,&ctx,"Kleine Löcher");
+    let cmd = click(&mut panel,&snap,&ctx,"Feature-Netz erstellen");
+    assert!(matches!(cmd.as_slice(),[UiCommand::Mesh(MeshCmd::WithHoleLimit { max_perimeter_mm: 6.0, command })] if matches!(**command, MeshCmd::FeatureMesh {..})));
+}
+
+#[test]
+fn repair_copy_available_on_archived_mesh() {
+    let mut snap = fixture();
+    snap.active_node = Some(SceneNodeId(11));
+    let cmd = click(&mut MeshPanel::default(),&snap,&egui::Context::default(),"Reparaturkopie erstellen");
+    assert!(matches!(cmd.as_slice(),[UiCommand::Mesh(MeshCmd::RepairCopy {target:SceneNodeId(11),project_epoch:7})]));
+}
+
+#[test]
+fn precision_panel_selects_wall_before_meshing() {
+    let mut snap = fixture();
+    snap.scene[0].kind = SceneNodeKind::PointCloud;
+    snap.active_node = Some(snap.scene[0].id);
+    let mut panel = MeshPanel::default();
+    let ctx = egui::Context::default();
+    assert!(click(&mut panel, &snap, &ctx, "Präzisionsmodus").is_empty());
+    let (_, labels) = frame(&mut panel, &snap, &ctx, vec![]);
+    assert!(labels.iter().any(|(s, _)| s == "Wand anklicken"));
+    assert!(click(&mut panel, &snap, &ctx, "Rekonstruieren (zielgerichtet)").is_empty());
+}
+
 pub(crate) fn configured_panel(snap: &AppStateSnapshot) -> MeshPanel {
     let mut panel = MeshPanel::default();
     panel.variants.slots = [Some(selection(snap, 0)), Some(selection(snap, 1))];
@@ -160,16 +203,15 @@ pub(crate) fn frame(
             ..Default::default()
         },
         |ui| {
-            panel.ui(
-                ui,
-                &mut PanelCtx {
-                    snap,
-                    commands: &mut commands,
-                    fit_node: &mut fit,
-                    selected_points: 0,
-                    interaction: &mut interaction,
-                },
-            );
+            let mut ctx = PanelCtx {
+                snap,
+                commands: &mut commands,
+                fit_node: &mut fit,
+                selected_points: 0,
+                interaction: &mut interaction,
+            };
+            panel.ui_measurement(ui, &mut ctx);
+            panel.ui(ui, &mut ctx);
         },
     );
     output.textures_delta.clear();
@@ -487,8 +529,8 @@ fn native_ordinary_actions_require_explicit_mesh_and_analysis_reference() {
     for id in [None, Some(SceneNodeId(1)), Some(SceneNodeId(11))] {
         snap.active_node = id;
         for action in [
-            "Fill Holes",
-            "Apply Taubin Smooth",
+            "Löcher schließen",
+            "Netz glätten",
             "Decimate Mesh",
             "Abweichung neu berechnen",
         ] {
@@ -500,14 +542,14 @@ fn native_ordinary_actions_require_explicit_mesh_and_analysis_reference() {
     }
     snap.active_node = Some(SceneNodeId(99));
     assert!(matches!(
-        click(&mut panel, &snap, &ctx, "Fill Holes").as_slice(),
+        click(&mut panel, &snap, &ctx, "Löcher schließen").as_slice(),
         [UiCommand::Mesh(MeshCmd::FillHoles {
             target: SceneNodeId(99),
             ..
         })]
     ));
     assert!(matches!(
-        click(&mut panel, &snap, &ctx, "Apply Taubin Smooth").as_slice(),
+        click(&mut panel, &snap, &ctx, "Netz glätten").as_slice(),
         [UiCommand::Mesh(MeshCmd::SmoothMesh {
             target: SceneNodeId(99),
             ..

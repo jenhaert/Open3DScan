@@ -17,10 +17,13 @@ pub fn select_backend(mock: bool, live: bool, smoke: bool) -> Result<BackendMode
     })
 }
 
+pub const APP_VERSION: &str = env!("ODS_VERSION");
+pub const REVISION: &str = env!("ODS_REVISION");
+
 pub fn version() -> String {
     format!(
-        "Open3DScan Capture RC1 | build {} | stable-uniform-cpu | {}",
-        option_env!("OPEN3DSCAN_BUILD_ID").unwrap_or("development"),
+        "Open3DScan Capture RC1 | {APP_VERSION} | build {} | stable-uniform-cpu | {}",
+        option_env!("OPEN3DSCAN_BUILD_ID").unwrap_or(REVISION),
         if cfg!(feature = "experimental-t14") {
             "T14 experimental offline"
         } else {
@@ -50,6 +53,8 @@ mod tests {
     #[test]
     fn release_identity_names_capture_scope_and_stable_fusion() {
         let identity = version();
+        assert!(identity.contains(concat!(env!("CARGO_PKG_VERSION"), "+build.")));
+        assert!(!identity.contains("build development"));
         assert!(identity.contains("Capture RC1"));
         assert!(identity.contains("stable-uniform-cpu"));
         assert_eq!(

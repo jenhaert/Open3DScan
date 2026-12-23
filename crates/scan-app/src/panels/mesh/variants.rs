@@ -89,6 +89,11 @@ impl SavedVariants {
         self.sync_snapshot(snap);
         super::card(ui, |ui| {
             ui.heading("Gespeicherte Varianten");
+            if snap.archived_variants.is_empty() {
+                ui.label("In diesem Projekt sind noch keine Netzvarianten gespeichert.");
+                return;
+            }
+            ui.label("Zwei Netze wählen und mit „A anzeigen“ oder „B anzeigen“ in derselben Ansicht wechseln.");
             let gate = snap.active_job.is_some()
                 || snap.device.session_state == ScanSessionState::Scanning
                 || snap.scanner_pose.is_some_and(|p| p.attach_viewport);
@@ -181,8 +186,8 @@ impl SavedVariants {
                 } else {
                     ui.label("Gleiche Input-SHA: identische archivierte Eingabe; keine Garantie für gemeinsame ausgewertete Abdeckung oder physische Genauigkeit.");
                 }
+                ui.label("Nur Sichtvergleich: keine gemeinsame Abdeckung berechnet, keine Mesh-zu-Mesh-Messung, keine automatische Wertung.");
             }
-            ui.label("Keine gemeinsame Coverage-Auswertung; keine Mesh-zu-Mesh-Distanz und keine RMS-Siegerwertung.");
             if let (Some(selection), Some(detail), Some(report)) = (
                 snap.selected_archived_variant,
                 snap.selected_archive_detail.as_ref(),
@@ -227,7 +232,7 @@ impl SavedVariants {
                 }
                 ui.label(egui::RichText::new(format!("{report:#?}")).monospace());
             } else {
-                ui.label("Kein passend gebundener historischer Bericht geladen. A/B ausdrücklich anzeigen; kein erster-Mesh-Fallback.");
+                ui.label("„A anzeigen“ oder „B anzeigen“ öffnet auch den gespeicherten Bericht.");
             }
         });
     }

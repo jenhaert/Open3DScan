@@ -11,6 +11,7 @@ members = [
     "crates/scan-backend",
     "crates/scan-cli",
     "crates/scan-app",
+    "crates/scan-setup",
 ]
 
 [workspace.package]

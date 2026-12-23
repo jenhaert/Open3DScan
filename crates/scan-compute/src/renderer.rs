@@ -86,10 +86,20 @@ struct MeshVertex {
 
 struct GpuPointCloud {
     revision: u64,
-    instance_buf: wgpu::Buffer,
-    capacity: usize,
-    count: u32,
+    chunks: Vec<PointChunk>,
+    count: usize,
     point_spacing_mm: f32,
+}
+
+struct PointChunk {
+    buffer: wgpu::Buffer,
+    count: u32,
+}
+
+// Stable boundaries let us reuse the unchanged prefix across grows and shrinks.
+// Cap staging and each allocation at 24 MiB even on large desktop adapters.
+fn point_chunk_len(max_bytes: u64) -> usize {
+    (max_bytes / std::mem::size_of::<PointInstance>() as u64).min(1 << 20) as usize
 }
 
 struct GpuMesh {
@@ -520,20 +530,59 @@ impl ViewportRenderer {
             return;
         }
         let instance_count = buf.positions.len();
-        let can_incremental = self.clouds.get(&id).is_some_and(|existing| {
-            instance_count <= existing.capacity
-                && existing.revision.wrapping_add(1) == buf.revision
-                && buf.unchanged_prefix_len <= existing.count as usize
+        let stride = std::mem::size_of::<PointInstance>();
+        let chunk_len = point_chunk_len(device.limits().max_buffer_size);
+        let cloud = self.clouds.entry(id).or_insert_with(|| GpuPointCloud {
+            revision: buf.revision,
+            chunks: Vec::new(),
+            count: 0,
+            point_spacing_mm: buf.point_spacing_mm,
         });
-        let start_idx = if can_incremental {
+        let prefix = if cloud.revision.wrapping_add(1) == buf.revision
+            && buf.unchanged_prefix_len <= cloud.count
+        {
             buf.unchanged_prefix_len.min(instance_count)
         } else {
             0
         };
+        cloud.chunks.truncate(instance_count.div_ceil(chunk_len));
+        for (index, points) in buf.positions.chunks(chunk_len).enumerate() {
+            let base = index * chunk_len;
+            let len = points.len();
+            let mut first = prefix.saturating_sub(base).min(len);
+            if cloud.chunks.get(index).is_none_or(|c| c.buffer.size() < (len * stride) as u64) {
+                let capacity = len.next_power_of_two().max(4096).min(chunk_len);
+                let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("raptor_pc_instances"),
+                    size: (capacity * stride) as u64,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let chunk = PointChunk { buffer, count: 0 };
+                if index == cloud.chunks.len() {
+                    cloud.chunks.push(chunk);
+                } else {
+                    cloud.chunks[index] = chunk;
+                }
+                first = 0; // A replacement buffer has no initialized prefix.
+            }
+            let chunk = &mut cloud.chunks[index];
+            chunk.count = len as u32;
+            if first == len {
+                continue;
+            }
+            Self::pack_points(&mut self.scratch_instances, buf, base + first..base + len);
+            queue.write_buffer(&chunk.buffer, (first * stride) as u64, bytemuck::cast_slice(&self.scratch_instances));
+        }
+        cloud.revision = buf.revision;
+        cloud.count = instance_count;
+        cloud.point_spacing_mm = buf.point_spacing_mm;
+    }
 
-        self.scratch_instances.clear();
-        self.scratch_instances.reserve(instance_count - start_idx);
-        for i in start_idx..instance_count {
+    fn pack_points(out: &mut Vec<PointInstance>, buf: &PointCloudBuffer, range: std::ops::Range<usize>) {
+        out.clear();
+        out.reserve(range.len());
+        for i in range {
             let pos = buf.positions[i];
             let normal = buf.normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]);
             let is_selected = buf.selected.get(i).copied().unwrap_or(false);
@@ -558,44 +607,13 @@ impl ViewportRenderer {
                 .as_ref()
                 .and_then(|q| q.get(i).copied())
                 .unwrap_or(0.5);
-            self.scratch_instances.push(PointInstance {
+            out.push(PointInstance {
                 position: pos,
                 normal_oct: encode_oct_normal(normal),
                 color_rgba8: u32::from_le_bytes(rgba),
                 dev_quality: pack_dev_quality(dev, quality),
             });
         }
-        let bytes = bytemuck::cast_slice(&self.scratch_instances);
-        if let Some(existing) = self.clouds.get_mut(&id)
-            && instance_count <= existing.capacity
-        {
-            if !bytes.is_empty() {
-                let byte_offset = (start_idx * std::mem::size_of::<PointInstance>()) as u64;
-                queue.write_buffer(&existing.instance_buf, byte_offset, bytes);
-            }
-            existing.revision = buf.revision;
-            existing.count = instance_count as u32;
-            existing.point_spacing_mm = buf.point_spacing_mm;
-            return;
-        }
-        let capacity = instance_count.next_power_of_two().max(4096);
-        let instance_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("raptor_pc_instances"),
-            size: (capacity * std::mem::size_of::<PointInstance>()) as u64,
-            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        queue.write_buffer(&instance_buf, 0, bytes);
-        self.clouds.insert(
-            id,
-            GpuPointCloud {
-                revision: buf.revision,
-                instance_buf,
-                capacity,
-                count: instance_count as u32,
-                point_spacing_mm: buf.point_spacing_mm,
-            },
-        );
     }
 
     /// Upload or update a triangle mesh GPU buffer when its `revision` changes.
@@ -891,8 +909,10 @@ impl ViewportRenderer {
                 } else if let Some(gpu_pc) = self.clouds.get(&item.id) {
                     pass.set_pipeline(&self.point_pipeline);
                     pass.set_bind_group(0, &self.uniform_bind_group, &[dyn_offset]);
-                    pass.set_vertex_buffer(0, gpu_pc.instance_buf.slice(..));
-                    pass.draw(0..6, 0..gpu_pc.count);
+                    for chunk in &gpu_pc.chunks {
+                        pass.set_vertex_buffer(0, chunk.buffer.slice(..));
+                        pass.draw(0..6, 0..chunk.count);
+                    }
                 }
             }
 
@@ -1060,6 +1080,38 @@ fn build_grid_and_axes(extent_mm: f32, step_mm: f32) -> Vec<LineVertex> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "Vulkan stress test: large point cloud"]
+    fn large_live_cloud_crosses_buffer_limit() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: wgpu::Backends::VULKAN,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let adapter = pollster::block_on(instance.request_adapter(&Default::default())).unwrap();
+        let (device, queue) = pollster::block_on(adapter.request_device(&Default::default())).unwrap();
+        eprintln!("GPU={} max_buffer_size={}", device.adapter_info().name, device.limits().max_buffer_size);
+        let mut renderer = ViewportRenderer::new(&device, 64, 64);
+        let id = SceneNodeId(1);
+        let mut cloud = PointCloudBuffer::default();
+        let item = RenderItem { id, is_mesh:false, transform: [
+            [1.,0.,0.,0.], [0.,1.,0.,0.], [0.,0.,1.,0.], [0.,0.,0.,1.],
+        ] };
+        for count in [8_388_609, 12_000_000, 4_194_305, 0] {
+            cloud.unchanged_prefix_len = cloud.positions.len().min(count);
+            cloud.positions.resize(count, [1e6, 0., 0.]);
+            cloud.revision += 1;
+            renderer.sync_point_cloud(&device, &queue, id, &cloud);
+            renderer.render(&device, &queue, &OrbitCamera::default(), std::slice::from_ref(&item), ShadingMode::Solid, false);
+            device.poll(wgpu::PollType::Wait { submission_index: None, timeout: Some(std::time::Duration::from_secs(30)) }).unwrap();
+            assert_eq!(renderer.clouds.get(&id).map_or(0, |c| c.count), count);
+            if let Some(c) = renderer.clouds.get(&id) {
+                assert_eq!(c.chunks.iter().map(|v| v.count as usize).sum::<usize>(), count);
+                assert!(c.chunks.iter().all(|v| v.buffer.size() <= device.limits().max_buffer_size));
+            }
+            eprintln!("rendered {count} points");
+        }
+    }
 
     fn decode_oct_normal_cpu(packed: u32) -> [f32; 3] {
         let ex = ((packed & 0xffff) as i16 as f32 / 32767.0).clamp(-1.0, 1.0);

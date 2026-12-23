@@ -26,7 +26,7 @@ use crate::transport::orbbec_xu::{
     OrbbecXuClient, PROP_BLUE_LASER_MODE, PROP_BUTTON_LED, PROP_EMITTER_ENABLE, PROP_IR_LED_ENABLE,
     PROP_LASER_ENABLE, PROP_LASER_ENABLE_V14, PROP_LASER_EXPOSURE, PROP_LASER_STREAM_SYNC,
     PROP_LASER_STROBE, PROP_LED_LEVEL, PROP_RAW_BASELINE, PROP_RAW_CALIB_TABLE, PROP_SYNC_CONFIG,
-    PROP_VERSION_INFO, PROP_WHITE_LED_LEVEL, RingLedState, WorkMode,
+    PROP_VERSION_INFO, PROP_WHITE_LED_LEVEL, RingLedState, WorkMode, emitter_result,
 };
 use crate::transport::rle::decode_mjpg_gray;
 use crate::transport::texture::{RgbKeyframe, yuyv_to_rgb8};
@@ -429,6 +429,22 @@ fn record_camera_frame(
     true
 }
 
+// V4L2 can return many tiny, invalid buffers in a single camera period.
+// Only advance on decoded images, never on a sequence number or host receipt.
+#[derive(Default)]
+struct Ir1Cadence(Option<i64>);
+
+impl Ir1Cadence {
+    fn observe(&mut self, timestamp_us: i64, fps: u32) -> u64 {
+        let previous = self.0;
+        self.0 = (timestamp_us > 0).then_some(timestamp_us);
+        let Some(last) = previous.filter(|&t| t < timestamp_us) else { return 0 };
+        let elapsed = (timestamp_us - last) as u64;
+        let periods = elapsed.saturating_mul(u64::from(fps)).saturating_add(500_000) / 1_000_000;
+        periods.saturating_sub(1)
+    }
+}
+
 fn decode_camera_gray(
     sink: &SharedSink,
     health: &Mutex<SessionHealth>,
@@ -527,7 +543,14 @@ impl OrbbecSession {
         let (ctrl_tx, ctrl_rx) = mpsc::sync_channel::<UsbCtrlCmd>(32);
         let ctrl_settle_until_us = Arc::new(AtomicI64::new(0));
 
-        let enable_blue_markers = cfg.tracking_mode == TrackingMode::Marker;
+        let auto_markers = cfg.tracking_mode == TrackingMode::Marker;
+        let enable_blue_markers = if cfg.scan_mode == ScanMode::BlueLaser7Line
+            && dev.info.driver_id == "creality-raptor"
+        {
+            cfg.blue_marker_light.unwrap_or(auto_markers)
+        } else {
+            auto_markers
+        };
 
         let ir2_path = dev
             .camera(CameraRole::Ir2)
@@ -751,13 +774,11 @@ impl OrbbecSession {
             let tx = tx.clone();
             let ready = ready_tx.clone();
             let (w, h) = (mode_spec.width, mode_spec.height);
+            let fps = mode_spec.fps;
             session.workers.push(thread::spawn(move || {
                 let mut first = true;
+                let mut cadence = Ir1Cadence::default();
                 let result = cam.stream_loop(&stop, |frame| {
-                    if first {
-                        let _ = ready.send(());
-                        first = false;
-                    }
                     if !record_camera_frame(&recorder, &health, if ir1 { 1 } else { 2 }, &frame) {
                         return;
                     }
@@ -766,7 +787,15 @@ impl OrbbecSession {
                     else {
                         return;
                     };
+                    if first {
+                        let _ = ready.send(());
+                        first = false;
+                    }
                     let packet = if ir1 {
+                        let missing = cadence.observe(frame.timestamp_us, fps);
+                        if missing > 0 {
+                            health.lock().unwrap().ir1_missing_estimate += missing;
+                        }
                         SessionPacket::Ir1 {
                             sequence: frame.sequence,
                             timestamp_us: frame.timestamp_us,
@@ -814,10 +843,6 @@ impl OrbbecSession {
             session.workers.push(thread::spawn(move || {
                 let mut first = true;
                 let result = cam.stream_loop(&stop, |frame| {
-                    if first {
-                        let _ = ready.send(());
-                        first = false;
-                    }
                     if !record_camera_frame(&recorder, &health, 3, &frame) {
                         return;
                     }
@@ -831,6 +856,10 @@ impl OrbbecSession {
                             1,
                         );
                         return;
+                    }
+                    if first {
+                        let _ = ready.send(());
+                        first = false;
                     }
                     send_packet(
                         &tx,
@@ -1017,23 +1046,18 @@ impl ScannerSession for OrbbecSession {
 
     fn set_emitter_state(&self, state: EmitterState) -> io::Result<()> {
         let active = state != EmitterState::PausedOff;
-        let sync_changed = self.stream_synced.swap(active, Ordering::AcqRel) != active;
         self.with_xu(|client| {
+            let sync_changed = self.stream_synced.load(Ordering::Acquire) != active;
             for (prop, value) in self.emitter_commands(state, sync_changed) {
                 ensure_running(&self.stop)?;
-                if let Err(e) = client.set_int(prop, value) {
-                    if (prop == PROP_LASER_ENABLE || prop == PROP_LASER_ENABLE_V14)
-                        && e.to_string().contains("status=0x0002")
-                    {
-                        // Expected on FW 1.4.8: the legacy laser-enable prop is not
-                        // supported there (real enable = PROP_LASER_ENABLE_V14 / prop 152,
-                        // see commit d4e65fb). FW 1.4.8 never returns 0x0002 for prop 152.
-                        continue;
-                    }
+                if let Err(e) = emitter_result(prop, client.set_int(prop, value)) {
                     client.stop_emitters();
+                    // Shutdown also clears stream sync. A retry must restore it.
+                    self.stream_synced.store(false, Ordering::Release);
                     return Err(e);
                 }
             }
+            self.stream_synced.store(active, Ordering::Release);
             Ok(())
         })
     }
@@ -1053,20 +1077,23 @@ impl ScannerSession for OrbbecSession {
     fn set_laser_enabled(&self, enabled: bool) -> io::Result<()> {
         self.with_xu(|c| {
             // Legacy prop only on pre-1.5 firmware (FW gating — see set_emitter_state).
-            if self.fw < (1, 5, 0) {
-                if let Err(e) = c.set_int(PROP_LASER_ENABLE, i32::from(enabled)) {
-                    if !e.to_string().contains("status=0x0002") {
-                        return Err(e);
-                    }
+            let mut result = Ok(());
+            for (prop, value) in [
+                (PROP_LASER_ENABLE, i32::from(enabled)),
+                (PROP_LASER_ENABLE_V14, i32::from(enabled)),
+                (PROP_LASER_STROBE, i32::from(enabled)),
+                (PROP_BLUE_LASER_MODE, i32::from(self.enable_blue_markers)),
+            ] {
+                if prop == PROP_LASER_ENABLE && self.fw >= (1, 5, 0) {
+                    continue;
+                }
+                // On disable, attempt every write but retain the first error.
+                result = result.and(emitter_result(prop, c.set_int(prop, value)));
+                if enabled && result.is_err() {
+                    break;
                 }
             }
-            if let Err(e) = c.set_int(PROP_LASER_ENABLE_V14, i32::from(enabled)) {
-                if !e.to_string().contains("status=0x0002") {
-                    return Err(e);
-                }
-            }
-            let _ = c.set_int(PROP_LASER_STROBE, i32::from(enabled));
-            c.set_int(PROP_BLUE_LASER_MODE, i32::from(self.enable_blue_markers))
+            result
         })
     }
 
@@ -1219,6 +1246,19 @@ mod tests {
             workers:vec![], health:Arc::new(Mutex::new(SessionHealth::default())),
             recorder:Arc::new(Mutex::new(None)),
         }, ctrl_rx)
+    }
+
+    #[test]
+    fn ir1_cadence_counts_missing_intervals_not_fragment_buffers() {
+        let mut cadence = Ir1Cadence::default();
+        assert_eq!(cadence.observe(9059955696, 50), 0);
+        // Only decoded frames advance the clock. 38 rejected buffers in between.
+        assert_eq!(cadence.observe(9060015716, 50), 2);
+        assert_eq!(cadence.observe(9060035716, 50), 0);
+        assert_eq!(cadence.observe(9060075727, 50), 1);
+        assert_eq!(cadence.observe(9060075727, 50), 0);
+        assert_eq!(cadence.observe(0, 50), 0);
+        assert_eq!(cadence.observe(9123456789, 50), 0);
     }
 
     #[test]

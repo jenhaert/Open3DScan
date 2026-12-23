@@ -265,7 +265,7 @@ fn cmd_hid_info(args: &[String]) -> Result<(), String> {
     println!("HID device: {}", path.display());
     let mut hid = HidImu::open_readonly(&path).map_err(|e| {
         format!(
-            "Failed to open {} (install tools/udev/99-creality-raptor.rules?): {e}",
+            "Failed to open {} (check Open3DScan → Preferences → Hardware): {e}",
             path.display()
         )
     })?;
