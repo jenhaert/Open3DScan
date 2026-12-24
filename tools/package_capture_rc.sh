@@ -30,6 +30,7 @@ fi
 mkdir -p -- "$stage"
 cp -- target/release/scan-app target/release/scan-cli "$stage/"
 cp -- tools/start_capture_rc.sh "$stage/start-capture-rc.sh"
+cp -- tools/install-desktop.py assets/branding/app-icon-light.png "$stage/"
 cp -- docs/releases/capture-rc1-hardware-test.md "$stage/README-HARDWARETEST.md"
 cp -- docs/releases/capture-rc1-status.md "$stage/KNOWN-STATUS.md"
 cp -- docs/releases/capture-rc1-verification.md "$stage/VERIFICATION.md"
@@ -45,7 +46,7 @@ if grep -q 'not found' "$stage/RUNTIME-DEPS.txt"; then
     exit 1
 fi
 printf '{\n  "source_commit": "%s",\n  "checkpoint_tag": "checkpoint/t14-paused-20261221",\n  "target": "linux-x86_64-native",\n  "fusion": "stable-uniform-cpu",\n  "experimental_t14": false,\n  "hardware_validation": "pending user results"\n}\n' "$commit" > "$stage/build-manifest.json"
-(cd "$stage" && sha256sum scan-app scan-cli start-capture-rc.sh README-HARDWARETEST.md KNOWN-STATUS.md VERIFICATION.md T14-CHECKPOINT-FAILURE.log VERSION.txt RUNTIME-DEPS.txt build-manifest.json LICENSE-MIT LICENSE-APACHE evidence/*.log > SHA256SUMS && sha256sum -c SHA256SUMS)
+(cd "$stage" && sha256sum scan-app scan-cli start-capture-rc.sh install-desktop.py app-icon-light.png README-HARDWARETEST.md KNOWN-STATUS.md VERIFICATION.md T14-CHECKPOINT-FAILURE.log VERSION.txt RUNTIME-DEPS.txt build-manifest.json LICENSE-MIT LICENSE-APACHE evidence/*.log > SHA256SUMS && sha256sum -c SHA256SUMS)
 archive="$stage.tar.gz"
 if [ -e "$archive" ]; then
     printf 'Refusing to overwrite an existing release archive: %s\n' "$archive" >&2

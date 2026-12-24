@@ -66,6 +66,7 @@ struct ProjectDialog {
 pub struct RaptorStudioApp {
     settings: crate::settings::Settings,
     ribbon: ribbon::Ribbon,
+    brand: egui::TextureHandle,
     backend: Box<dyn ScannerBackend>,
     render_state: Option<egui_wgpu::RenderState>,
     stage: WorkflowStage,
@@ -108,6 +109,7 @@ impl RaptorStudioApp {
         Self {
             settings,
             ribbon: ribbon::Ribbon::default(),
+            brand: crate::icons::brand_texture(&cc.egui_ctx),
             backend,
             render_state,
             stage: WorkflowStage::Scan,
@@ -491,19 +493,11 @@ impl eframe::App for RaptorStudioApp {
                     let tip = if allow_settings { gear } else { self.settings.tr("Zuerst Aufnahme beenden und Dialoge schließen", "Stop capture and close dialogs first") };
                     if icon_toggle_button(ui, Icon::Settings, "", self.settings.open, ACCENT_CYAN)
                         .on_hover_text(tip).clicked() && allow_settings { self.settings.begin(); }
-                    if !narrow {
-                    // Brand mark
-                    let (logo_rect, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
-                    paint_icon(ui.painter(), logo_rect, Icon::RaptorLogo, ACCENT_CYAN);
-                    ui.label(
-                        RichText::new("RAPTOR")
-                            .strong()
-                            .size(14.0)
-                            .color(TEXT_PRIMARY),
-                    );
-                    ui.label(RichText::new("STUDIO").size(10.5).color(TEXT_MUTED));
-                    ui.add_space(10.0);
-
+                    ui.image((self.brand.id(), Vec2::splat(26.0)))
+                        .on_hover_text("Open3DScan");
+                    if !narrow || studio {
+                        ui.label(RichText::new("Open3DScan").strong().size(14.0).color(TEXT_PRIMARY));
+                        ui.add_space(10.0);
                     }
                     if !studio {
                     // Segmented icon workflow pipeline bar

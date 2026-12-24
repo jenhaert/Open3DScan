@@ -88,11 +88,11 @@ impl RaptorStudioApp {
                     ui.painter()
                         .rect_filled(anchor.shrink(4.), 4., SURFACE_HOVER);
                 }
-                paint_icon(
-                    ui.painter(),
-                    Rect::from_center_size(anchor.center() - vec2(0., 13.), Vec2::splat(30.)),
-                    Icon::RaptorLogo,
-                    ACCENT_CYAN,
+                ui.painter().image(
+                    self.brand.id(),
+                    Rect::from_center_size(anchor.center() - vec2(0., 14.), Vec2::splat(42.)),
+                    Rect::from_min_max(pos2(0., 0.), pos2(1., 1.)),
+                    egui::Color32::WHITE,
                 );
                 ui.painter().text(
                     anchor.center() + vec2(0., 17.),

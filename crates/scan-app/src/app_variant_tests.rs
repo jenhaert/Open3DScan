@@ -91,6 +91,7 @@ fn studio_tabs_and_favorites_keep_their_position_on_hover() {
         app.stage = stage;
         let positions = |frame: Vec<(String, Pos2)>| {
             [
+                "Open3DScan",
                 "Bearbeiten",
                 "Ausrichten",
                 "Netz",

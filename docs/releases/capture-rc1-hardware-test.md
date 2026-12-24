@@ -15,6 +15,8 @@ Die Paketdateien `VERSION.txt` und `build-manifest.json` identifizieren den tats
 
 Das Startskript verwendet standardmäßig `~/Open3DScan-Captures` als Arbeitsordner. `OPEN3DSCAN_DATA_DIR=/anderer/ordner ./start-capture-rc.sh` ändert diesen. Automatisch erzeugte Aufnahmen liegen unter `${XDG_DATA_HOME:-$HOME/.local/share}/open3dscan/captures`; ein explizit in der UI eingetragener Aufnahmeort ist davon unabhängig. Die tatsächlichen Aufnahme-/Berichtspfade in der Konsole prüfen, nicht aus diesem Beispiel erraten.
 
+Optional: `python3 install-desktop.py` im entpackten Paket registriert Open3DScan mit Symbol im Linux-Anwendungsmenü für den aktuellen Benutzer. Der Eintrag startet das Live-Startskript. Nach dem Verschieben des Pakets den Befehl erneut ausführen.
+
 ## Kurze erste Aufnahme
 
 - Genügend freien Speicher auf einem schnellen lokalen Datenträger bereitstellen. Unveränderte Kameradaten können sehr groß werden. Alle vorhandenen Kamera- und HID-Daten werden gespeichert, nicht nur zur Fusion angenommene Stereo-Paare.
