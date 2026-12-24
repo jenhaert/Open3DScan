@@ -6,22 +6,27 @@
 mod cleanup;
 mod floor_removal;
 mod selection;
+#[cfg(test)]
+mod tests;
 
-use scan_api::{SceneCmd, SceneNodeKind, UiCommand};
+use scan_api::{EditCmd, SceneNodeId, SceneNodeKind, UiCommand};
 
 use super::PanelCtx;
-use crate::ui_kit::{secondary_button, target_badge};
+use crate::app::ribbon::catalog::Tool;
+use crate::interaction::SinglePickMode;
 use cleanup::CleanupTool;
 use floor_removal::FloorRemovalTool;
+use serde_json::{Value, json};
 
 #[derive(Default)]
 pub struct EditPanel {
     floor_removal: FloorRemovalTool,
     cleanup: CleanupTool,
+    pick_target: Option<(u64, SceneNodeId)>,
 }
 
 // Both entry points resolve only the explicit selection, never the first matching node.
-pub(super) fn action_target(
+pub(crate) fn action_target(
     snap: &scan_api::AppStateSnapshot,
     kind: SceneNodeKind,
 ) -> Result<&scan_api::SceneNode, String> {
@@ -65,93 +70,143 @@ pub(super) fn action_target(
     Ok(node)
 }
 
-pub(super) fn action_button(
-    ui: &mut egui::Ui,
-    label: &str,
-    target: Result<&scan_api::SceneNode, String>,
-    settings: String,
-) -> Option<scan_api::SceneNodeId> {
-    let button = secondary_button(ui, label, target.is_ok());
-    match target {
-        Ok(node) => {
-            ui.add(
-                egui::Label::new(
-                    egui::RichText::new(format!("{} · {settings}", node.name)).small(),
-                )
-                .truncate(),
-            );
-            button.clicked().then_some(node.id)
-        }
-        Err(reason) => {
-            button.on_disabled_hover_text(&reason);
-            ui.small(reason);
-            None
-        }
-    }
+fn tr(de: bool, german: &'static str, english: &'static str) -> &'static str {
+    if de { german } else { english }
+}
+
+fn number(value: &Value, range: std::ops::RangeInclusive<f64>) -> Option<f64> {
+    let n = value.as_f64()?;
+    range.contains(&n).then_some(n)
 }
 
 impl EditPanel {
-    pub(crate) fn ui_ribbon(
-        &mut self,
-        ui: &mut egui::Ui,
-        snap: &scan_api::AppStateSnapshot,
-        mesh: &super::mesh::MeshPanel,
-        commands: &mut Vec<UiCommand>,
-    ) {
-        ui.columns(2, |cols| {
-            self.cleanup.outlier_action(&mut cols[0], snap, commands);
-            mesh.smooth_action(&mut cols[1], snap, commands, "Ganzes Netz glätten");
-        });
+    pub(crate) fn parameters(&self, tool: Tool) -> Value {
+        match tool {
+            Tool::Outliers => json!({"std_ratio": self.cleanup.std_ratio}),
+            Tool::Islands => json!({"min_ratio": self.cleanup.min_ratio}),
+            Tool::Quality => json!({"min_quality": self.cleanup.min_quality}),
+            Tool::Floor => self.floor_removal.parameters(),
+            _ => json!({}),
+        }
     }
 
-    pub fn ui(&mut self, ui: &mut egui::Ui, ctx: &mut PanelCtx<'_>) {
-        if let Some(job) = &ctx.snap.active_job {
-            ui.label(&job.label);
-            ui.disable();
+    pub(crate) fn restore(&mut self, tool: Tool, v: &Value) -> bool {
+        let Some(obj) = v.as_object() else {
+            return false;
+        };
+        let (key, range, field) = match tool {
+            Tool::Outliers => ("std_ratio", cleanup::STD, &mut self.cleanup.std_ratio),
+            Tool::Islands => ("min_ratio", cleanup::ISLAND, &mut self.cleanup.min_ratio),
+            Tool::Quality => (
+                "min_quality",
+                cleanup::QUALITY,
+                &mut self.cleanup.min_quality,
+            ),
+            Tool::Floor => return self.floor_removal.restore(v),
+            Tool::Selection | Tool::DeletePoints | Tool::DeleteMarkers => return obj.is_empty(),
+            _ => return false,
+        };
+        let Some(value) = number(&v[key], range) else {
+            return false;
+        };
+        if obj.len() != 1 {
+            return false;
         }
-        super::cloud_selector(ui, ctx, "edit_target_cloud");
-        let active_cloud = ctx.snap.active_node.and_then(|id| {
-            ctx.snap
-                .scene
-                .iter()
-                .find(|n| n.id == id && n.kind == SceneNodeKind::PointCloud)
-        });
-        let target_id = active_cloud.map(|n| n.id);
+        *field = value;
+        true
+    }
 
-        target_badge(ui, "Target Cloud", active_cloud.map(|n| n.name.as_str()));
-        if active_cloud.is_none() {
-            ui.label("Für die Punktwerkzeuge unten eine Punktwolke wählen.");
-        } else if let Some(cloud) = active_cloud.filter(|n| !n.visible) {
-            ui.label("Die gewählte Punktwolke ist ausgeblendet.");
-            if ui.button("Punktwolke einblenden").clicked() {
-                ctx.commands
-                    .push(UiCommand::Scene(SceneCmd::SetNodeVisible(cloud.id, true)));
-            }
+    // Marker indices and plane coordinates belong to exactly one cloud, never a preset.
+    fn sync_picks(&mut self, ctx: &mut PanelCtx<'_>, target: SceneNodeId) {
+        let key = (ctx.snap.project_epoch, target);
+        if self.pick_target.replace(key).is_some_and(|old| old != key) {
+            ctx.interaction.selected_markers.clear();
+            self.cancel_operation(Tool::Selection, ctx);
+            self.cancel_operation(Tool::Floor, ctx);
         }
-        ui.add_space(6.0);
+    }
 
-        ui.columns(2, |cols| {
-            if secondary_button(&mut cols[0], "Undo", ctx.snap.can_undo)
-                .on_hover_text("Undo last edit (Ctrl+Z)")
-                .clicked()
-            {
-                ctx.commands.push(UiCommand::Scene(SceneCmd::Undo));
+    pub(crate) fn operation_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &mut PanelCtx<'_>,
+        tool: Tool,
+        de: bool,
+    ) {
+        let Ok(node) = action_target(ctx.snap, SceneNodeKind::PointCloud) else {
+            ui.label(tr(
+                de,
+                "Eine sichtbare, entsperrte Punktwolke wählen. Während eines Scans oder Auftrags bitte warten.",
+                "Select a visible, unlocked point cloud. Wait for any scan or job to finish.",
+            ));
+            return;
+        };
+        let target = node.id;
+        self.sync_picks(ctx, target);
+        ui.add(egui::Label::new(egui::RichText::new(&node.name).strong()).truncate());
+        ui.add_space(6.);
+        match tool {
+            Tool::Outliers | Tool::Islands | Tool::Quality => {
+                self.cleanup.ui(ui, ctx, target, tool, de)
             }
-            if secondary_button(&mut cols[1], "Redo", ctx.snap.can_redo)
-                .on_hover_text("Redo last edit (Ctrl+Shift+Z / Ctrl+Y)")
-                .clicked()
-            {
-                ctx.commands.push(UiCommand::Scene(SceneCmd::Redo));
+            Tool::Floor => self.floor_removal.ui(ui, ctx, de),
+            Tool::Selection => selection::ui_selection_card(ui, ctx, target, de),
+            Tool::DeleteMarkers | Tool::DeletePoints => {
+                selection::deletion_summary(ui, ctx, tool, de)
             }
-        });
-        ui.add_space(8.0);
+            _ => {}
+        }
+    }
 
-        selection::ui_selection_card(ui, ctx, target_id);
-        ui.add_space(8.0);
+    pub(crate) fn apply_operation(&mut self, ctx: &mut PanelCtx<'_>, tool: Tool) -> bool {
+        let Ok(node) = action_target(ctx.snap, SceneNodeKind::PointCloud) else {
+            return false;
+        };
+        let target = node.id;
+        self.sync_picks(ctx, target);
+        let command = match tool {
+            Tool::Outliers => EditCmd::RemoveOutliers {
+                target,
+                std_ratio: self.cleanup.std_ratio as f32,
+            },
+            Tool::Islands => EditCmd::RemoveIsolatedComponents {
+                target,
+                min_ratio: self.cleanup.min_ratio as f32,
+            },
+            Tool::Quality => EditCmd::RemoveLowQualityPoints {
+                target,
+                min_quality: self.cleanup.min_quality as f32,
+            },
+            Tool::Floor => {
+                let Some(cmd) = self.floor_removal.command(ctx, target) else {
+                    return false;
+                };
+                cmd
+            }
+            Tool::DeletePoints if ctx.selected_points > 0 => EditCmd::DeleteSelectedPoints,
+            Tool::DeleteMarkers if !ctx.interaction.selected_markers.is_empty() => {
+                EditCmd::DeleteMarkers {
+                    target,
+                    indices: std::mem::take(&mut ctx.interaction.selected_markers),
+                }
+            }
+            _ => return false,
+        };
+        self.cancel_operation(tool, ctx);
+        ctx.commands.push(UiCommand::Edit(command));
+        true
+    }
 
-        self.floor_removal.ui(ui, ctx, target_id);
-        ui.add_space(8.0);
-
-        self.cleanup.ui(ui, ctx, target_id);
+    pub(crate) fn cancel_operation(&mut self, tool: Tool, ctx: &mut PanelCtx<'_>) {
+        match tool {
+            Tool::Outliers | Tool::Islands | Tool::Quality => self.cleanup.cancel(ctx),
+            Tool::Floor => floor_removal::clear(ctx),
+            Tool::Selection | Tool::DeleteMarkers
+                if ctx.interaction.single_pick_mode == SinglePickMode::SelectMarkers =>
+            {
+                ctx.interaction.single_pick_mode = SinglePickMode::None
+            }
+            _ => {}
+        }
     }
 }

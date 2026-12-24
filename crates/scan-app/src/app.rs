@@ -44,6 +44,7 @@ use crate::window_state::WindowState;
 #[cfg(test)]
 #[path = "app_variant_tests.rs"]
 mod app_variant_tests;
+pub(crate) mod ribbon;
 
 struct Toast {
     level: LogLevel,
@@ -64,6 +65,7 @@ struct ProjectDialog {
 
 pub struct RaptorStudioApp {
     settings: crate::settings::Settings,
+    ribbon: ribbon::Ribbon,
     backend: Box<dyn ScannerBackend>,
     render_state: Option<egui_wgpu::RenderState>,
     stage: WorkflowStage,
@@ -105,6 +107,7 @@ impl RaptorStudioApp {
         let now = Instant::now();
         Self {
             settings,
+            ribbon: ribbon::Ribbon::default(),
             backend,
             render_state,
             stage: WorkflowStage::Scan,
@@ -205,6 +208,7 @@ impl RaptorStudioApp {
         if self.stage == next {
             return;
         }
+        self.finish_operation(snap, commands, false);
         self.stage = next;
         self.interaction.hole_tool.close();
         self.interaction.precision_overlay = None;
@@ -283,6 +287,7 @@ impl RaptorStudioApp {
                     A::Hud => self.show_camera_hud = !self.show_camera_hud,
                     A::Console => self.show_console = !self.show_console,
                     A::Cancel => {
+                        self.finish_operation(snap, commands, true);
                         if self.interaction.single_pick_mode != SinglePickMode::None {
                             self.interaction.cancel_single_pick();
                         }
@@ -295,7 +300,7 @@ impl RaptorStudioApp {
                     A::Delete | A::DeleteAlt
                         if self.stage != WorkflowStage::Scan && selected_points > 0 =>
                     {
-                        commands.push(UiCommand::Edit(EditCmd::DeleteSelectedPoints));
+                        self.viewport.request_delete = true;
                     }
                     A::Undo if snap.can_undo => commands.push(UiCommand::Scene(SceneCmd::Undo)),
                     A::Redo | A::RedoAlt if snap.can_redo => {
@@ -460,24 +465,25 @@ impl eframe::App for RaptorStudioApp {
         let mut commands = Vec::new();
         let mut fit_node = None;
 
-        let allow_settings = !matches!(snap.device.session_state, ScanSessionState::Scanning | ScanSessionState::Paused)
+        self.sync_operation(&snap, &mut commands);
+        let allow_settings = !self.preset_modal() && !matches!(snap.device.session_state, ScanSessionState::Scanning | ScanSessionState::Paused)
             && self.project_dialog.is_none();
         if !allow_settings { self.settings.open = false; }
         if allow_settings && !self.settings.open && ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::Comma)) {
             self.settings.begin();
         }
-        if !self.settings.open {
+        if !self.settings.open && !self.preset_modal() && self.project_dialog.is_none() {
             self.handle_shortcuts(ui.ctx(), &snap, selected_points, &mut commands, &mut fit_node);
         }
 
-        // 1. Sleek Top Studio Header Bar
+        let studio = !matches!(self.stage, WorkflowStage::Scan | WorkflowStage::Export);
         let header_frame = Frame::new()
             .fill(PANEL_BG)
             .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-            .inner_margin(Margin::symmetric(12, 6));
+            .inner_margin(Margin::symmetric(12, if studio { 3 } else { 6 }));
         egui::Panel::top("studio_header")
             .frame(header_frame)
-            .exact_size(44.0)
+            .exact_size(if studio { 36.0 } else { 44.0 })
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     let narrow = ui.available_width() < 1130.;
@@ -499,6 +505,7 @@ impl eframe::App for RaptorStudioApp {
                     ui.add_space(10.0);
 
                     }
+                    if !studio {
                     // Segmented icon workflow pipeline bar
                     Frame::new()
                         .fill(WELL_BG)
@@ -528,6 +535,7 @@ impl eframe::App for RaptorStudioApp {
                             });
                         });
 
+                    }
                     ui.add_space(6.0);
                     if icon_toggle_button(ui, Icon::FolderOpen, if narrow { "" } else { self.settings.tr("Öffnen", "Open") }, false, ACCENT_CYAN)
                         .on_hover_text("Open Project (.raptor-proj) (Ctrl+O)")
@@ -559,6 +567,9 @@ impl eframe::App for RaptorStudioApp {
                         }
                     });
 
+                    if studio {
+                        self.object_tabs(ui, &snap, &mut commands, narrow);
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
 
@@ -622,30 +633,13 @@ impl eframe::App for RaptorStudioApp {
                 });
             });
 
-        if self.stage == WorkflowStage::Edit {
-            egui::Panel::top("studio_edit_ribbon")
-                .default_size(68.0)
-                .frame(Frame::new().fill(PANEL_BG).inner_margin(Margin::symmetric(12, 6)))
-                .resizable(false)
-                .show(ui, |ui| {
-                    ui.push_id((snap.project_epoch, snap.active_node), |ui| {
-                        self.edit_panel.ui_ribbon(ui, &snap, &self.mesh_panel, &mut commands);
-                    });
-                });
+        if studio {
+            self.studio_ribbon(ui, &snap, &mut commands, &mut fit_node);
         }
-
         if self.stage == WorkflowStage::Mesh {
             let mesh = crate::hole_tool::HoleTool::target(&snap)
                 .and_then(|node| self.backend.mesh_buffer(node.id));
             self.interaction.hole_tool.sync(ui.ctx(), &snap, mesh);
-            let ribbon_frame = Frame::new()
-                .fill(PANEL_BG)
-                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                .inner_margin(Margin::symmetric(12, 6));
-            egui::Panel::top("studio_mesh_ribbon")
-                .frame(ribbon_frame)
-                .resizable(false)
-                .show(ui, |ui| self.mesh_panel.ui_ribbon(ui, &snap, mesh, &mut self.interaction.hole_tool, &mut commands));
         }
 
         // 2. Always-Visible Slim Bottom Status Strip
@@ -780,6 +774,10 @@ impl eframe::App for RaptorStudioApp {
 
                 // Anchored Scene Outliner at top
                 self.scene_tree.ui(ui, &mut pctx);
+                if !matches!(self.stage, WorkflowStage::Scan | WorkflowStage::Export) {
+                    self.inspector_ui(ui, &snap, &mut commands, &mut fit_node, selected_points);
+                    return;
+                }
 
                 ui.add_space(8.0);
                 // Stage header strip separating Outliner from Contextual Inspector
@@ -811,16 +809,8 @@ impl eframe::App for RaptorStudioApp {
                     .show(ui, |ui| {
                         match self.stage {
                             WorkflowStage::Scan => self.scan_panel.ui(ui, &mut pctx),
-                            WorkflowStage::Edit => self.edit_panel.ui(ui, &mut pctx),
-                            WorkflowStage::Align => self.align_panel.ui(ui, &mut pctx),
-                            WorkflowStage::Mesh => self.mesh_panel.ui(ui, &mut pctx),
-                            WorkflowStage::Texture => self.texture_panel.ui(ui, &mut pctx),
-                            WorkflowStage::Metrology => {
-                                self.metrology_panel.ui(ui, &mut pctx);
-                                ui.add_space(8.0);
-                                self.mesh_panel.ui_measurement(ui, &mut pctx);
-                            }
                             WorkflowStage::Export => self.export_panel.ui(ui, &mut pctx),
+                            _ => unreachable!("studio stages use the operation inspector"),
                         }
                         ui.add_space(8.0);
                     });
@@ -871,6 +861,9 @@ impl eframe::App for RaptorStudioApp {
                 )
             });
 
+        if std::mem::take(&mut self.viewport.request_delete) && selected_points > 0 {
+            self.execute_tool(ribbon::catalog::Tool::DeletePoints, &snap, &mut commands, &mut fit_node);
+        }
         self.ui_project_dialog(ui.ctx(), &mut commands);
         if std::mem::take(&mut self.scan_panel.request_settings) && allow_settings {
             self.settings.begin_scanners();

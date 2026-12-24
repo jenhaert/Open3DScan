@@ -31,6 +31,7 @@ pub struct Preferences {
     pub design: Design,
     pub scale: f32,
     pub compact: bool,
+    pub floating_tools: bool,
     pub performance: u8,
     pub classic_capture: bool,
     pub controls: Controls,
@@ -45,6 +46,7 @@ impl Default for Preferences {
             design: Design::default(),
             scale: 1.0,
             compact: false,
+            floating_tools: false,
             performance: 0,
             classic_capture: false,
             controls: Controls::default(),
@@ -90,6 +92,7 @@ impl Preferences {
                 ("performance", v) => {
                     prefs.performance = v.parse().ok().filter(|n: &u8| *n <= 5).unwrap_or(0)
                 }
+                ("floating_tools", "true") => prefs.floating_tools = true,
                 ("compact", v) => prefs.compact = v == "true",
                 ("capture", v) => prefs.classic_capture = v == "classic",
                 _ => {}
@@ -118,12 +121,13 @@ impl Preferences {
             Design::Graphite => "graphite",
         };
         format!(
-            "render={}\ncompute={}\nlanguage={}\ndesign={design}\nscale={}\ncompact={}\nperformance={}\ncapture={}\n{}",
+            "render={}\ncompute={}\nlanguage={}\ndesign={design}\nscale={}\ncompact={}\nfloating_tools={}\nperformance={}\ncapture={}\n{}",
             device_name(&prefs.render),
             device_name(&prefs.compute),
             prefs.text("de", "en"),
             prefs.scale,
             prefs.compact,
+            prefs.floating_tools,
             prefs.performance,
             if prefs.classic_capture { "classic" } else { "high-end" },
             prefs.controls.serialize(),
@@ -131,31 +135,35 @@ impl Preferences {
     }
 
     fn save_to(&self, path: &Path) -> io::Result<()> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-        fs::create_dir_all(dir)?;
-        // Exclusive creation keeps concurrent saves independent, even after a crash.
-        let (tmp, mut file) = loop {
-            let id = NEXT.fetch_add(1, Ordering::Relaxed);
-            let tmp = dir.join(format!(".preferences-{}-{id}.tmp", std::process::id()));
-            match fs::File::create_new(&tmp) {
-                Ok(file) => break (tmp, file),
-                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(err) => return Err(err),
-            }
-        };
-        let result = file
-            .write_all(self.serialize().as_bytes())
-            .and_then(|_| file.sync_all())
-            .and_then(|_| fs::rename(&tmp, path));
-        if result.is_err() {
-            let _ = fs::remove_file(tmp);
-        }
-        result
+        save_atomic(path, self.serialize().as_bytes())
     }
 }
 
-fn config_path() -> Option<PathBuf> {
+pub(crate) fn save_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    fs::create_dir_all(dir)?;
+    // Exclusive creation keeps concurrent saves independent, even after a crash.
+    let (tmp, mut file) = loop {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!(".preferences-{}-{id}.tmp", std::process::id()));
+        match fs::File::create_new(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    };
+    let result = file
+        .write_all(data)
+        .and_then(|_| file.sync_all())
+        .and_then(|_| fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
+}
+
+pub(crate) fn config_path() -> Option<PathBuf> {
     let absolute = |name| {
         std::env::var_os(name)
             .map(PathBuf::from)
@@ -236,6 +244,12 @@ mod tests {
         assert_eq!(Preferences::parse("performance=66"), Preferences::default());
     }
     #[test]
+    fn floating_inspector_survives_preferences_roundtrip() {
+        let saved = Preferences::parse("floating_tools=true").serialize();
+        assert!(saved.contains("floating_tools=true\n"));
+    }
+
+    #[test]
     fn save_replaces_file_without_changing_old_readers() {
         let dir = std::env::temp_dir().join(format!("scan-prefs-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
@@ -251,6 +265,7 @@ mod tests {
             design: Design::Graphite,
             scale: 1.25,
             compact: true,
+            floating_tools: true,
             performance: 4,
             classic_capture: true,
             controls: Controls::parse("navigation=right,middle,-2\nhotkey.open=Ctrl+P"),

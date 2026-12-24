@@ -177,7 +177,7 @@ impl ViewportWidget {
                                     )
                                     .clicked()
                                 {
-                                    commands.push(UiCommand::Edit(EditCmd::DeleteSelectedPoints));
+                                    self.request_delete = true;
                                 }
                                 ui.separator();
                                 ui.add_enabled_ui(snap.can_undo, |ui| {

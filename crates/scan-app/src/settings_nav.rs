@@ -38,7 +38,7 @@ impl Page {
     pub fn matches(self, query: &str) -> bool {
         let tags = match self {
             Self::Look => {
-                "design darstellung erscheinungsbild appearance theme kontrast contrast schriftgröße größe scale zoom kompakt compact oberfläche"
+                "design darstellung erscheinungsbild appearance theme kontrast contrast schriftgröße größe scale zoom kompakt compact oberfläche werkzeugdarstellung werkzeugfenster schwebend floating docked angedockt tool inspector"
             }
             Self::Language => "sprache language deutsch english englisch german international",
             Self::Navigation => {

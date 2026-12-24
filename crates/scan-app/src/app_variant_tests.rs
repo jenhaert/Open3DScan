@@ -8,6 +8,125 @@ use std::sync::{Arc, Mutex};
 #[path = "edit_actions_tests.rs"]
 mod edit_actions_tests;
 
+#[test]
+fn catalog_has_separate_overflow_and_action() {
+    let ctx = egui::Context::default();
+    let mut app = RaptorStudioApp::new(
+        &eframe::CreationContext::_new_kittest(ctx.clone()),
+        Box::new(SnapshotBackend(
+            Arc::new(Mutex::new(fixture())),
+            Default::default(),
+        )),
+        WindowState::default(),
+        None,
+    );
+    app.stage = WorkflowStage::Edit;
+    let mut click_label = |label: &str| {
+        if label == "Koordinaten" {
+            app_frame_events(&mut app, &ctx, vec![egui::Event::Text("Coordinates".into())]);
+        }
+        app_frame(&mut app, &ctx);
+        let shapes = app_frame_events(&mut app, &ctx, vec![]);
+        let pos = shapes
+            .iter()
+            .find(|(t, _)| t == label)
+            .unwrap_or_else(|| panic!("missing {label}"))
+            .1;
+        for pressed in [true, false] {
+            app_frame_events(
+                &mut app,
+                &ctx,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        app_frame(&mut app, &ctx);
+        app_frame(&mut app, &ctx)
+    };
+    assert!(click_label("Werkzeuge suchen").contains("⋯"));
+    let menu = click_label("⋯");
+    assert!(menu.contains("Zu Favoriten hinzufügen"), "{menu}");
+    assert!(menu.contains("Auf Standard zurücksetzen"));
+    assert!(menu.contains("Lasso"));
+    let pinned = click_label("Zu Favoriten hinzufügen");
+    assert!(pinned.contains("Aus Favoriten entfernen"));
+    assert!(pinned.contains("★"));
+    let unpinned = click_label("Aus Favoriten entfernen");
+    assert!(unpinned.contains("Zu Favoriten hinzufügen"));
+    assert!(unpinned.contains("Rechteck"));
+    click_label("Zu Favoriten hinzufügen");
+    assert!(click_label("Auf Standard zurücksetzen").contains("Zu Favoriten hinzufügen"));
+    click_label("Alle Werkzeuge durchsuchen");
+    assert!(!click_label("Koordinaten").contains("⋯"));
+    assert_eq!(app.stage, WorkflowStage::Align);
+}
+
+#[test]
+fn studio_tabs_and_favorites_keep_their_position_on_hover() {
+    let ctx = egui::Context::default();
+    let mut app = RaptorStudioApp::new(
+        &eframe::CreationContext::_new_kittest(ctx.clone()),
+        Box::new(SnapshotBackend(
+            Arc::new(Mutex::new(fixture())),
+            Default::default(),
+        )),
+        WindowState::default(),
+        None,
+    );
+    let mut baseline = None;
+    for stage in [
+        WorkflowStage::Edit,
+        WorkflowStage::Align,
+        WorkflowStage::Mesh,
+        WorkflowStage::Texture,
+        WorkflowStage::Metrology,
+    ] {
+        app.stage = stage;
+        let positions = |frame: Vec<(String, Pos2)>| {
+            [
+                "Bearbeiten",
+                "Ausrichten",
+                "Netz",
+                "Textur",
+                "Messen",
+                "Werkzeuge suchen",
+                "Favoriten",
+            ]
+            .map(|name| {
+                frame
+                    .iter()
+                    .find(|(t, _)| t == name)
+                    .unwrap_or_else(|| panic!("missing {name}"))
+                    .1
+            })
+        };
+        app_frame(&mut app, &ctx);
+        assert!(
+            !app_frame(&mut app, &ctx).contains("Bodenraster umschalten"),
+            "tooltip without hovering the grid"
+        );
+        let before = positions(app_frame_events(&mut app, &ctx, vec![]));
+        assert_eq!(before, *baseline.get_or_insert(before));
+        for pos in before {
+            assert_eq!(
+                before,
+                positions(app_frame_events(
+                    &mut app,
+                    &ctx,
+                    vec![egui::Event::PointerMoved(pos)]
+                ))
+            );
+        }
+    }
+}
+
 #[derive(Default)]
 struct Control {
     fail_enqueue: bool,
@@ -27,7 +146,7 @@ impl ScannerBackend for SnapshotBackend {
             return Ok(());
         }
         if let UiCommand::Mesh(MeshCmd::FillHoles { target, params }) = &command {
-            self.1.lock().unwrap().hole_fills.push((*target, params.clone()));
+            self.1.lock().unwrap().hole_fills.push((*target, *params));
         }
         if matches!(command, UiCommand::Scene(SceneCmd::ShowArchivedVariant(_)))
             && self.1.lock().unwrap().fail_enqueue
@@ -112,6 +231,13 @@ fn app_frame_events(
         },
     );
     out.textures_delta.clear();
+    for shape in &out.shapes {
+        if let egui::epaint::Shape::Text(t) = &shape.shape
+            && t.galley.text() == "Löcher automatisch schließen"
+        {
+            assert!(t.galley.rows.len() <= 2, "tile intrudes into group footer");
+        }
+    }
     out.shapes
         .iter()
         .filter_map(|s| match &s.shape {
@@ -142,6 +268,7 @@ fn actual_app_dispatch_and_disconnect_clear_pending_show() {
     );
     app.mesh_panel = configured_panel(&state.lock().unwrap());
     app.stage = WorkflowStage::Metrology;
+    app.execute_tool(ribbon::catalog::Tool::Variants, &app.backend.snapshot(), &mut vec![], &mut None);
     for fail in [true, false] {
         control.lock().unwrap().fail_enqueue = fail;
         let text = app_frame_events(&mut app, &ctx, vec![]);
@@ -241,12 +368,115 @@ fn actual_hidden_mesh_panel_frames_invalidate_epoch_deletion_and_not_source_or_u
     let text = app_frame(&mut app, &ctx);
     assert!(!text.contains("Gespeicherte Varianten"));
     assert!(!text.contains("Abweichungsanalyse"));
-    assert!(text.contains("Löcher schließen"));
+    assert!(text.contains("Löcher automatisch schließen"));
     app.stage = WorkflowStage::Metrology;
+    app.execute_tool(ribbon::catalog::Tool::Variants, &app.backend.snapshot(), &mut vec![], &mut None);
     let text = app_frame(&mut app, &ctx);
     assert!(text.contains("Gespeicherte Varianten"));
     assert!(text.contains("A wählen"));
-    assert!(text.contains("Abweichungsanalyse"));
+    app.execute_tool(ribbon::catalog::Tool::Deviation, &app.backend.snapshot(), &mut vec![], &mut None);
+    assert!(app_frame(&mut app, &ctx).contains("Abweichungsanalyse"));
+}
+
+#[test]
+fn floating_and_docked_operations_share_values_and_cancel_on_retarget() {
+    use ribbon::catalog::Tool;
+    let ctx=egui::Context::default();
+    let mut snap=fixture();
+    snap.archived_variants.clear();
+    snap.active_node=Some(snap.scene[0].id);
+    let state=Arc::new(Mutex::new(snap.clone()));
+    let sink=Arc::new(Mutex::new(Control::default()));
+    let mut app=RaptorStudioApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()),
+        Box::new(SnapshotBackend(state.clone(),sink.clone())), WindowState::default(),None);
+    let mut commands=vec![];
+    app.execute_tool(Tool::Smooth,&snap,&mut commands,&mut None);
+    assert!(app_frame(&mut app,&ctx).contains("Neue Vorlage"));
+    let parameters=app.mesh_panel.parameters(Tool::Smooth);
+    app.settings.saved.floating_tools=true;
+    app.settings.saved.language=crate::preferences::Language::English;
+    app_frame(&mut app,&ctx);
+    let text=app_frame(&mut app,&ctx);
+    for label in ["New preset", "Apply", "Cancel"] {assert!(text.contains(label), "{text}");}
+    assert_eq!(app.mesh_panel.parameters(Tool::Smooth),parameters);
+    state.lock().unwrap().active_node=Some(snap.scene[1].id);
+    app_frame(&mut app,&ctx);
+    assert!(app.inspected_tool().is_none());
+    assert!(sink.lock().unwrap().edits.is_empty());
+    assert!(commands.iter().all(|c|!matches!(c,UiCommand::Mesh(_)|UiCommand::Edit(_))));
+}
+
+fn mesh_test_app(snap: &AppStateSnapshot) -> RaptorStudioApp {
+    RaptorStudioApp::new(
+        &eframe::CreationContext::_new_kittest(egui::Context::default()),
+        Box::new(SnapshotBackend(
+            Arc::new(Mutex::new(snap.clone())),
+            Default::default(),
+        )),
+        WindowState::default(),
+        None,
+    )
+}
+
+#[test]
+fn mesh_only_reconstruct_requires_raw_support_and_never_fuses_a_mesh() {
+    use ribbon::catalog::Tool::Reconstruct;
+    let mut snap = fixture();
+    snap.archived_variants.clear();
+    snap.active_node = Some(snap.scene[0].id);
+    let mut app = mesh_test_app(&snap);
+    let mut commands = vec![];
+    app.execute_tool(Reconstruct, &snap, &mut commands, &mut None);
+    assert_eq!(
+        app.inspected_tool(),
+        cfg!(feature = "experimental-t14").then_some(Reconstruct)
+    );
+    assert!(app.missing_for_apply(Reconstruct, &snap).is_some());
+    let mut ctx = PanelCtx {
+        snap: &snap,
+        commands: &mut commands,
+        fit_node: &mut None,
+        selected_points: 0,
+        interaction: &mut app.interaction,
+    };
+    assert!(!app.mesh_panel.apply_operation(&mut ctx, Reconstruct));
+    assert!(!commands.iter().any(|c| matches!(c, UiCommand::Mesh(_))));
+}
+
+#[test]
+fn cancel_preserves_generate_draft_across_shared_mesh_controls() {
+    use ribbon::catalog::Tool::{Features, Generate, Reconstruct};
+    use serde_json::json;
+    let mut snap = fixture();
+    snap.archived_variants.clear();
+    snap.scene[0].kind = SceneNodeKind::PointCloud;
+    snap.active_node = Some(snap.scene[0].id);
+    let mut app = mesh_test_app(&snap);
+    let mut commands = vec![];
+    app.execute_tool(Generate, &snap, &mut commands, &mut None);
+    let mut saved = app.mesh_panel.parameters(Generate);
+    saved["resolution"] = json!({"voxel_mm": 0.25});
+    saved["gap"] = json!("small");
+    saved["gap_mm"] = json!(8.0);
+    assert!(app.mesh_panel.restore(Generate, &saved));
+    app.finish_operation(&snap, &mut commands, false);
+    app.execute_tool(Generate, &snap, &mut commands, &mut None);
+    let mut edited = saved.clone();
+    edited["resolution"] = json!({"voxel_mm": 0.5});
+    assert!(app.mesh_panel.restore(Generate, &edited));
+    app.finish_operation(&snap, &mut commands, true);
+
+    app.execute_tool(Reconstruct, &snap, &mut commands, &mut None);
+    let mut reconstruction = app.mesh_panel.parameters(Reconstruct);
+    reconstruction["resolution"] = json!({"voxel_mm": 1.0});
+    assert!(app.mesh_panel.restore(Reconstruct, &reconstruction));
+    app.execute_tool(Features, &snap, &mut commands, &mut None);
+    let mut features = app.mesh_panel.parameters(Features);
+    features["gap"] = json!("off");
+    features["gap_mm"] = json!(4.0);
+    assert!(app.mesh_panel.restore(Features, &features));
+    app.execute_tool(Generate, &snap, &mut commands, &mut None);
+    assert_eq!(app.mesh_panel.parameters(Generate), saved);
 }
 
 #[test]
@@ -292,6 +522,8 @@ fn mesh_ribbon_is_contextual_and_only_auto_fill_edits_the_selected_mesh() {
     press(&mut app, "Löcher füllen");
     assert!(control.lock().unwrap().hole_fills.is_empty());
     press(&mut app, AUTO);
+    assert!(control.lock().unwrap().hole_fills.is_empty(), "opening a tool must not edit geometry");
+    press(&mut app, "Anwenden");
     let control = control.lock().unwrap();
     assert_eq!(control.hole_fills.len(), 1);
     assert_eq!(control.hole_fills[0].0, SceneNodeId(99));

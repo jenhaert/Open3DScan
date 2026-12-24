@@ -77,7 +77,11 @@ fn edit_reasons_and_exact_commands() {
         s.active_node = Some(SceneNodeId(id));
         *state.lock().unwrap() = s;
         assert!(app_frame(&mut app, &ctx).contains(why));
+        let count = control.lock().unwrap().edits.len();
         press(&mut app, &ctx, label);
+        assert_eq!(control.lock().unwrap().edits.len(), count);
+        press(&mut app, &ctx, "OK");
+        assert!(app.inspected_tool().is_none());
     }
     assert!(matches!(
         control.lock().unwrap().edits.as_slice(),
@@ -115,11 +119,12 @@ fn edit_mesh_only_respects_presets_and_does_not_retarget_a_held_click() {
     press(&mut app, &ctx, tab);
     assert_eq!(app.stage, WorkflowStage::Edit);
     let panel_ctx = egui::Context::default();
-    click(&mut app.mesh_panel, &snap, &panel_ctx, "Off");
+    click(&mut app.mesh_panel, &snap, &panel_ctx, "Glättung aus");
     assert!(app_frame(&mut app, &ctx).contains("Glättung aus"));
     press(&mut app, &ctx, MESH);
     assert!(control.lock().unwrap().edits.is_empty());
-    click(&mut app.mesh_panel, &snap, &panel_ctx, "Low");
+    press(&mut app, &ctx, "Abbrechen");
+    click(&mut app.mesh_panel, &snap, &panel_ctx, "Leicht");
     let pos = app_frame_events(&mut app, &ctx, vec![])
         .into_iter()
         .find(|(t, _)| t == MESH)
@@ -148,6 +153,11 @@ fn edit_mesh_only_respects_presets_and_does_not_retarget_a_held_click() {
         "selection changed during click"
     );
     press(&mut app, &ctx, MESH);
+    assert!(control.lock().unwrap().edits.is_empty());
+    press(&mut app, &ctx, "Anwenden");
+    assert!(app.inspected_tool().is_some());
+    press(&mut app, &ctx, "Abbrechen");
+    assert!(app.inspected_tool().is_none());
     assert!(matches!(
         control.lock().unwrap().edits.as_slice(),
         [UiCommand::Mesh(MeshCmd::SmoothMesh {
@@ -165,7 +175,9 @@ fn press(app: &mut RaptorStudioApp, ctx: &egui::Context, label: &str) {
         .find(|(t, _)| t == label)
         .unwrap_or_else(|| panic!("missing {label} in Bearbeiten"))
         .1;
-    assert!(pos.y < 180., "{label} below quick actions: {pos:?}");
+    if matches!(label, CLOUD | MESH) {
+        assert!(pos.y < 180., "{label} below quick actions: {pos:?}");
+    }
     for pressed in [true, false] {
         app_frame_events(
             app,
@@ -365,6 +377,8 @@ fn edit_click_changes_only_selected_geometry() {
         assert_eq!(archive_state(&app), frozen);
         assert_eq!(geometry(&app), before);
         press(&mut app, &ctx, label);
+        assert_eq!(geometry(&app), before);
+        press(&mut app, &ctx, "OK");
         let after = geometry(&app);
         assert_eq!(archive_state(&app), frozen);
         for (i, (a, b)) in before.iter().zip(&after).enumerate() {

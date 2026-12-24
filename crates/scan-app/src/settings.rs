@@ -247,6 +247,10 @@ impl Settings {
                         let mut pct=(self.draft.scale*100.).round() as i32;
                         if ui.add(egui::Slider::new(&mut pct,80..=150).step_by(5.).suffix(" %")).changed(){self.draft.scale=pct as f32/100.;}
                         ui.checkbox(&mut self.draft.compact,t("Kompakte Abstände","Compact spacing"));
+                        ui.add_space(12.);
+                        ui.label(t("Werkzeugdarstellung", "Tool inspector"));
+                        ui.radio_value(&mut self.draft.floating_tools, false, t("Links angedockt", "Docked on the left"));
+                        ui.radio_value(&mut self.draft.floating_tools, true, t("Schwebendes Werkzeugfenster", "Floating tool window"));
                         ui.add_space(10.);ui.weak(t("Die Darstellung ändert sich beim Übernehmen. Die Messfarben bleiben erhalten.","Applied on save. Measurement colors remain unchanged."));
                     },
                     Page::Language=>{
@@ -325,6 +329,7 @@ impl Settings {
                         self.draft.design = defaults.design;
                         self.draft.scale = defaults.scale;
                         self.draft.compact = defaults.compact;
+                        self.draft.floating_tools = defaults.floating_tools;
                     }
                     Page::Performance => {
                         self.draft.performance = defaults.performance;
