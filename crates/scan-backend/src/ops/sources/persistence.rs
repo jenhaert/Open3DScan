@@ -53,8 +53,23 @@ fn compress_sources(sources: &[TsdfSource]) -> io::Result<Vec<u8>> {
 
 fn write_sources(sources: &[TsdfSource], mut out: impl Write) -> io::Result<()> {
     out.write_all(b"SCNSRC01")?;
+    write_bindings(sources, None, out)
+}
+
+/// A point-cloud branch usually needs different support and pose but shares
+/// its TSDF. After timeline seek the old volume must be stored independently.
+pub(crate) fn write_original_sources(
+    sources: &[TsdfSource], current: &[TsdfSource], out: impl Write,
+) -> io::Result<()> {
+    write_bindings(sources, Some(current), out)
+}
+
+fn write_bindings(sources: &[TsdfSource], current: Option<&[TsdfSource]>, mut out: impl Write) -> io::Result<()> {
     out.write_all(&(sources.len() as u32).to_le_bytes())?;
     for s in sources {
+        if s.support.len() != s.owners.len() {
+            return Err(invalid("source support length mismatch"));
+        }
         out.write_all(&s.origin.0.to_le_bytes())?;
         out.write_all(&[u8::from(s.original)])?;
         for f in s.pose.r.iter().flatten().chain(&s.pose.t) {
@@ -66,10 +81,16 @@ fn write_sources(sources: &[TsdfSource], mut out: impl Write) -> io::Result<()> 
                 out.write_all(&f.to_le_bytes())?;
             }
         }
-        s.volume
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .write_snapshot(&mut out)?;
+        let volume = s.volume.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(current) = current {
+            let shared = current.iter().position(|c| c.origin == s.origin && Arc::ptr_eq(&c.volume, &s.volume));
+            out.write_all(&[u8::from(volume.metric_noise_enabled())])?;
+            out.write_all(&shared.map_or(u64::MAX, |i| i as u64).to_le_bytes())?;
+            if shared.is_some() {
+                continue;
+            }
+        }
+        volume.write_snapshot(&mut out)?;
     }
     Ok(())
 }
@@ -97,6 +118,14 @@ fn read_sources(mut r: io::Take<impl Read>) -> io::Result<Vec<TsdfSource>> {
     if &bytes::<8>(&mut r)? != b"SCNSRC01" {
         return Err(invalid("unsupported reconstruction payload"));
     }
+    read_bindings(r, None)
+}
+
+pub(crate) fn read_original_sources(data: &[u8], current: &[TsdfSource]) -> io::Result<Vec<TsdfSource>> {
+    read_bindings(data.take(data.len() as u64), Some(current))
+}
+
+fn read_bindings(mut r: io::Take<impl Read>, current: Option<&[TsdfSource]>) -> io::Result<Vec<TsdfSource>> {
     let count = u32::from_le_bytes(bytes(&mut r)?);
     let mut sources = Vec::new();
     for _ in 0..count {
@@ -147,7 +176,21 @@ fn read_sources(mut r: io::Take<impl Read>) -> io::Result<Vec<TsdfSource>> {
             support.push(p);
             owners.push(owner);
         }
-        let volume = Arc::new(Mutex::new(TsdfVolume::read_snapshot(&mut r)?));
+        let volume = if let Some(current) = current {
+            let noise = bytes::<1>(&mut r)?[0];
+            if noise > 1 { return Err(invalid("invalid source noise policy")); }
+            let index = u64::from_le_bytes(bytes(&mut r)?);
+            let volume = if index == u64::MAX {
+                Arc::new(Mutex::new(TsdfVolume::read_snapshot(&mut r)?))
+            } else {
+                usize::try_from(index).ok().and_then(|i| current.get(i))
+                    .filter(|s| s.origin == origin).ok_or_else(|| invalid("invalid source reference"))?.volume.clone()
+            };
+            volume.lock().unwrap().set_metric_noise(noise == 1);
+            volume
+        } else {
+            Arc::new(Mutex::new(TsdfVolume::read_snapshot(&mut r)?))
+        };
         sources.push(TsdfSource {
             origin,
             original: original != 0,

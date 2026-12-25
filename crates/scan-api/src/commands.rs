@@ -324,6 +324,12 @@ pub enum ProjectCmd {
     NewProject,
     OpenProject(PathBuf),
     SaveProject(PathBuf),
+    /// Activate a new working node from the read-only source child of `node`.
+    CloneOriginal { node: SceneNodeId, epoch: u64 },
+    /// Count serialized project bytes on the worker, without writing a file.
+    EstimateProject { request: u64, epoch: u64 },
+    /// Create a new standalone working-state copy without rebinding quick save.
+    SaveCompactCopy { path: PathBuf, epoch: u64 },
     ExportNode {
         target: SceneNodeId,
         format: ExportFormat,

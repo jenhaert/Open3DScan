@@ -160,6 +160,7 @@ impl MockScannerBackend {
         self.state.active_node = Some(cloud_id);
         self.state.markers = demo_markers;
         self.state.device.detected_markers = self.state.markers.len();
+        self.store.retain_original(&mut self.state, cloud_id, true);
     }
 
     /// Drive the real AE controller from a synthetic scene-brightness signal so the

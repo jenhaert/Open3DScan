@@ -7,6 +7,8 @@ use std::sync::{Arc, Mutex};
 
 #[path = "edit_actions_tests.rs"]
 mod edit_actions_tests;
+#[path = "original_cloud_tests.rs"]
+mod original_cloud_tests;
 
 #[test]
 fn catalog_has_separate_overflow_and_action() {
@@ -130,9 +132,11 @@ fn studio_tabs_and_favorites_keep_their_position_on_hover() {
 
 #[derive(Default)]
 struct Control {
+    snapshot_reads: usize,
     fail_enqueue: bool,
     suspension: Vec<bool>,
     edits: Vec<UiCommand>,
+    projects: Vec<ProjectCmd>,
     events: Vec<BackendEvent>,
     hole_fills: Vec<(SceneNodeId, HoleFillParams)>,
 }
@@ -140,9 +144,13 @@ struct SnapshotBackend(Arc<Mutex<AppStateSnapshot>>, Arc<Mutex<Control>>);
 impl ScannerBackend for SnapshotBackend {
     fn tick(&mut self, _: f32) {}
     fn snapshot(&self) -> AppStateSnapshot {
+        self.1.lock().unwrap().snapshot_reads += 1;
         self.0.lock().unwrap().clone()
     }
     fn send(&mut self, command: UiCommand) -> Result<(), String> {
+        if let UiCommand::Project(project) = &command {
+            self.1.lock().unwrap().projects.push(project.clone());
+        }
         if let UiCommand::Capture(CaptureCmd::SetIdleButtonsSuspended(value)) = &command {
             let mut control = self.1.lock().unwrap();
             control.suspension.push(*value);

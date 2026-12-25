@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use std::sync::Mutex;
 mod persistence;
 pub(crate) use persistence::{decode_sources, encode_sources, freeze_sources};
+pub(super) use persistence::{read_original_sources, write_original_sources};
 
 #[derive(Clone)]
 pub(crate) struct TsdfSource {

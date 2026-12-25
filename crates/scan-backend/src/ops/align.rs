@@ -500,6 +500,7 @@ pub(super) fn handle_align_cmd(
                 transform: identity_mat4(),
             });
             state.active_node = Some(merged_id);
+            store.retain_original(state, merged_id, false);
             state.device.total_points = state
                 .scene
                 .iter()
