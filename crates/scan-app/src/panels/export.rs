@@ -804,6 +804,7 @@ mod portable_ui_tests {
                         },
                     ],
                     integrity_report: Some(report.clone()),
+                    color_keyframes: Vec::new(),
                     cylinders: Vec::new(),
                 },
             )

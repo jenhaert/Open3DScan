@@ -879,6 +879,8 @@ pub fn triangulate_stereo_laser(
 /// Triangulated 3D laser point tagged with its calibrated laser plane index and IR1 image row.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TriangulatedLaserPoint {
+    /// Absolute IR2 column mismatch of the accepted match, in pixels (not depth σ).
+    pub match_error_px: f32,
     pub plane_index: u8,
     pub row: u32,
     pub point_mm: [f64; 3],
@@ -1147,6 +1149,7 @@ pub fn triangulate_stereo_laser_masked_labeled(
                 matches.push((
                     key,
                     TriangulatedLaserPoint {
+                        match_error_px: score as f32,
                         plane_index,
                         row: peak.row,
                         point_mm: point,
@@ -1301,6 +1304,11 @@ mod stereo_regressions {
                 peak_intensity: 220,
             });
         }
+        let mut shifted = right.clone();
+        for peak in &mut shifted { peak.subpixel_col += 0.25; }
+        let labeled = triangulate_stereo_laser_masked_labeled(std::slice::from_ref(&left), &[shifted], &[], &[], &c, 100., 550.);
+        assert!(!labeled.is_empty());
+        assert!(labeled.iter().all(|p| (p.match_error_px - 0.25).abs() < 0.001));
         let pts = triangulate_stereo_laser(&[left], &[right], &c);
         // One ray has two equally plausible plane projections in this synthetic layout.
         assert_eq!(pts.len(), 3);
@@ -1405,6 +1413,7 @@ mod stereo_regressions {
             pts.push(TriangulatedLaserPoint {
                 plane_index: 0,
                 row: 100 + i * 4,
+                match_error_px: 0.1,
                 point_mm: [10.0, i as f64 * 0.8, 250.0],
             });
         }
@@ -1412,17 +1421,20 @@ mod stereo_regressions {
         pts.push(TriangulatedLaserPoint {
             plane_index: 0,
             row: 200,
+            match_error_px: 0.1,
             point_mm: [10.0, 80.0, 320.0],
         });
         // Isolated 2-row noise glitch on plane 1
         pts.push(TriangulatedLaserPoint {
             plane_index: 1,
             row: 120,
+            match_error_px: 0.1,
             point_mm: [20.0, 10.0, 260.0],
         });
         pts.push(TriangulatedLaserPoint {
             plane_index: 1,
             row: 124,
+            match_error_px: 0.1,
             point_mm: [20.0, 10.8, 260.0],
         });
         let filtered = filter_contiguous_laser_stripes(pts, 12, 5.0, 3);

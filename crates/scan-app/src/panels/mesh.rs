@@ -58,13 +58,34 @@ fn reconstruction(command: MeshCmd, limit: Option<f32>) -> UiCommand {
     })
 }
 
+#[cfg(feature = "experimental-t14")]
+use scan_api::ReplayMethod;
+
+#[cfg(feature = "experimental-t14")]
+fn replay_label(method: ReplayMethod, de: bool) -> &'static str {
+    match method {
+        ReplayMethod::Ray => tr(de, "Referenz · Strahl", "Baseline · ray"),
+        ReplayMethod::Surface => tr(de, "Referenz · Normale", "Baseline · normal"),
+        ReplayMethod::Huber => tr(de, "Gewichtet · Huber", "Weighted · Huber"),
+        ReplayMethod::Legacy => tr(de, "Altformat · gewichtet", "Legacy · weighted"),
+        ReplayMethod::Restore(_) => tr(de, "Huber-Rezept wiederholen", "Repeat Huber recipe"),
+    }
+}
+
 pub struct MeshPanel {
     gap_mode: GapMode,
     gap_mm: f32,
     precision: precision::Editor,
     features: features::AutoEditor,
     #[cfg(feature = "experimental-t14")]
-    measured_dialog: super::file_dialog::AsyncFileDialog<(u64, ResolutionMode)>,
+    measured_dialog: super::file_dialog::AsyncFileDialog<(
+        u64,
+        ResolutionMode,
+        ReplayMethod,
+        Option<scan_api::SceneNodeId>,
+    )>,
+    #[cfg(feature = "experimental-t14")]
+    replay: ReplayMethod,
     variants: variants::SavedVariants,
     analysis_reference: Option<scan_api::SceneNodeId>,
     reference_epoch: Option<u64>,
@@ -93,6 +114,8 @@ impl Default for MeshPanel {
         Self {
             #[cfg(feature = "experimental-t14")]
             measured_dialog: Default::default(),
+            #[cfg(feature = "experimental-t14")]
+            replay: ReplayMethod::Ray,
             variants: variants::SavedVariants::default(),
             precision: Default::default(),
             features: Default::default(),
@@ -712,9 +735,11 @@ impl MeshPanel {
         if let Some(result) = self.measured_dialog.poll(ui.ctx())
             && let Some(raw) = result.path
             && result.payload.0 == ctx.snap.project_epoch
+            && result.payload.3 == ctx.snap.active_node
         {
             ctx.commands
                 .push(UiCommand::Mesh(MeshCmd::ReconstructMeasured {
+                    method: result.payload.2,
                     derived: raw.with_extension("raptor-derv"),
                     raw,
                     project_epoch: result.payload.0,
@@ -726,10 +751,79 @@ impl MeshPanel {
                 ui,
                 tr(
                     de,
-                    "Qualitätsgewichtete Wiederrekonstruktion (experimentell)",
-                    "Quality-weighted reconstruction (experimental)",
+                    "Offline-Vergleich (experimentell)",
+                    "Offline comparison (experimental)",
                 ),
             );
+            let mut methods = vec![
+                ReplayMethod::Ray,
+                ReplayMethod::Surface,
+                ReplayMethod::Huber,
+                ReplayMethod::Legacy,
+            ];
+            if let Some(node) = ctx.snap.active_node {
+                methods.push(ReplayMethod::Restore(node));
+            }
+            let choices: Vec<_> = methods
+                .into_iter()
+                .map(|m| (m, replay_label(m, de)))
+                .collect();
+            crate::ui_kit::fields::choice(ui, &mut self.replay, &choices);
+            ui.small(tr(de,"Nur der Raw-Knopf erzeugt ein separates Netz. Keine Lochfüllung oder Oktree-Optionen. Raster ≠ Genauigkeit.","Only the raw button creates a separate replay mesh. No filling or octree options. Grid size ≠ accuracy."));
+            ui.label(match self.replay {
+                ReplayMethod::Ray => tr(de,"Laser v3 · gleiche Gewichte, ohne σ.","Laser v3 · unit weights, no σ."),
+                ReplayMethod::Legacy => tr(de,"Derived mit Posen, Normalen und σ. Keine v3-Modellprüfung.","Derived with poses, normals and σ. No v3 model check."),
+                _ => tr(de,"Laser v3 + externe .laser-model mit validierten Normalen, Gruppen und σ. Kein Modell mitgeliefert. Bindung wird beim Laden geprüft.","Laser v3 + external .laser-model with validated normals, groups and σ. No model supplied. Binding checked on load."),
+            });
+            if matches!(self.replay, ReplayMethod::Restore(_)) {
+                ui.small(tr(
+                    de,
+                    "Originalnetz, Originaldateien und identisches Raster wählen.",
+                    "Select the original mesh, original files and identical grid.",
+                ));
+            }
+            if let Some(p) = &ctx.snap.voxel_preview
+                && p.project_epoch == ctx.snap.project_epoch
+                && Some(p.node) == ctx.snap.active_node
+            {
+                let [lo, hi] = p.effective_mm;
+                let count = p.rejected.map_or_else(
+                    || tr(de, "nicht erhoben", "not tracked").into(),
+                    |n| n.to_string(),
+                );
+                ui.label(format!(
+                    "{}: {} · {lo:.3}–{hi:.3} mm",
+                    tr(de, "Ergebnis", "Result"),
+                    replay_label(p.method, de)
+                ));
+                if let Some(f) = p.replay_frames {
+                    ui.small(format!(
+                        "{}: {} / {}",
+                        tr(de, "Bilder genutzt / ohne Pose", "Frames used / untracked"),
+                        f.used,
+                        f.untracked
+                    ));
+                    if p.method != ReplayMethod::Ray {
+                        ui.small(format!(
+                            "{}: {}",
+                            tr(
+                                de,
+                                "Gruppenwiederholungen ausgelassen",
+                                "Repeated groups skipped"
+                            ),
+                            f.correlated
+                        ));
+                    }
+                }
+                ui.small(format!(
+                    "{}: {count}",
+                    tr(
+                        de,
+                        "Robust verworfene Zellbeiträge",
+                        "Robustly rejected cell contributions"
+                    )
+                ));
+            }
             use crate::interaction::VoxelDisplay;
             ui.label(tr(de, "Voxel im 3D-View", "Voxels in 3D view"));
             if let Some(display) = segmented_pills(
@@ -774,7 +868,11 @@ impl MeshPanel {
             {
                 ctx.interaction.focus_voxels = true;
             }
-            ui.label(tr(de,"Wähle die Raw-Datei. Der gleichnamige Derived-Sidecar muss gültige Posen, Normalen und Messunsicherheiten enthalten.","Choose a raw file. Its matching derived sidecar must contain valid poses, normals and uncertainties."));
+            ui.label(tr(
+                de,
+                "Raw und gleichnamige .raptor-derv erforderlich.",
+                "Requires raw and matching .raptor-derv.",
+            ));
             let mode = self.resolution_mode;
             let valid = match mode {
                 ResolutionMode::Fixed { voxel_mm } => {
@@ -792,10 +890,29 @@ impl MeshPanel {
                     }
                 }
             };
+            let baseline_adaptive =
+                matches!(self.replay, ReplayMethod::Ray | ReplayMethod::Surface)
+                    && matches!(mode, ResolutionMode::Adaptive { .. });
+            let stale =
+                matches!(self.replay,ReplayMethod::Restore(id) if Some(id)!=ctx.snap.active_node);
+            if baseline_adaptive {
+                ui.label(tr(
+                    de,
+                    "Für die Referenz festes Raster wählen.",
+                    "Select a fixed grid for the baseline.",
+                ));
+            }
+            if stale {
+                ui.label(tr(
+                    de,
+                    "Ziel geändert. Verfahren neu wählen.",
+                    "Target changed. Select method again.",
+                ));
+            }
             if primary_button(
                 ui,
                 tr(de, "Raw/Derived rekonstruieren", "Reconstruct raw/derived"),
-                valid && !self.measured_dialog.is_open(),
+                valid && !baseline_adaptive && !stale && !self.measured_dialog.is_open(),
             )
             .clicked()
             {
@@ -804,7 +921,12 @@ impl MeshPanel {
                     "",
                     "raptor-raw",
                     "Raptor Raw",
-                    (ctx.snap.project_epoch, mode),
+                    (
+                        ctx.snap.project_epoch,
+                        mode,
+                        self.replay,
+                        ctx.snap.active_node,
+                    ),
                 );
             }
         });

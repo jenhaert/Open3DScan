@@ -69,11 +69,22 @@ pub(super) fn handle_point_edit_cmd(
                 EditCmd::RemoveOutliers { std_ratio, .. }
                 | EditCmd::PreviewCleanup {
                     std_ratio: Some(std_ratio), min_island_ratio: None, min_quality: None, ..
-                } => editing::remove_statistical_outliers(
-                    &pts(),
-                    16,
-                    std_ratio.clamp(0.2, 10.0) as f64,
-                ),
+                } => {
+                    // Keep support aligned with the ROI, not with the parent indices.
+                    let quality = match &buf.quality {
+                        Some(q) if q.len() != buf.positions.len() => {
+                            return Err("Target cloud has mismatched scan quality data".into());
+                        }
+                        Some(q) => Some(selected.iter().map(|&i| q[i]).collect::<Vec<_>>()),
+                        None => None,
+                    };
+                    editing::supported_inliers(
+                        &pts(),
+                        16,
+                        std_ratio.clamp(0.2, 10.0) as f64,
+                        quality.as_deref(),
+                    )?
+                }
                 EditCmd::RemoveIsolatedComponents { min_ratio, .. }
                 | EditCmd::PreviewCleanup {
                     std_ratio: None, min_island_ratio: Some(min_ratio), min_quality: None, ..
@@ -114,6 +125,11 @@ pub(super) fn handle_point_edit_cmd(
                         .as_ref()
                         .filter(|q| q.len() == buf.positions.len())
                         .ok_or("Target cloud has no valid scan quality data")?;
+                    if !min_quality.is_finite()
+                        || selected.iter().any(|&i| !(0.0..=1.0).contains(&quality[i]))
+                    {
+                        return Err("Invalid geometric quality or threshold".into());
+                    }
                     selected
                         .iter()
                         .enumerate()
@@ -382,6 +398,15 @@ pub(super) fn handle_point_edit_cmd(
                 return Err("Target node is not a point cloud".into());
             };
             let n = buf_arc.positions.len();
+            if min_quality.is_some_and(|t| {
+                !t.is_finite()
+                    || buf_arc
+                        .quality
+                        .as_ref()
+                        .is_none_or(|q| q.len() != n || q.iter().any(|v| !(0.0..=1.0).contains(v)))
+            }) {
+                return Err("Missing or invalid geometric quality".into());
+            }
             let mut to_remove = vec![false; n];
             if std_ratio.is_some() || min_island_ratio.is_some() {
                 let pts64: Vec<[f64; 3]> = buf_arc
@@ -390,11 +415,12 @@ pub(super) fn handle_point_edit_cmd(
                     .map(|p| [p[0] as f64, p[1] as f64, p[2] as f64])
                     .collect();
                 if let Some(sr) = std_ratio {
-                    let keep = editing::remove_statistical_outliers(
+                    let keep = editing::supported_inliers(
                         &pts64,
                         16,
                         sr.clamp(0.2, 10.0) as f64,
-                    );
+                        buf_arc.quality.as_deref(),
+                    )?;
                     let mut kept = vec![false; n];
                     for idx in keep {
                         if let Some(slot) = kept.get_mut(idx) {
@@ -452,8 +478,12 @@ pub(super) fn handle_point_edit_cmd(
                 .map(|p| [p[0] as f64, p[1] as f64, p[2] as f64])
                 .collect();
             let before = pts64.len();
-            let keep =
-                editing::remove_statistical_outliers(&pts64, 16, std_ratio.clamp(0.2, 10.0) as f64);
+            let keep = editing::supported_inliers(
+                &pts64,
+                16,
+                std_ratio.clamp(0.2, 10.0) as f64,
+                buf_arc.quality.as_deref(),
+            )?;
             if keep.len() == buf_arc.positions.len() && !buf_arc.selected.iter().any(|&s| s) {
                 return Ok(());
             }
@@ -508,6 +538,9 @@ pub(super) fn handle_point_edit_cmd(
             };
             if qual.len() != buf_arc.positions.len() {
                 return Err("Target cloud has mismatched scan quality data".into());
+            }
+            if !min_quality.is_finite() || qual.iter().any(|v| !(0.0..=1.0).contains(v)) {
+                return Err("Invalid geometric quality or threshold".into());
             }
             let threshold = min_quality.clamp(0.0, 1.0);
             let before = buf_arc.positions.len();
@@ -579,6 +612,7 @@ mod tests {
                 min_quality: threshold,
             }),
         };
+        assert!(handle_point_edit_cmd(&mut store, &mut state, &mut events, command(f32::NAN)).is_err());
         handle_point_edit_cmd(&mut store, &mut state, &mut events, command(0.0)).unwrap();
         assert!(Arc::ptr_eq(&original, &store.clouds[&id]));
         assert!(events.is_empty());
@@ -785,6 +819,106 @@ mod tests {
         .unwrap();
         assert!(!store.clouds[&id].selected.iter().any(|&s| s));
         assert_eq!(store.clouds[&id].positions.len(), 3);
+    }
+
+    #[test]
+    fn roi_outliers_protect_supported_observations_in_preview_and_apply() {
+        let target = SceneNodeId(2);
+        let mut positions = vec![[-100., 0., 0.]];
+        positions.extend((0..100).map(|i| [(i % 10) as f32, (i / 10) as f32, 0.]));
+        positions.extend([[100., 0., 0.], [200., 0., 0.]]);
+        let mut q = vec![0.1; positions.len()];
+        q[102] = 0.95;
+        let mut selected = vec![true; positions.len()];
+        selected[0] = false;
+        let input = Arc::new(PointCloudBuffer {
+            positions, quality: Some(q), selected, revision: 1, ..Default::default()
+        });
+        for preview in [true, false] {
+            let mut store = SceneStore::default();
+            store.clouds.insert(target, input.clone());
+            let command = if preview {
+                EditCmd::PreviewCleanup { target, std_ratio: Some(2.), min_quality: None, min_island_ratio: None }
+            } else {
+                EditCmd::RemoveOutliers { target, std_ratio: 2. }
+            };
+            handle_point_edit_cmd(&mut store, &mut AppStateSnapshot::default(), &mut vec![],
+                EditCmd::OnSelection { target, epoch: 0, revision: 1, command: Box::new(command) }).unwrap();
+            let out = &store.clouds[&target];
+            if preview {
+                assert!(!out.selected[0] && out.selected[101] && !out.selected[102]);
+            } else {
+                assert_eq!(out.positions[0], input.positions[0]);
+                assert!(!out.positions.contains(&input.positions[101]));
+                assert!(out.positions.contains(&input.positions[102]));
+            }
+        }
+    }
+
+    #[test]
+    fn preview_apply_use_same_support_and_invalid_threshold_is_atomic() {
+        let mut store = SceneStore::default();
+        let mut state = AppStateSnapshot::default();
+        let mut events = vec![];
+        let target = SceneNodeId(2);
+        let mut p: Vec<_> = (0..100)
+            .map(|i| [(i % 10) as f32, (i / 10) as f32, 0.])
+            .collect();
+        p.extend([[100., 0., 0.], [200., 0., 0.]]);
+        let mut q = vec![0.1; 102];
+        q[101] = 0.95;
+        store.clouds.insert(
+            target,
+            Arc::new(PointCloudBuffer {
+                positions: p.clone(),
+                quality: Some(q),
+                ..Default::default()
+            }),
+        );
+        let preview = |min_quality| EditCmd::PreviewCleanup {
+            target,
+            std_ratio: Some(2.),
+            min_quality,
+            min_island_ratio: None,
+        };
+        handle_point_edit_cmd(&mut store, &mut state, &mut events, preview(None)).unwrap();
+        let mask = store.clouds[&target].selected.clone();
+        assert!(mask[100] && !mask[101]);
+        handle_point_edit_cmd(
+            &mut store,
+            &mut state,
+            &mut events,
+            EditCmd::RemoveOutliers {
+                target,
+                std_ratio: 2.,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            store.clouds[&target].positions,
+            p.into_iter()
+                .zip(mask)
+                .filter_map(|(p, m)| (!m).then_some(p))
+                .collect::<Vec<_>>()
+        );
+        let before = store.clouds[&target].clone();
+        assert!(
+            handle_point_edit_cmd(&mut store, &mut state, &mut events, preview(Some(f32::NAN)))
+                .is_err()
+        );
+        assert!(
+            handle_point_edit_cmd(
+                &mut store,
+                &mut state,
+                &mut events,
+                EditCmd::RemoveLowQualityPoints {
+                    target,
+                    min_quality: f32::NAN
+                }
+            )
+            .is_err()
+        );
+        assert!(Arc::ptr_eq(&before, &store.clouds[&target]));
     }
 
     #[test]

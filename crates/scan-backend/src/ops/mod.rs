@@ -3,16 +3,16 @@
 
 mod align;
 mod edit;
+mod features;
 #[cfg(test)]
 mod goal_stress_tests;
 mod mesh;
 mod metrology;
-mod precision;
-mod features;
-mod project;
 mod originals;
 #[cfg(test)]
 pub(crate) mod metrology_fit_tests;
+mod precision;
+mod project;
 #[cfg(test)]
 pub(crate) mod source_workflow_tests;
 #[cfg(test)]
@@ -91,7 +91,9 @@ pub fn handle_edit_cmd(
         EditCmd::AlignScans { sources, .. } => sources.iter().skip(1).any(protected),
         _ => filtered.as_ref().is_some_and(protected),
     };
-    if blocked { return Err(precision::LOCKED.into()); }
+    if blocked {
+        return Err(precision::LOCKED.into());
+    }
     let before = edit_undo_label(&cmd).map(|label| store.capture_snapshot(state, label));
     let events_before = events.len();
     let scene_len_before = state.scene.len();
@@ -133,6 +135,7 @@ pub(crate) struct SceneSnapshot {
     active_node: Option<SceneNodeId>,
     markers: Vec<DetectedMarker>,
     iterations: HashMap<SceneNodeId, Vec<scan_io::project::ProjectIteration>>,
+    branch_recipes: Vec<Arc<[u8]>>,
     mesh_report: Option<scan_api::MeshQualityReport>,
     mesh_report_node: Option<SceneNodeId>,
     precision_history: Vec<scan_api::PrecisionRevision>,
@@ -173,6 +176,10 @@ pub struct SceneStore {
     /// node/iteration (for example Arm → Stop before scanning). Absolute paths in
     /// memory; portable serialization rewrites them to bundled entry names.
     pub(crate) capture_dependencies: Vec<scan_io::project::ProjectDependency>,
+    /// Immutable capture evidence, independent of geometry undo/redo and crop masks.
+    pub(crate) color_keyframes: Vec<scan_io::project::ColorKeyframe>,
+    /// Append-only recipes, independent of geometry undo. Validate with Branch::restore before use.
+    pub branch_recipes: Vec<Arc<[u8]>>,
     /// Shared TSDF mesh resolution mode (see `scan_api::resolution`). Adaptive fusion
     /// is not implemented yet: the mode is stored, persisted and displayed only.
     pub mesh_resolution: ResolutionMode,
@@ -183,7 +190,9 @@ pub struct SceneStore {
 
 impl SceneStore {
     pub(crate) fn select_archived_variant(
-        &self, state: &mut AppStateSnapshot, selection: scan_api::ArchivedVariantSelection,
+        &self,
+        state: &mut AppStateSnapshot,
+        selection: scan_api::ArchivedVariantSelection,
     ) -> Result<(), String> {
         let (report, selected_detail) = self.archived_variant_report(state, selection)?;
         state.mesh_report = Some(report);
@@ -197,7 +206,9 @@ impl SceneStore {
     }
 
     pub(crate) fn show_archived_variant(
-        &self, state: &mut AppStateSnapshot, request: scan_api::ArchivedVariantShow,
+        &self,
+        state: &mut AppStateSnapshot,
+        request: scan_api::ArchivedVariantShow,
     ) -> Result<(), String> {
         if let Some(peer) = request.peer {
             if peer.result_node == request.selection.result_node {
@@ -219,21 +230,36 @@ impl SceneStore {
     }
 
     fn archived_variant_report(
-        &self, state: &AppStateSnapshot, selection: scan_api::ArchivedVariantSelection,
-    ) -> Result<(scan_api::MeshQualityReport, Option<scan_api::ArchivedVariantDetail>), String> {
+        &self,
+        state: &AppStateSnapshot,
+        selection: scan_api::ArchivedVariantSelection,
+    ) -> Result<
+        (
+            scan_api::MeshQualityReport,
+            Option<scan_api::ArchivedVariantDetail>,
+        ),
+        String,
+    > {
         if selection.project_epoch != state.project_epoch {
             return Err("Stale archived selection from another project generation".into());
         }
-        let record = self.iterations.get(&selection.result_node)
+        let record = self
+            .iterations
+            .get(&selection.result_node)
             .and_then(|records| records.iter().find(|r| r.id == selection.iteration_id))
             .ok_or("Archived result/iteration not found in current project")?;
-        let detail = record.detail.as_ref().ok_or("Iteration has no archived detail")?;
+        let detail = record
+            .detail
+            .as_ref()
+            .ok_or("Iteration has no archived detail")?;
         if detail.result_node_id != selection.result_node.0
             || !self.meshes.contains_key(&selection.result_node)
-            || !state.scene.iter().any(|n| n.id == selection.result_node) {
+            || !state.scene.iter().any(|n| n.id == selection.result_node)
+        {
             return Err("Archived result binding missing in current project".into());
         }
-        let decoded = scan_io::variant_codec::Report::decode(&detail.report).map_err(|e| e.to_string())?;
+        let decoded =
+            scan_io::variant_codec::Report::decode(&detail.report).map_err(|e| e.to_string())?;
         let report = mesh::archive_codec::report_api(&decoded)?;
         let selected_detail = mesh::archive_codec::selected_detail(record)?;
         Ok((report, selected_detail))
@@ -280,6 +306,7 @@ impl SceneStore {
         // Result-owned rich archives are deleted with their geometry; legacy
         // source-owned scalar records remain readable when a source is removed.
         self.iterations.remove(&id);
+        self.branch_recipes.retain(|r| project::recipe_owner(r) != Some(id));
         state.archived_variants.retain(|v| v.result_node != id);
         if state.mesh_report_node == Some(id) {
             state.mesh_report = None;
@@ -333,6 +360,7 @@ impl SceneStore {
             active_node: state.active_node,
             markers: state.markers.clone(),
             iterations: self.iterations.clone(),
+            branch_recipes: self.branch_recipes.clone(),
             mesh_report: state.mesh_report.clone(),
             mesh_report_node: state.mesh_report_node,
             precision_history: state.precision_history.clone(),
@@ -384,6 +412,7 @@ impl SceneStore {
         state.active_node = snap.active_node;
         state.markers = snap.markers;
         self.iterations = snap.iterations;
+        self.branch_recipes = snap.branch_recipes;
         state.mesh_report = snap.mesh_report;
         state.mesh_report_node = snap.mesh_report_node;
         state.precision_history = snap.precision_history;

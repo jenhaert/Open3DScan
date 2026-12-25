@@ -320,6 +320,85 @@ fn node(id: u64, cloud: bool) -> ProjectNode {
         iterations: vec![],
     }
 }
+
+#[test]
+fn quality_view_follows_visible_cloud_across_workspaces() {
+    let mut cloud = node(1, true);
+    cloud.quality = Some(vec![0.; cloud.positions.len()]);
+    let path = std::env::temp_dir().join(format!("quality-view-{}.raptor-proj", std::process::id()));
+    RaptorProject {
+        active_node_id: Some(2),
+        nodes: vec![cloud, node(2, false), node(3, true)],
+    }
+    .save(std::fs::File::create_new(&path).unwrap())
+    .unwrap();
+    let mut backend = scan_backend::MockScannerBackend::new();
+    backend
+        .send(UiCommand::Project(ProjectCmd::OpenProject(path.clone())))
+        .unwrap();
+    std::fs::remove_file(path).unwrap();
+    let ctx = egui::Context::default();
+    let mut app = RaptorStudioApp::new(
+        &eframe::CreationContext::_new_kittest(ctx.clone()),
+        Box::new(backend),
+        WindowState::default(),
+        None,
+    );
+    app.settings.saved.language = crate::preferences::Language::Deutsch;
+    for stage in WorkflowStage::ALL {
+        let mut commands = vec![];
+        app.set_stage(stage, &app.backend.snapshot(), &mut commands);
+        assert_eq!(app.stage, stage);
+        assert!(!commands.iter().any(|cmd| matches!(
+            cmd, UiCommand::Scene(SceneCmd::SetShadingMode(_))
+        )));
+        app.backend
+            .send(UiCommand::Scene(SceneCmd::SetShadingMode(ShadingMode::Solid)))
+            .unwrap();
+        app_frame(&mut app, &ctx);
+        press(&mut app, &ctx, "Qualität");
+        assert_eq!(app.stage, stage);
+        assert_eq!(app.backend.snapshot().shading_mode, ShadingMode::ScanQuality);
+        assert_eq!(app.backend.snapshot().active_node, Some(SceneNodeId(2)));
+    }
+    app.settings.saved.language = crate::preferences::Language::English;
+    app_frame(&mut app, &ctx);
+    press(&mut app, &ctx, "Solid");
+    press(&mut app, &ctx, "Quality");
+    assert_eq!(app.backend.snapshot().shading_mode, ShadingMode::ScanQuality);
+
+    // The remaining visible cloud has no quality. Do not colour it as 50%.
+    app.backend
+        .send(UiCommand::Scene(SceneCmd::SetNodeVisible(SceneNodeId(1), false)))
+        .unwrap();
+    press(&mut app, &ctx, "Solid");
+    press(&mut app, &ctx, "Quality");
+    assert_eq!(app.backend.snapshot().shading_mode, ShadingMode::Solid);
+
+    // Split alignment renders its own pair, independent of scene visibility.
+    app.set_stage(WorkflowStage::Align, &app.backend.snapshot(), &mut vec![]);
+    app.interaction.split_align.active = true;
+    app.interaction.split_align.left_node = Some(SceneNodeId(3));
+    app.interaction.split_align.right_node = Some(SceneNodeId(1));
+    app_frame(&mut app, &ctx);
+    press(&mut app, &ctx, "Quality");
+    assert_eq!(app.backend.snapshot().shading_mode, ShadingMode::ScanQuality);
+    press(&mut app, &ctx, "Solid");
+    assert_eq!(app.backend.snapshot().shading_mode, ShadingMode::Solid);
+    assert!(app.interaction.split_align.active);
+    assert!(app.interaction.split_align.pending_left.is_none());
+    assert!(app.interaction.split_align.pending_right.is_none());
+    assert!(app.interaction.split_align.pairs.is_empty());
+
+    // A visible third cloud outside the pair must not enable quality either.
+    app.backend
+        .send(UiCommand::Scene(SceneCmd::SetNodeVisible(SceneNodeId(1), true)))
+        .unwrap();
+    app.interaction.split_align.right_node = None;
+    press(&mut app, &ctx, "Quality");
+    assert_eq!(app.backend.snapshot().shading_mode, ShadingMode::Solid);
+}
+
 // Synthetic retained input in the SCNSRC01 project format. The backend itself
 // constructs and owns the archive via GoalMesh (not a fabricated archive flag).
 fn retained_plane() -> ProjectNode {

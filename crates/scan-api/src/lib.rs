@@ -18,6 +18,6 @@ pub use resolution::{
     AdaptiveRange, NormalizedVoxel, ResolutionMode, ResolutionPreset, normalize_voxel_mm,
 };
 pub use commands::{
-    BackendEvent, CaptureCmd, EditCmd, MeshCmd, MetrologyCmd, ProjectCmd, SceneCmd, UiCommand,
+    BackendEvent, CaptureCmd, EditCmd, MeshCmd, MetrologyCmd, ProjectCmd, ReplayMethod, SceneCmd, UiCommand,
 };
 pub use types::*;

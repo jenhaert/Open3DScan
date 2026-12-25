@@ -209,19 +209,48 @@ fn measured_dialog_passes_selected_resolution_and_ignores_stale_project() {
     for epoch in [16, 17] {
         panel.measured_dialog.complete_for_test(DialogResult {
             path: Some("scan.raptor-raw".into()),
-            payload: (epoch, mode),
+            payload: (epoch, mode, scan_api::ReplayMethod::Huber, None),
         });
         let (cmds, _) = frame(&mut panel, &snap, &egui, vec![]);
         if epoch == 17 {
             assert!(
                 matches!(cmds.as_slice(), [UiCommand::Mesh(MeshCmd::ReconstructMeasured {
-                raw, derived, mode: selected, project_epoch: 17,
+                raw, derived, mode: selected, project_epoch: 17, method: scan_api::ReplayMethod::Huber,
             })] if *selected == mode && raw.to_str() == Some("scan.raptor-raw") && derived.to_str() == Some("scan.raptor-derv"))
             );
         } else {
             assert!(cmds.is_empty());
         }
     }
+}
+
+#[cfg(feature = "experimental-t14")]
+#[test]
+fn replay_stale_selection_and_language() {
+    use crate::panels::file_dialog::DialogResult;
+    use scan_api::ReplayMethod;
+    let mut panel = MeshPanel::default();
+    assert_eq!(panel.replay, ReplayMethod::Ray);
+    for (de, title) in [(true, "Referenz · Strahl"), (false, "Baseline · ray")] {
+        assert_eq!(super::super::replay_label(panel.replay, de), title);
+    }
+    panel.measured_dialog.complete_for_test(DialogResult {
+        path: Some("changed.raptor-raw".into()),
+        payload: (
+            0,
+            scan_api::ResolutionMode::Fixed { voxel_mm: 0.5 },
+            ReplayMethod::Ray,
+            Some(scan_api::SceneNodeId(5)),
+        ),
+    });
+    let (cmds, labels) = frame(
+        &mut panel,
+        &Default::default(),
+        &egui::Context::default(),
+        vec![],
+    );
+    assert!(cmds.is_empty());
+    assert!(labels.iter().any(|(s, _)| s.contains("Referenz · Strahl")));
 }
 
 pub(crate) fn frame(

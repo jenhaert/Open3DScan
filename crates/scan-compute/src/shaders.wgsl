@@ -22,7 +22,7 @@ fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
 
 fn scan_quality_color(q_in: f32) -> vec3<f32> {
     let q = clamp(q_in, 0.0, 1.0);
-    // 0.0 Light Blue (sparse/low accuracy) -> 0.35 Cyan-Green -> 0.70 Warm Gold -> 1.0 Vivid Orange (accurate, done)
+    // Relative support, not calibrated accuracy: light blue -> cyan-green -> gold -> orange.
     let c0 = vec3<f32>(0.34, 0.80, 0.96);
     let c1 = vec3<f32>(0.22, 0.82, 0.62);
     let c2 = vec3<f32>(0.96, 0.74, 0.14);
@@ -182,7 +182,8 @@ fn vs_point(
     out.world_normal = wn;
     out.color = unpack4x8unorm(inst.color_rgba8);
     out.deviation = unpack2x16snorm(inst.dev_quality).x * 100.0;
-    out.quality = unpack2x16unorm(inst.dev_quality).y;
+    let quality_code = inst.dev_quality >> 16u;
+    out.quality = select(f32(quality_code) / 65534.0, -1.0, quality_code == 65535u);
     return out;
 }
 
@@ -198,7 +199,8 @@ fn fs_point(in: PointVertexOut) -> @location(0) vec4<f32> {
         return vec4<f32>(studio_lighting(in.world_pos, in.world_normal, sel), 1.0);
     }
     let mode = u32(u_cam.params.x + 0.5);
-    if mode == 6u {
+    // Unknown quality uses solid shading, including in mixed scenes.
+    if mode == 6u && in.quality >= 0.0 {
         let qc = srgb_to_linear(scan_quality_color(in.quality));
         return vec4<f32>(studio_lighting(in.world_pos, in.world_normal, qc), 1.0);
     }

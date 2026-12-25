@@ -4,7 +4,7 @@
 use egui::{Rect, Sense, Vec2};
 use scan_api::{
     AppStateSnapshot, DetectedMarker, EditCmd, ScanSessionState, ScannerBackend, SceneNodeId,
-    SceneNodeKind, SelectionTool, ShadingMode, UiCommand,
+    SceneNodeKind, SelectionTool, UiCommand,
 };
 use scan_compute::camera::mat4_mul;
 
@@ -32,6 +32,7 @@ impl ViewportWidget {
         time_secs: f64,
         show_selection_tools: bool,
         interaction: &mut ViewportInteraction,
+        shading: super::toolbar::ShadingControls<'_>,
     ) -> Rect {
         let avail = ui.available_size().max(Vec2::new(64.0, 64.0));
         let (rect, response) = ui.allocate_exact_size(avail, Sense::click_and_drag());
@@ -176,14 +177,6 @@ impl ViewportWidget {
             display
         };
         let render_grid = (self.show_grid || interaction.force_grid) && show_selection_tools;
-        let effective_shading =
-            if snap.timeline_preview.is_some() {
-                ShadingMode::VertexColor
-            } else if show_selection_tools && snap.shading_mode == ShadingMode::ScanQuality {
-                ShadingMode::Solid
-            } else {
-                snap.shading_mode
-            };
 
         self.main_pane.render_into_rect(
             ui,
@@ -195,7 +188,7 @@ impl ViewportWidget {
             markers_to_draw,
             self.show_markers,
             !show_selection_tools && self.show_laser_lines,
-            effective_shading,
+            shading.mode,
             render_grid,
         );
 
@@ -331,6 +324,7 @@ impl ViewportWidget {
             show_selection_tools,
             active_cloud_id,
             selected_count,
+            shading,
         );
 
         rect

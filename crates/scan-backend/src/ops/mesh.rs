@@ -266,8 +266,8 @@ pub fn handle_mesh_cmd(
             store.push_undo(before, state);
         }
         #[cfg(feature = "experimental-t14")]
-        MeshCmd::ReconstructMeasured { raw, derived, mode, project_epoch } => {
-            measured::reconstruct(store, state, events, &raw, &derived, mode, project_epoch)?;
+        MeshCmd::ReconstructMeasured { raw, derived, mode, project_epoch, method } => {
+            measured::reconstruct(store, state, events, &raw, &derived, mode, project_epoch, method)?;
         }
         #[cfg(not(feature = "experimental-t14"))]
         MeshCmd::ReconstructMeasured { .. } => return Err("Measured reconstruction unavailable in this build".into()),

@@ -5,6 +5,10 @@ use crate::ops::derived_fusion::{fuse_from_derived, fuse_spatial_from_derived, r
 use scan_api::{VoxelDisplayCell, VoxelPreview};
 use scan_io::project::ProjectIteration;
 use std::path::Path;
+mod laser;
+use laser::Input;
+use scan_api::ReplayMethod;
+use sha2::{Digest, Sha256};
 
 const SAMPLE_BUDGET: usize = 500_000;
 const DISPLAY_PER_LEVEL: usize = 160;
@@ -17,6 +21,7 @@ pub(super) fn reconstruct(
     derived: &Path,
     mode: ResolutionMode,
     project_epoch: u64,
+    method: ReplayMethod,
 ) -> Result<(), String> {
     if project_epoch != state.project_epoch {
         return Err("The project changed while selecting the recording".into());
@@ -37,18 +42,43 @@ pub(super) fn reconstruct(
         .ok_or("Raw recording path is not UTF-8")?
         .to_owned();
     let reference = raw_reference_for(&raw)?;
-    let (mesh, label, algorithm, cells) = match mode {
+    let (input, replay_frames) = if method == ReplayMethod::Legacy {
+        (None, None)
+    } else {
+        let (input, counts) = laser::prepare(store, state, &raw, &derived, mode, method)?;
+        (Some(input), Some(counts))
+    };
+    let mut rejected = None;
+    let effective_mm;
+    let (mesh, label, mut algorithm, cells) = match mode {
         ResolutionMode::Fixed { voxel_mm } => {
             if !(MIN_VOXEL_MM..=MAX_VOXEL_MM).contains(&voxel_mm) {
                 return Err("Fixed resolution is outside the supported voxel range".into());
             }
-            let run = fuse_from_derived(&derived, mode, &reference)?;
-            let voxel = run.stats.voxel_mm;
+            let legacy;
+            let volume = match &input {
+                Some(Input::Weighted(branch, _)) => {
+                    let (v, r) = branch.fixed()?;
+                    rejected = Some(r.rejected);
+                    legacy = v;
+                    &legacy
+                }
+                Some(Input::Fixed(v, count, _)) => {
+                    rejected = *count;
+                    v
+                }
+                None => {
+                    legacy = fuse_from_derived(&derived, mode, &reference)?.volume;
+                    &legacy
+                }
+            };
+            let voxel = voxel_mm;
+            effective_mm = [voxel; 2];
             (
-                run.volume.extract_mesh(0.0),
+                volume.extract_mesh(0.0),
                 format!("Fix {voxel:.3} mm"),
                 format!("fixed:{voxel}"),
-                run.volume
+                volume
                     .preview_voxel_origins(DISPLAY_PER_LEVEL)
                     .into_iter()
                     .map(|min_mm| VoxelDisplayCell {
@@ -60,32 +90,57 @@ pub(super) fn reconstruct(
             )
         }
         ResolutionMode::Adaptive { min_mm, max_mm } => {
-            let run = fuse_spatial_from_derived(
-                &derived,
-                AdaptiveRange { min_mm, max_mm },
-                &reference,
-                SAMPLE_BUDGET,
-            )?;
-            let levels = run.volume.topology();
-            let label = if levels.fine_leaves == 0 {
-                format!("Adaptiv {:.3} mm (keine Feinregion)", run.coarse_mm)
+            let volume = if let Some(Input::Weighted(branch, _)) = &input {
+                branch.adaptive(min_mm, SAMPLE_BUDGET)?
             } else {
-                format!("Adaptiv {:.3}/{:.3} mm", run.fine_mm, run.coarse_mm)
+                fuse_spatial_from_derived(
+                    &derived,
+                    AdaptiveRange { min_mm, max_mm },
+                    &reference,
+                    SAMPLE_BUDGET,
+                )?
+                .volume
+            };
+            let levels = volume.topology();
+            rejected = Some(
+                levels
+                    .sample_keys()
+                    .filter_map(|k| volume.sample(k))
+                    .map(|s| u64::from(s.rejected_frames))
+                    .sum(),
+            );
+            let (fine, coarse) = AdaptiveRange { min_mm, max_mm }.two_level_mm()?;
+            effective_mm = [
+                if levels.fine_leaves == 0 {
+                    coarse
+                } else {
+                    fine
+                },
+                if levels.coarse_leaves == 0 {
+                    fine
+                } else {
+                    coarse
+                },
+            ];
+            let label = if levels.fine_leaves == 0 {
+                format!("Adaptive {coarse:.3} mm")
+            } else {
+                format!("Adaptive {:.3}/{:.3} mm", effective_mm[0], effective_mm[1])
             };
             (
-                run.volume.extract(1),
+                volume.extract(1),
                 label,
                 format!("adaptive:{min_mm}:{max_mm}:{SAMPLE_BUDGET}"),
                 levels
                     .preview_leaves(
-                        |k| run.volume.sample(k).is_some_and(|s| s.frames > 0),
+                        |k| volume.sample(k).is_some_and(|s| s.frames > 0),
                         DISPLAY_PER_LEVEL,
                     )
                     .into_iter()
                     .map(|(p, size)| VoxelDisplayCell {
                         min_mm: p.map(|x| x as f32),
                         size_mm: size as f32,
-                        fine: size < run.coarse_mm,
+                        fine: size < f64::from(coarse),
                     })
                     .collect(),
             )
@@ -107,6 +162,19 @@ pub(super) fn reconstruct(
         .checked_add(1)
         .ok_or("Node ID capacity exhausted")?;
     let before = store.capture_snapshot(state, "Measured TSDF replay");
+    let tag = match method {
+        ReplayMethod::Ray => "Ray",
+        ReplayMethod::Surface => "Surface",
+        ReplayMethod::Legacy => "Legacy",
+        _ => "Huber",
+    };
+    if let Some(Input::Weighted(_, bytes) | Input::Fixed(_, _, Some(bytes))) = input {
+        algorithm = format!("huber:{:x}", Sha256::digest(&bytes));
+        store.branch_recipes.push(bytes.into());
+    } else if method != ReplayMethod::Legacy {
+        algorithm = format!("{tag}:{algorithm}");
+    }
+    let label = format!("{tag} · {label}");
     let mesh_id = store.alloc_id();
     let bounds_mm = compute_bounds(&mesh.vertices);
     let uvs = compute_planar_uvs(&mesh.vertices);
@@ -159,6 +227,10 @@ pub(super) fn reconstruct(
     );
     state.active_node = Some(mesh_id);
     state.voxel_preview = Some(VoxelPreview {
+        replay_frames,
+        method,
+        effective_mm,
+        rejected,
         project_epoch,
         node: mesh_id,
         cells: cells.into(),

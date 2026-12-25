@@ -17,6 +17,32 @@ fn plane(z: f64, view: [f64; 3]) -> Vec<LiveObservation> {
 }
 
 #[test]
+fn calibrated_stream_uses_fixed_policy_without_legacy_fallback() {
+    let policy = super::FusionWeighting {
+        mode: super::WeightingMode::Tukey { c_mm: 0.03 },
+        sigma_ref_mm: 0.05,
+        sigma_floor_mm2: 0.,
+    };
+    let mut field = LiveAdaptiveTsdf::calibrated(Default::default(), policy).unwrap();
+    assert!(field.integrate_frame(1, plane(0.13, [0., 0., 1.])).is_err());
+    let observations = |z, s| {
+        plane(z, [0., 0., 1.])
+            .into_iter()
+            .map(move |p| LiveObservation {
+                direction: LiveDirection::GeometricNormal([0., 0., 1.]),
+                sigma_mm: Some(s),
+                ..p
+            })
+    };
+    field.integrate_frame(1, observations(0.13, 0.05)).unwrap();
+    let first = field.sample([2, 2, 2]).unwrap();
+    assert!((first.weight() - 1.).abs() < 1e-6);
+    let report = field.integrate_frame(2, observations(0.2, 0.05)).unwrap();
+    assert!(report.rejected_updates > 0);
+    assert_eq!(field.sample([2, 2, 2]).unwrap().frames, 1);
+}
+
+#[test]
 fn metric_noise_single_adaptive_frame_never_confirms_itself() {
     let mut f = LiveAdaptiveTsdf::new(Default::default()).unwrap();
     f.set_metric_noise(true);

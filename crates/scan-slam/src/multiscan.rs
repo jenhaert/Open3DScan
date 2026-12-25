@@ -1285,10 +1285,39 @@ pub fn merge_point_clouds_with_colors(
     scans: &[AlignedScanRef<'_>],
     voxel_mm: f64,
 ) -> (Vec<[f64; 3]>, Vec<[f64; 3]>, Vec<[u8; 3]>) {
-    let vs = voxel_mm.max(0.02);
-    let mut grid: HashMap<[i32; 3], ([f64; 3], [f64; 3], [f64; 3], usize)> = HashMap::default();
+    let m = merge_supported(scans, voxel_mm, None).expect("uniform merge");
+    (m.points, m.normals, m.colors)
+}
 
-    for scan in scans {
+pub struct MergedDisplay {
+    pub points: Vec<[f64; 3]>,
+    pub normals: Vec<[f64; 3]>,
+    pub colors: Vec<[u8; 3]>,
+    pub quality: Option<Vec<f32>>,
+    /// Ownership is determined before averaging: floating point means can round across boundaries.
+    pub cells: Vec<[i32; 3]>,
+}
+
+/// A merged display cell has at most its best source's relative confidence.
+/// No claim of independent acquisition across nested aliases. RGB uses a separate mean.
+pub fn merge_supported(
+    scans: &[AlignedScanRef<'_>],
+    voxel_mm: f64,
+    quality: Option<&[&[f32]]>,
+) -> Result<MergedDisplay, &'static str> {
+    if quality.is_some_and(|qs| {
+        qs.len() != scans.len()
+            || qs.iter().zip(scans).any(|(q, s)| {
+                q.len() != s.points.len() || q.iter().any(|v| !(0.0..=1.0).contains(v))
+            })
+    }) {
+        return Err("invalid merge evidence");
+    }
+    let vs = voxel_mm.max(0.02);
+    let mut grid: HashMap<[i32; 3], ([f64; 3], [f64; 3], [f64; 3], usize, f64, f32)> =
+        HashMap::default();
+
+    for (s, scan) in scans.iter().enumerate() {
         let default_col = [200u8, 214, 232];
         for (i, (p, n)) in scan.points.iter().zip(scan.normals.iter()).enumerate() {
             let pw = scan.pose.transform_point(*p);
@@ -1302,9 +1331,23 @@ pub fn merge_point_clouds_with_colors(
                 (pw[1] / vs).floor() as i32,
                 (pw[2] / vs).floor() as i32,
             ];
-            let e = grid.entry(key).or_insert(([0.0; 3], [0.0; 3], [0.0; 3], 0));
-            e.0 = add(e.0, pw);
-            e.1 = add(e.1, nw);
+            let e = grid.entry(key).or_default();
+            let q = quality.map_or(1., |qs| qs[s][i]);
+            // Zero-support patches may display alone, never bias measured neighbors.
+            if q > 0. && e.5 == 0. {
+                e.0 = [0.; 3];
+                e.1 = [0.; 3];
+                e.4 = 0.;
+            }
+            let w = if q == 0. && e.5 == 0. {
+                1.
+            } else {
+                f64::from(q)
+            };
+            e.0 = add(e.0, scale(pw, w));
+            e.1 = add(e.1, scale(nw, w));
+            e.4 += w;
+            e.5 = e.5.max(q);
             e.2[0] += c[0] as f64;
             e.2[1] += c[1] as f64;
             e.2[2] += c[2] as f64;
@@ -1315,9 +1358,15 @@ pub fn merge_point_clouds_with_colors(
     let mut out_pts = Vec::with_capacity(grid.len());
     let mut out_nrms = Vec::with_capacity(grid.len());
     let mut out_cols = Vec::with_capacity(grid.len());
-    for (sp, sn, sc, count) in grid.into_values() {
+    let mut out_quality = quality.map(|_| Vec::with_capacity(grid.len()));
+    let mut cells = Vec::with_capacity(grid.len());
+    for (key, (sp, sn, sc, count, weight, best)) in grid {
+        cells.push(key);
         let inv = 1.0 / count as f64;
-        out_pts.push(scale(sp, inv));
+        out_pts.push(scale(sp, 1. / weight));
+        if let Some(q) = &mut out_quality {
+            q.push(best);
+        }
         out_nrms.push(normalize(sn));
         out_cols.push([
             (sc[0] * inv).round().clamp(0.0, 255.0) as u8,
@@ -1325,7 +1374,13 @@ pub fn merge_point_clouds_with_colors(
             (sc[2] * inv).round().clamp(0.0, 255.0) as u8,
         ]);
     }
-    (out_pts, out_nrms, out_cols)
+    Ok(MergedDisplay {
+        points: out_pts,
+        normals: out_nrms,
+        colors: out_cols,
+        quality: out_quality,
+        cells,
+    })
 }
 
 /// Fuse N aligned scans directly into a single unified TSDF volume and extract a seamless mesh.

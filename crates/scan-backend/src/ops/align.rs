@@ -404,17 +404,23 @@ pub(super) fn handle_align_cmd(
                 })
                 .collect();
 
-            let (out_pts, out_nrms, out_cols) =
-                multiscan::merge_point_clouds_with_colors(&refs, voxel_mm.max(0.05) as f64);
-            let cell = voxel_mm.max(0.05);
-            let owners: std::collections::HashMap<_, _> = out_pts
+            let scores: Option<Vec<_>> = sources
                 .iter()
-                .map(|p| {
-                    (
-                        p.map(|v| (v / f64::from(cell)).floor() as i32),
-                        p.map(|v| v as f32),
-                    )
-                })
+                .map(|id| &store.clouds[id])
+                .filter(|c| !c.positions.is_empty())
+                .map(|c| c.quality.as_deref())
+                .collect();
+            let multiscan::MergedDisplay {
+                points: out_pts,
+                normals: out_nrms,
+                colors: out_cols,
+                quality,
+                cells,
+            } = multiscan::merge_supported(&refs, voxel_mm.max(0.05) as f64, scores.as_deref())?;
+            let cell = voxel_mm.max(0.05);
+            let owners: std::collections::HashMap<_, _> = cells
+                .into_iter()
+                .zip(out_pts.iter().map(|p| p.map(|v| v as f32)))
                 .collect();
             for entry in &mut retained {
                 for owner in &mut entry.owners {
@@ -485,7 +491,7 @@ pub(super) fn handle_align_cmd(
                     normals,
                     colors_rgba,
                     deviation_mm: None,
-                    quality: None,
+                    quality,
                     selected: Vec::new(),
                     markers: merged_markers,
                     point_spacing_mm: spacing,

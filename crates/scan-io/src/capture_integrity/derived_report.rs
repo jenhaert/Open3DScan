@@ -67,17 +67,17 @@ pub(super) fn inspect(report: &mut CaptureIntegrityReport, raw: &Path, path: Opt
         if !report.derived.raw_reference_matches {
             report.error("derived raw reference name/size/CRC mismatch");
         }
-        while let Some(record) = reader.next_record()? {
+        while let Some((record, laser)) = reader.next_observed()? {
             // Exercise the real encoder and decoder on the just-read record. Bounded by
             // one derived payload; never accumulate all records in memory.
             let mut cursor = Cursor::new(Vec::new());
             let mut writer = DerivedWriter::create(&mut cursor, &reader.reference)?;
-            writer.write_record(&record)?;
+            writer.write_observed(&record, laser.as_ref())?;
             writer.finish()?;
             cursor.set_position(0);
             let mut replay = DerivedReader::open(Cursor::new(cursor.get_ref().as_slice()))?;
-            let replayed = replay
-                .next_record()?
+            let (replayed, replayed_laser) = replay
+                .next_observed()?
                 .ok_or_else(|| io::Error::other("missing derived replay record"))?;
             if replay.next_record()?.is_some() {
                 return Err(io::Error::other("extra derived replay record"));
@@ -87,7 +87,7 @@ pub(super) fn inspect(report: &mut CaptureIntegrityReport, raw: &Path, path: Opt
             // frames legitimately represent the unavailable pose using NaNs.
             let mut replay_bytes = Cursor::new(Vec::new());
             let mut writer = DerivedWriter::create(&mut replay_bytes, &reader.reference)?;
-            writer.write_record(&replayed)?;
+            writer.write_observed(&replayed, replayed_laser.as_ref())?;
             writer.finish()?;
             if replay_bytes.get_ref() != cursor.get_ref() {
                 return Err(io::Error::other(

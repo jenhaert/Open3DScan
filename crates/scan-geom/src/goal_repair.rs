@@ -193,10 +193,7 @@ impl Adjacency {
             fill(a, b, &mut neighbors, &mut cursor);
         }
         // The duplicate push (a,b)+(b,a) plus dedup gives each direction exactly once.
-        Self {
-            offsets,
-            neighbors,
-        }
+        Self { offsets, neighbors }
     }
 
     #[inline]
@@ -277,11 +274,7 @@ pub fn recompute_normals_mixed(
 }
 
 /// Mean edge length (mm) across all face edges.
-pub fn mean_edge_length(
-    positions: &[[f32; 3]],
-    tris: &[[u32; 3]],
-    quads: &[[u32; 4]],
-) -> f32 {
+pub fn mean_edge_length(positions: &[[f32; 3]], tris: &[[u32; 3]], quads: &[[u32; 4]]) -> f32 {
     let mut sum = 0.0f64;
     let mut count = 0usize;
     let mut add = |a: [f32; 3], b: [f32; 3], sum: &mut f64, count: &mut usize| {
@@ -487,7 +480,8 @@ fn classify_regions(
 
         // Artifact gating first: poor TSDF quality marks measurement noise.
         let q = quality.get(v).copied().unwrap_or_default();
-        if q.residual > params.artifact_residual && q.view_diversity < params.artifact_view_diversity
+        if q.residual > params.artifact_residual
+            && q.view_diversity < params.artifact_view_diversity
         {
             class[v] = RegionClass::Artifact;
             continue;
@@ -526,7 +520,10 @@ fn classify_regions(
         }
         for i in 0..ring.len() {
             for j in (i + 1)..ring.len() {
-                let ang = angle_between_deg(faces.normals[ring[i] as usize], faces.normals[ring[j] as usize]);
+                let ang = angle_between_deg(
+                    faces.normals[ring[i] as usize],
+                    faces.normals[ring[j] as usize],
+                );
                 if ang <= params.cluster_tolerance_deg {
                     let (ri, rj) = (find_comp(&mut comp, i), find_comp(&mut comp, j));
                     if ri != rj {
@@ -626,9 +623,9 @@ fn suppress_spikes(
         c[2] *= inv;
         let nv = normals[v];
         let p = positions[v];
-        heights[v] =
-            ((p[0] as f64 - c[0]) * f64::from(nv[0]) + (p[1] as f64 - c[1]) * f64::from(nv[1])
-                + (p[2] as f64 - c[2]) * f64::from(nv[2])) as f32;
+        heights[v] = ((p[0] as f64 - c[0]) * f64::from(nv[0])
+            + (p[1] as f64 - c[1]) * f64::from(nv[1])
+            + (p[2] as f64 - c[2]) * f64::from(nv[2])) as f32;
         valid[v] = true;
     }
     // Robust threshold from median + MAD of the height distribution.
@@ -728,9 +725,10 @@ fn adaptive_smooth(
         // well-observed vertices keep their detail.
         let q = quality.get(v).copied().unwrap_or_default();
         if q.quality > 0.0 || q.residual > 0.0 {
-            let noise = 1.0 - q.quality.min(1.0);
-            let resid = q.residual.min(1.0);
-            s *= 1.0 + 0.6 * noise + 0.8 * resid;
+            // Attenuate rather than amplify: a flat region starts at unity,
+            // so the old multiplier saturated for *every* quality value.
+            let confidence = q.quality.clamp(0., 1.) * (1. - q.residual.clamp(0., 1.));
+            s *= 1. - 0.75 * confidence;
         }
         // Amplifying both Taubin steps above unity caused 50,222,424 mm spikes
         // after 14 pairs on low-confidence observations. Confidence can raise a
@@ -744,11 +742,12 @@ fn adaptive_smooth(
             let src: Vec<[f32; 3]> = buf.clone();
             for v in 0..n {
                 let c = class[v];
-                let iters = base_iters(c) + if c == RegionClass::Artifact {
-                    params.artifact_extra_iterations
-                } else {
-                    0
-                };
+                let iters = base_iters(c)
+                    + if c == RegionClass::Artifact {
+                        params.artifact_extra_iterations
+                    } else {
+                        0
+                    };
                 let active = match c {
                     RegionClass::Edge => false,
                     _ => iter < iters,
@@ -761,13 +760,27 @@ fn adaptive_smooth(
                     continue;
                 }
                 let mut centroid = [0.0f64; 3];
+                let mut total = 0.;
                 for &nb in nbs {
                     let p = src[nb as usize];
-                    centroid[0] += f64::from(p[0]);
-                    centroid[1] += f64::from(p[1]);
-                    centroid[2] += f64::from(p[2]);
+                    let w = quality
+                        .get(nb as usize)
+                        .map_or(0., |q| f64::from(q.quality.clamp(0., 1.)));
+                    total += w;
+                    for k in 0..3 {
+                        centroid[k] += w * f64::from(p[k]);
+                    }
                 }
-                let inv = 1.0 / nbs.len() as f64;
+                if total == 0. {
+                    // Legacy geometry without any measured neighbors.
+                    for &nb in nbs {
+                        for k in 0..3 {
+                            centroid[k] += f64::from(src[nb as usize][k]);
+                        }
+                    }
+                    total = nbs.len() as f64;
+                }
+                let inv = 1.0 / total;
                 centroid[0] *= inv;
                 centroid[1] *= inv;
                 centroid[2] *= inv;
@@ -961,7 +974,12 @@ pub fn goal_repair(mesh: &mut RepairMesh, params: &RepairParams) -> RepairReport
     }
     let adj = Adjacency::build(mesh.positions.len(), &mesh.tri_faces, &mesh.quad_faces);
     let mut normals = recompute_normals_mixed(&mesh.positions, &mesh.tri_faces, &mesh.quad_faces);
-    let faces = FaceField::build(mesh.positions.len(), &mesh.positions, &mesh.tri_faces, &mesh.quad_faces);
+    let faces = FaceField::build(
+        mesh.positions.len(),
+        &mesh.positions,
+        &mesh.tri_faces,
+        &mesh.quad_faces,
+    );
 
     let classifier = classify_regions(&mesh.positions, &adj, &faces, &mesh.quality, params);
     for &c in &classifier.class {
@@ -973,8 +991,13 @@ pub fn goal_repair(mesh: &mut RepairMesh, params: &RepairParams) -> RepairReport
         }
     }
 
-    report.spikes_suppressed =
-        suppress_spikes(&mut mesh.positions, &normals, &adj, &classifier.class, params);
+    report.spikes_suppressed = suppress_spikes(
+        &mut mesh.positions,
+        &normals,
+        &adj,
+        &classifier.class,
+        params,
+    );
 
     adaptive_smooth(
         &mut mesh.positions,
@@ -1137,11 +1160,7 @@ pub fn tris_to_quads_coplanar(
         // Canonical edge IDs do not encode orientation: follow tri0's actual
         // directed edge. For consistently wound neighbours tri1 follows opposite.
         let forward = (0..3).any(|i| tri0[i] == a && tri0[(i + 1) % 3] == b);
-        quads.push(if forward {
-            [b, x, a, y]
-        } else {
-            [a, x, b, y]
-        });
+        quads.push(if forward { [b, x, a, y] } else { [a, x, b, y] });
         used[t0] = true;
         used[t1] = true;
         created += 1;
@@ -1188,11 +1207,7 @@ impl KdTree {
         let mut indices: Vec<u32> = (0..n as u32).collect();
         let mut nodes: Vec<KdNode> = Vec::with_capacity(n);
         // Recursive median-split builder appending nodes depth-first.
-        fn build_range(
-            indices: &mut [u32],
-            points: &[[f32; 3]],
-            nodes: &mut Vec<KdNode>,
-        ) -> u32 {
+        fn build_range(indices: &mut [u32], points: &[[f32; 3]], nodes: &mut Vec<KdNode>) -> u32 {
             let mid = indices.len() / 2;
             // Split along the widest axis of the slice.
             let mut min = [f32::MAX; 3];
@@ -1264,15 +1279,18 @@ impl KdTree {
             }
             let nd = tree.nodes[node as usize];
             let p = tree.points[nd.point_idx as usize];
-            let d2 = (p[0] - query[0]).powi(2)
-                + (p[1] - query[1]).powi(2)
-                + (p[2] - query[2]).powi(2);
+            let d2 =
+                (p[0] - query[0]).powi(2) + (p[1] - query[1]).powi(2) + (p[2] - query[2]).powi(2);
             if d2 < *best_dist2 {
                 *best_dist2 = d2;
                 *best_point = p;
             }
             let diff = query[nd.axis as usize] - p[nd.axis as usize];
-            let (near, far) = if diff < 0.0 { (nd.left, nd.right) } else { (nd.right, nd.left) };
+            let (near, far) = if diff < 0.0 {
+                (nd.left, nd.right)
+            } else {
+                (nd.right, nd.left)
+            };
             visit(tree, near, query, best_dist2, best_point);
             if diff * diff < *best_dist2 {
                 visit(tree, far, query, best_dist2, best_point);
@@ -1467,12 +1485,20 @@ mod tests {
     }
 
     /// Open cylinder barrel (round test geometry) with optional radius noise.
-    fn build_cylinder(radius: f32, height: f32, seg: usize, rings: usize, noise: f32) -> RepairMesh {
+    fn build_cylinder(
+        radius: f32,
+        height: f32,
+        seg: usize,
+        rings: usize,
+        noise: f32,
+    ) -> RepairMesh {
         let mut positions = Vec::new();
         let mut quads = Vec::new();
         let mut rng = 12345u64;
         let mut rand = || {
-            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             ((rng >> 33) as f32 / (u32::MAX as f32)) * 2.0 - 1.0
         };
         for r in 0..=rings {
@@ -1481,18 +1507,12 @@ mod tests {
                 let theta = 2.0 * std::f32::consts::PI * s as f32 / seg as f32;
                 let nz = if noise > 0.0 { rand() * noise } else { 0.0 };
                 let rad = radius + nz;
-                positions.push([
-                    rad * theta.cos(),
-                    rad * theta.sin(),
-                    z,
-                ]);
+                positions.push([rad * theta.cos(), rad * theta.sin(), z]);
             }
         }
         for r in 0..rings {
             for s in 0..seg {
-                let i = |rr: usize, ss: usize| -> u32 {
-                    (rr * seg + (ss % seg)) as u32
-                };
+                let i = |rr: usize, ss: usize| -> u32 { (rr * seg + (ss % seg)) as u32 };
                 quads.push([i(r, s), i(r, s + 1), i(r + 1, s + 1), i(r + 1, s)]);
             }
         }
@@ -1510,13 +1530,25 @@ mod tests {
         let adj = Adjacency::build(mesh.positions.len(), &mesh.tri_faces, &mesh.quad_faces);
         let normals = recompute_normals_mixed(&mesh.positions, &mesh.tri_faces, &mesh.quad_faces);
         let params = RepairParams::default();
-        let faces =
-            FaceField::build(mesh.positions.len(), &mesh.positions, &mesh.tri_faces, &mesh.quad_faces);
+        let faces = FaceField::build(
+            mesh.positions.len(),
+            &mesh.positions,
+            &mesh.tri_faces,
+            &mesh.quad_faces,
+        );
         let cl = classify_regions(&mesh.positions, &adj, &faces, &[], &params);
         let flat = cl.class.iter().filter(|c| **c == RegionClass::Flat).count();
         let edge = cl.class.iter().filter(|c| **c == RegionClass::Edge).count();
-        let round = cl.class.iter().filter(|c| **c == RegionClass::Round).count();
-        assert!(flat > mesh.positions.len() / 3, "flat={flat} of {}", mesh.positions.len());
+        let round = cl
+            .class
+            .iter()
+            .filter(|c| **c == RegionClass::Round)
+            .count();
+        assert!(
+            flat > mesh.positions.len() / 3,
+            "flat={flat} of {}",
+            mesh.positions.len()
+        );
         assert!(edge > mesh.positions.len() / 50, "edge={edge}");
         // A perfect cube has no genuinely round regions.
         assert_eq!(round, 0, "cube must not classify round regions");
@@ -1528,10 +1560,18 @@ mod tests {
         let adj = Adjacency::build(mesh.positions.len(), &mesh.tri_faces, &mesh.quad_faces);
         let normals = recompute_normals_mixed(&mesh.positions, &mesh.tri_faces, &mesh.quad_faces);
         let params = RepairParams::default();
-        let faces =
-            FaceField::build(mesh.positions.len(), &mesh.positions, &mesh.tri_faces, &mesh.quad_faces);
+        let faces = FaceField::build(
+            mesh.positions.len(),
+            &mesh.positions,
+            &mesh.tri_faces,
+            &mesh.quad_faces,
+        );
         let cl = classify_regions(&mesh.positions, &adj, &faces, &[], &params);
-        let round = cl.class.iter().filter(|c| **c == RegionClass::Round).count();
+        let round = cl
+            .class
+            .iter()
+            .filter(|c| **c == RegionClass::Round)
+            .count();
         let edge = cl.class.iter().filter(|c| **c == RegionClass::Edge).count();
         assert!(
             round > mesh.positions.len() / 2,
@@ -1548,17 +1588,22 @@ mod tests {
         let adj = Adjacency::build(n, &mesh.tri_faces, &mesh.quad_faces);
         let normals = recompute_normals_mixed(&mesh.positions, &mesh.tri_faces, &mesh.quad_faces);
         let params = RepairParams::default();
-        let faces =
-            FaceField::build(mesh.positions.len(), &mesh.positions, &mesh.tri_faces, &mesh.quad_faces);
+        let faces = FaceField::build(
+            mesh.positions.len(),
+            &mesh.positions,
+            &mesh.tri_faces,
+            &mesh.quad_faces,
+        );
         let cl = classify_regions(&mesh.positions, &adj, &faces, &[], &params);
         // Plant three 2 mm burrs on face centers (avoid edge vertices).
         let mut planted = Vec::new();
         for (v, &c) in cl.class.iter().enumerate() {
             if c == RegionClass::Flat
                 && planted.len() < 3
-                && adj.neighbors(v as u32).iter().all(|&nb| {
-                    cl.class[nb as usize] == RegionClass::Flat
-                })
+                && adj
+                    .neighbors(v as u32)
+                    .iter()
+                    .all(|&nb| cl.class[nb as usize] == RegionClass::Flat)
             {
                 let nz = normals[v];
                 mesh.positions[v] = [
@@ -1588,13 +1633,42 @@ mod tests {
     }
 
     #[test]
+    fn flat_smoothing_trusts_measured_neighbors_and_protects_supported_center() {
+        let adj = Adjacency::build(3, &[[0, 1, 2]], &[]);
+        let run = |q: [f32; 3]| {
+            let mut p = [[0., 0., 0.], [1., 0., 1.], [0., 1., -1.]];
+            let quality = q.map(|quality| VertexQuality {
+                quality,
+                ..Default::default()
+            });
+            adaptive_smooth(
+                &mut p,
+                &adj,
+                &[RegionClass::Flat, RegionClass::Edge, RegionClass::Edge],
+                &[EdgeData::default(); 3],
+                &quality,
+                &RepairParams {
+                    smooth_iterations_flat: 1,
+                    ..Default::default()
+                },
+            );
+            p[0][2]
+        };
+        assert!(run([0.01, 1., 0.01]) > 0.);
+        assert!(run([0.01, 0.01, 1.]) < 0.);
+        assert!(run([0.95, 1., 0.01]).abs() < run([0.01, 1., 0.01]).abs());
+    }
+
+    #[test]
     fn adaptive_smoothing_keeps_cube_dihedral_naive_taubin_rounds_it() {
         // Slightly noisy cube: region-aware smoothing must keep the 90° dihedral
         // while plain Taubin visibly rounds it.
         let mut mesh = build_chamfer_cube(10.0, 12, 0.0);
         let mut rng = 999u64;
         let mut rand = || {
-            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             ((rng >> 33) as f32 / (u32::MAX as f32)) * 2.0 - 1.0
         };
         for p in &mut mesh.positions {
@@ -1608,10 +1682,21 @@ mod tests {
             sharpen_iterations: 0,
             ..Default::default()
         };
-        let faces =
-            FaceField::build(mesh.positions.len(), &mesh.positions, &mesh.tri_faces, &mesh.quad_faces);
+        let faces = FaceField::build(
+            mesh.positions.len(),
+            &mesh.positions,
+            &mesh.tri_faces,
+            &mesh.quad_faces,
+        );
         let cl = classify_regions(&mesh.positions, &adj, &faces, &[], &params);
-        adaptive_smooth(&mut mesh.positions, &adj, &cl.class, &cl.edge_data, &[], &params);
+        adaptive_smooth(
+            &mut mesh.positions,
+            &adj,
+            &cl.class,
+            &cl.edge_data,
+            &[],
+            &params,
+        );
         let post = recompute_normals_mixed(&mesh.positions, &mesh.tri_faces, &mesh.quad_faces);
         // Measure mean edge dihedral after adaptive smoothing.
         let mut dihedral_sum = 0.0f64;
@@ -1652,7 +1737,9 @@ mod tests {
         let mut naive = build_chamfer_cube(10.0, 12, 0.0);
         let mut rng2 = 999u64;
         let mut rand2 = || {
-            rng2 = rng2.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            rng2 = rng2
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             ((rng2 >> 33) as f32 / (u32::MAX as f32)) * 2.0 - 1.0
         };
         for p in &mut naive.positions {
@@ -1720,13 +1807,19 @@ mod tests {
         let adj = Adjacency::build(mesh.positions.len(), &mesh.tri_faces, &mesh.quad_faces);
         let normals = recompute_normals_mixed(&mesh.positions, &mesh.tri_faces, &mesh.quad_faces);
         let params = RepairParams::default();
-        let faces =
-            FaceField::build(mesh.positions.len(), &mesh.positions, &mesh.tri_faces, &mesh.quad_faces);
+        let faces = FaceField::build(
+            mesh.positions.len(),
+            &mesh.positions,
+            &mesh.tri_faces,
+            &mesh.quad_faces,
+        );
         let cl = classify_regions(&mesh.positions, &adj, &faces, &[], &params);
         // Perturb every vertex along its normal (±0.1 mm scatter).
         let mut rng = 4242u64;
         let mut rand = || {
-            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            rng = rng
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             ((rng >> 33) as f32 / (u32::MAX as f32)) * 2.0 - 1.0
         };
         for (v, p) in mesh.positions.iter_mut().enumerate() {
@@ -1756,7 +1849,10 @@ mod tests {
         let band: Vec<usize> = (0..mesh.positions.len())
             .filter(|&v| cl.class[v] == RegionClass::Edge)
             .collect();
-        assert!(!band.is_empty(), "chamfer boundaries must classify as edges");
+        assert!(
+            !band.is_empty(),
+            "chamfer boundaries must classify as edges"
+        );
         let before: f64 = band
             .iter()
             .map(|&v| f64::from(dist_to_ideal(mesh.positions[v])))

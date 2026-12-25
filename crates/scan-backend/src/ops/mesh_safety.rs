@@ -1,6 +1,42 @@
 use scan_api::{MeshRecipe, MeshSafetyAttempt};
 use scan_geom::{RepairMesh, RepairParams, RepairReport};
 
+#[test]
+fn simplification_protects_supported_measurements() {
+    let mut original = RepairMesh {
+        positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]],
+        tri_faces: vec![[0, 1, 2]],
+        ..Default::default()
+    };
+    let mut candidate = original.clone();
+    for p in &mut candidate.positions {
+        p[2] = 0.08;
+    }
+    assert!(check_support(&original, &candidate, 0.1).is_ok());
+    original.quality = vec![
+        scan_geom::VertexQuality {
+            quality: 0.9,
+            ..Default::default()
+        };
+        3
+    ];
+    assert!(check_support(&original, &candidate, 0.1).is_err());
+}
+
+// Extra reverse-distance guard, never a relaxation of the global safety budget.
+fn check_support(original: &RepairMesh, candidate: &RepairMesh, budget: f32) -> Result<(), String> {
+    if original.quality.is_empty() {
+        return Ok(());
+    }
+    let surface = scan_geom::safety::SurfaceReference::new(candidate);
+    for (&p, q) in original.positions.iter().zip(&original.quality) {
+        if q.quality > 0. && surface.distance(p) > budget * (1. - 0.5 * q.quality.clamp(0., 1.)) {
+            return Err("simplification moved supported geometry beyond local budget".into());
+        }
+    }
+    Ok(())
+}
+
 pub(super) struct SafeOutcome {
     pub repair: RepairReport,
     pub holes: usize,
@@ -131,8 +167,13 @@ pub(super) fn run(
         for attempt in 0..4 {
             let mut candidate = before.clone();
             let added = if small_gaps {
-                super::holes::fill(&mut candidate.positions, &mut candidate.tri_faces,
-                    &candidate.quad_faces, perimeter, false)
+                super::holes::fill(
+                    &mut candidate.positions,
+                    &mut candidate.tri_faces,
+                    &candidate.quad_faces,
+                    perimeter,
+                    false,
+                )
             } else {
                 scan_geom::fill_boundary_holes(&mut candidate, perimeter)
             };
@@ -184,7 +225,7 @@ pub(super) fn run(
             };
             let result =
                 scan_geom::safety::validate_stage(&reference, &before, &candidate, budget, false)
-                    .map(|_| ());
+                    .and_then(|_| check_support(&original, &candidate, budget));
             if record(
                 &mut out.attempts,
                 "simplify",

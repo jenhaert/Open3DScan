@@ -277,14 +277,6 @@ impl RaptorStudioApp {
         self.interaction.preview_transform = None;
         self.interaction.force_grid = false;
         self.interaction.split_align.active = false;
-        if next != WorkflowStage::Scan && snap.shading_mode == ShadingMode::ScanQuality {
-            let default_mode = if snap.device.color_mapping {
-                ShadingMode::VertexColor
-            } else {
-                ShadingMode::Solid
-            };
-            commands.push(UiCommand::Scene(SceneCmd::SetShadingMode(default_mode)));
-        }
     }
 
     fn handle_shortcuts(
@@ -885,6 +877,7 @@ impl eframe::App for RaptorStudioApp {
                     time_secs,
                     show_selection_tools,
                     &mut self.interaction,
+                    &self.settings.saved,
                 )
             });
 

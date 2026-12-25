@@ -258,7 +258,7 @@ pub struct LiveScannerBackend {
     active_preview_cam: Arc<AtomicU8>,
     rgb_keyframe: Option<scan_driver::texture::RgbKeyframe>,
     frame_index: u64,
-    capture_frame_seq: u32,
+    capture_pair: Option<(u32, u32, i64)>,
     elapsed_secs: f64,
     last_marker_seen_secs: f64,
     fps_accum: f32,
@@ -414,7 +414,7 @@ impl LiveScannerBackend {
             active_preview_cam: Arc::new(AtomicU8::new(0)),
             rgb_keyframe: None,
             frame_index: 0,
-            capture_frame_seq: 0,
+            capture_pair: None,
             elapsed_secs: 0.0,
             last_marker_seen_secs: -10.0,
             fps_accum: 0.0,
@@ -3018,7 +3018,7 @@ impl LiveScannerBackend {
             height,
             gray8,
             timestamp_us,
-            ..
+            sequence: ir2_seq,
         } = pair.ir2
         else {
             return;
@@ -3048,7 +3048,6 @@ impl LiveScannerBackend {
             width, height, gray8, timestamp_us, is_laser_frame, sequence,
         } = pair.ir1
         {
-            self.capture_frame_seq = sequence;
             if is_laser_frame && width == 1920 && height == 1200 {
                 self.ir1_wrap_check_counter = self.ir1_wrap_check_counter.wrapping_add(1);
                 // Always verify the first 6 frames after stream start/resync so a wrapped IR1
@@ -3080,7 +3079,9 @@ impl LiveScannerBackend {
             }
             self.confirm_stereo(timestamp_us, ir2_us);
             self.fps_frames += 1;
+            self.capture_pair = Some((sequence, ir2_seq, ir2_us));
             self.process_ir1_frame(width, height, &gray8, timestamp_us, is_laser_frame);
+            self.capture_pair = None;
         }
     }
 
@@ -3853,14 +3854,25 @@ impl LiveScannerBackend {
         }
 
         // Preserve the full reconstructed frame BEFORE display/fusion working-volume pruning.
-        let archival_frame = self.derived_archive.as_ref().map(|_| scan_io::derived::FrameDerived {
-            frame_seq: self.capture_frame_seq,
-            timestamp_us,
-            pose: [f32::NAN; 12], // explicitly unavailable until registration accepts a pose
-            tracking_quality: 0.0,
-            points: all_pts_mm.iter().map(|p| p.map(|x| x as f32)).collect(),
-            sigmas_mm: Vec::new(), // no calibrated uncertainty source in this pipeline
-            normals: if all_nir_normals.len() == all_pts_mm.len() { all_nir_normals.iter().map(|n| n.map(|x| x as f32)).collect() } else { Vec::new() },
+        let archival_frame = self.derived_archive.as_ref().zip(self.capture_pair).map(|(_, (frame_seq, ir2_seq, ir2_us))| {
+            if self.state.device.scan_mode == ScanMode::BlueLaser7Line {
+                let (frame, laser) = super::capture_session::laser_frame(
+                    (frame_seq, timestamp_us), (ir2_seq, ir2_us),
+                    &super::capture_session::active_calibration_payload(cal), &labeled_laser_pts,
+                );
+                return (frame, Some(laser));
+            }
+            (scan_io::derived::FrameDerived {
+                frame_seq,
+                timestamp_us,
+                pose: [f32::NAN; 12], // explicitly unavailable until registration accepts a pose
+                tracking_quality: 0.0,
+                points: all_pts_mm.iter().map(|p| p.map(|x| x as f32)).collect(),
+                sigmas_mm: Vec::new(), // no calibrated uncertainty source in this pipeline
+                normals: if all_nir_normals.len() == all_pts_mm.len() {
+                    all_nir_normals.iter().map(|n| n.map(|x| x as f32)).collect()
+                } else { Vec::new() },
+            }, None)
         });
         // Filter points to the calibrated working volume before registration & TSDF fusion
         // (prevents <155 mm near-field cross-plane ghost reflections and distant desk clutter
@@ -3934,8 +3946,8 @@ impl LiveScannerBackend {
         if self.state.device.session_state != ScanSessionState::Scanning
             || timestamp_us < self.capture_after_us
         {
-            if let (Some(frame), Some(archive)) = (archival_frame, &mut self.derived_archive)
-                && let Err(e) = archive.submit(frame)
+            if let (Some((frame, laser)), Some(archive)) = (archival_frame, &mut self.derived_archive)
+                && let Err(e) = archive.submit(frame, laser)
             {
                 self.capture_failure = Some(format!("derived archive failed: {e}"));
             }
@@ -4021,7 +4033,7 @@ impl LiveScannerBackend {
         );
         self.performance
             .record(Stage::Registration, registration_start.elapsed());
-        if let Some(mut frame) = archival_frame {
+        if let Some((mut frame, mut laser)) = archival_frame {
             if let Some(reg) = &registered {
                 // Match the exact optical -> CAD fusion transform below, including
                 // the first accepted frame's IMU rotation, axis flip and world origin.
@@ -4035,9 +4047,13 @@ impl LiveScannerBackend {
                 for (row, value) in translation.into_iter().enumerate() { frame.pose[9 + row] = value as f32; }
                 // Binary registration acceptance, not a fabricated statistical confidence.
                 frame.tracking_quality = 1.0;
+                if let Some(laser) = &mut laser {
+                    use scan_io::derived::Registration;
+                    laser.registration = if marker_pose.is_some() { Registration::Marker } else { Registration::Geometry };
+                }
             }
             if let Some(archive) = &mut self.derived_archive {
-                if let Err(e) = archive.submit(frame) {
+                if let Err(e) = archive.submit(frame, laser) {
                     self.capture_failure = Some(format!("derived archive failed: {e}"));
                 }
             }
@@ -5465,6 +5481,66 @@ mod capture_rc_tests {
     }
 
     #[test]
+    #[cfg(feature = "experimental-t14")]
+    fn offline_seven_line_capture_preserves_stereo_evidence_into_replay() {
+        use crate::ops::derived_fusion::laser::{LaserMode, LaserReplay};
+        use scan_io::derived::DerivedReader;
+        let dir = std::env::temp_dir().join(format!("backend-seven-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("capture.raptor-raw");
+        let mut b = LiveScannerBackend::offline();
+        let sink = Arc::new(std::sync::Mutex::new(None));
+        b.session = Some(Box::new(FakeSession { sink: sink.clone(), disconnected: false }));
+        let k = scan_cal::CameraIntrinsics { width:256, height:96, fx:400., fy:400., cx:128., cy:48. };
+        let mut left = vec![0u8; 256*96];
+        let mut right = left.clone();
+        let mut planes = vec![];
+        for i in 0..7 {
+            let x = 88 + 16*i;
+            planes.push(scan_cal::LaserPlane::new(i as u8, 1., 0., 0., -(x as f64 - 128.)*250./400.));
+            for y in 0..96 {
+                left[y*256+x] = 220;
+                right[y*256+x-32] = 220;
+            }
+        }
+        b.calibration = Some(ScannerCalibration {
+            ir1_intrinsics:k, ir2_intrinsics:k, rgb_intrinsics:k,
+            ir1_distortion:Default::default(), ir2_distortion:Default::default(), rgb_distortion:Default::default(),
+            ir1_to_ir2:scan_cal::RigidTransform { translation:[-20.,0.,0.], ..Default::default() },
+            ir1_to_rgb:Default::default(), laser_planes:planes, imu:Default::default(), frame_mapping:Default::default(),
+        });
+        b.state.device.scan_mode = ScanMode::BlueLaser7Line;
+        b.state.device.capabilities.apply_mode_distance_bounds(ScanMode::BlueLaser7Line);
+        b.state.device.tracking_mode = TrackingMode::Geometry;
+        b.state.device.session_state = ScanSessionState::Scanning;
+        b.start_recording(path.clone()).unwrap();
+        b.capture_after_us = 0;
+        b.ae_settle_until_us = 0;
+        for (kind, sequence, payload) in [(1, 17, left.clone()), (2, 25, right.clone())] {
+            sink.lock().unwrap().as_mut().unwrap()(scan_driver::CaptureRecord {
+                kind, width:256, height:96, fourcc:u32::from_le_bytes(*b"GREY"), sequence, timestamp_us:100000, payload,
+            }).unwrap();
+        }
+        b.process_pair(StereoPair {
+            ir1:SessionPacket::Ir1 { sequence:17, timestamp_us:100000, width:256, height:96, gray8:left, is_laser_frame:true },
+            ir2:SessionPacket::Ir2 { sequence:25, timestamp_us:100000, width:256, height:96, gray8:right },
+        });
+        b.stop_recording().unwrap();
+        let derived = path.with_extension("raptor-derv");
+        let mut reader = DerivedReader::open(std::fs::File::open(&derived).unwrap()).unwrap();
+        let (record, laser) = reader.next_observed().unwrap().unwrap();
+        let frame = record.frame().unwrap();
+        let laser = laser.unwrap();
+        assert_eq!((frame.frame_seq,laser.ir2_seq),(17,25));
+        assert!(frame.normals.is_empty() && frame.sigmas_mm.is_empty());
+        for id in 0..7 { assert!(laser.samples.iter().any(|s| s.plane_index == id && s.match_error_px < 0.01)); }
+        let run = LaserReplay::open(&path,&derived).unwrap().fuse(1.,LaserMode::UniformRay).unwrap();
+        assert_eq!(run.points,frame.points.len());
+        assert!(run.volume.voxel_count()>0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn offline_cpu_frames_are_archived_before_fusion_pruning() {
         let retained_fixture = std::env::var_os("OPEN3DSCAN_CAPTURE_FIXTURE_DIR");
         let dir = retained_fixture.as_ref().map(std::path::PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join(format!("backend-derived-{}", std::process::id())));
@@ -6741,16 +6817,19 @@ mod scheduling_tests {
         // holds surface confidence steady without flickering; Plane 1 stays unhit (guide).
         let labeled = vec![
             TriangulatedLaserPoint {
+                match_error_px: 0.1,
                 plane_index: 0,
                 row: 360,
                 point_mm: [50.0, 0.0, 260.0],
             },
             TriangulatedLaserPoint {
+                match_error_px: 0.1,
                 plane_index: 0,
                 row: 400,
                 point_mm: [50.0, 4.0, 260.0],
             },
             TriangulatedLaserPoint {
+                match_error_px: 0.1,
                 plane_index: 0,
                 row: 440,
                 point_mm: [50.0, 8.0, 260.0],

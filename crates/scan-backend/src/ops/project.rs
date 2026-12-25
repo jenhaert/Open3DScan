@@ -19,6 +19,103 @@ use scan_io::project::{ProjectMarker, ProjectNode, ProjectNodeKind, RaptorProjec
 
 use super::{SceneStore, compute_bounds, compute_planar_uvs, push_log};
 
+// Optional envelope inside the existing size-limited, checksummed history trailer.
+// Standard builds round-trip experimental records without interpreting the model.
+fn with_branches(recipes: &[Arc<[u8]>], history: Vec<u8>) -> Result<Vec<u8>, String> {
+    if recipes.is_empty() {
+        return Ok(history);
+    }
+    if recipes.len() > 4096 {
+        return Err("too many reconstruction branches".into());
+    }
+    let mut bytes = b"RAPTBR01".to_vec();
+    bytes.extend((recipes.len() as u32).to_le_bytes());
+    for r in recipes {
+        if r.is_empty()
+            || bytes.len() + 4 + r.len() + history.len() > scan_io::project::MAX_CYLINDER_BYTES
+        {
+            return Err("empty or oversized reconstruction history".into());
+        }
+        bytes.extend((r.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(r);
+    }
+    bytes.extend(history);
+    Ok(bytes)
+}
+
+fn split_branches(data: &[u8]) -> Result<(Vec<Arc<[u8]>>, &[u8]), String> {
+    let Some(mut buf) = data.strip_prefix(b"RAPTBR01") else {
+        return Ok((vec![], data));
+    };
+    fn size(buf: &mut &[u8]) -> Result<usize, String> {
+        let (n, rest) = buf
+            .split_first_chunk::<4>()
+            .ok_or("truncated branch header")?;
+        *buf = rest;
+        Ok(u32::from_le_bytes(*n) as usize)
+    }
+    let n = size(&mut buf)?;
+    if !(1..=4096).contains(&n) {
+        return Err("invalid branch count".into());
+    }
+    let mut recipes = Vec::new();
+    for _ in 0..n {
+        let len = size(&mut buf)?;
+        if len == 0 {
+            return Err("empty reconstruction recipe".into());
+        }
+        let (recipe, rest) = buf
+            .split_at_checked(len)
+            .ok_or("truncated reconstruction recipe")?;
+        recipes.push(Arc::from(recipe));
+        buf = rest;
+    }
+    Ok((recipes, buf))
+}
+
+const HUBER: &str = "measured-tsdf/1:huber:";
+
+pub(super) fn recipe_owner(bytes: &[u8]) -> Option<SceneNodeId> {
+    let end = bytes.iter().take(128).position(|&b| b == b'\n')?;
+    let (version, id, _, _): (String, u64, u32, usize) =
+        serde_json::from_slice(&bytes[..end]).ok()?;
+    (version == "laser-result/1").then_some(SceneNodeId(id))
+}
+
+// Even standard builds must reject detached results before replacing the scene.
+// Unknown future envelopes remain opaque. Model evaluation is explicit and T14 only.
+fn validate_recipes(nodes: &[ProjectNode], recipes: &[Arc<[u8]>]) -> Result<(), String> {
+    use sha2::{Digest, Sha256};
+    let mut bindings = std::collections::HashMap::new();
+    for r in recipes {
+        if !r.starts_with(b"[\"laser-result/1\"") {
+            continue;
+        }
+        let owner = recipe_owner(r).ok_or("Invalid laser recipe header")?;
+        if bindings
+            .insert(owner, format!("{HUBER}{:x}", Sha256::digest(r)))
+            .is_some()
+        {
+            return Err("Duplicate laser recipe owner".into());
+        }
+    }
+    for node in nodes {
+        for it in &node.iterations {
+            if it.algorithm.starts_with(HUBER)
+                && (node.kind != ProjectNodeKind::Mesh
+                    || it.source_raw.is_none()
+                    || bindings.remove(&SceneNodeId(node.id)).as_ref() != Some(&it.algorithm))
+            {
+                return Err("Missing or mismatched laser recipe".into());
+            }
+        }
+    }
+    if !bindings.is_empty() {
+        return Err("Orphan laser recipe".into());
+    }
+    Ok(())
+}
+
 /// One binding check for both publication and restoration of historical results.
 fn validate_archived_result(
     node: &ProjectNode,
@@ -120,6 +217,7 @@ fn metadata_for_save(
     } else {
         scan_io::project::ProjectCaptureMetadata::default()
     };
+    metadata.color_keyframes.clone_from(&store.color_keyframes);
     if state.capture_integrity_report.is_some() {
         metadata.integrity_report = state.capture_integrity_report.clone();
     }
@@ -143,10 +241,24 @@ fn metadata_for_save(
         .collect();
     for iteration in store.iterations.values().flatten() {
         if let Some(raw) = &iteration.source_raw {
-            let raw = resolve_dependency(std::path::Path::new(raw), store.iteration_base_path.as_deref().or(state.project_path.as_deref()));
+            let raw = resolve_dependency(
+                std::path::Path::new(raw),
+                store
+                    .iteration_base_path
+                    .as_deref()
+                    .or(state.project_path.as_deref()),
+            );
             if iteration.algorithm.starts_with("measured-tsdf/1:") {
-                add_dependency(&mut metadata, raw.clone(), Some(scan_io::archive::ArchiveEntryKind::RawRecording))?;
-                add_dependency(&mut metadata, raw.with_extension("raptor-derv"), Some(scan_io::archive::ArchiveEntryKind::Derived))?;
+                add_dependency(
+                    &mut metadata,
+                    raw.clone(),
+                    Some(scan_io::archive::ArchiveEntryKind::RawRecording),
+                )?;
+                add_dependency(
+                    &mut metadata,
+                    raw.with_extension("raptor-derv"),
+                    Some(scan_io::archive::ArchiveEntryKind::Derived),
+                )?;
                 continue;
             }
             if owned_raws.contains(&raw) {
@@ -232,11 +344,16 @@ fn decode_cloud(node: &ProjectNode, pool: &mut super::originals::PoolReader, rev
     Ok(LoadedCloud { sources: Arc::new(sources), history })
 }
 
-fn decode_scan(data: &[u8]) -> std::io::Result<(Vec<super::sources::TsdfSource>, Option<crate::timeline::Shared>)> {
+fn decode_scan(
+    data: &[u8],
+) -> std::io::Result<(
+    Vec<super::sources::TsdfSource>,
+    Option<crate::timeline::Shared>,
+)> {
     if data.starts_with(crate::timeline::MAGIC) || data.starts_with(crate::timeline::LASER_MAGIC) {
         let (source, timeline) = crate::timeline::unpack(data)?;
         let sources = super::sources::decode_sources(&source)?;
-        if sources.len()!=1 || sources[0].volume.lock().unwrap().voxel_size_mm!=timeline.voxel {
+        if sources.len() != 1 || sources[0].volume.lock().unwrap().voxel_size_mm != timeline.voxel {
             return Err(std::io::Error::other("Timeline has no matching TSDF"));
         }
         // TSDFRAW1 stores observations, not the extraction policy. The original
@@ -244,9 +361,12 @@ fn decode_scan(data: &[u8]) -> std::io::Result<(Vec<super::sources::TsdfSource>,
         if timeline.noise == scan_api::NoiseFilter::Adaptive {
             sources[0].volume.lock().unwrap().set_metric_noise(true);
         }
-        Ok((sources,Some(std::sync::Arc::new(std::sync::Mutex::new(timeline)))))
+        Ok((
+            sources,
+            Some(std::sync::Arc::new(std::sync::Mutex::new(timeline))),
+        ))
     } else {
-        Ok((super::sources::decode_sources(data)?,None))
+        Ok((super::sources::decode_sources(data)?, None))
     }
 }
 
@@ -342,10 +462,15 @@ pub fn handle_project_cmd(
             store.extract_selection(state, events, node, epoch, revision)?;
         }
         ProjectCmd::NewProject => {
-            let epoch = state.project_epoch.checked_add(1).ok_or("Project generation exhausted")?;
+            let epoch = state
+                .project_epoch
+                .checked_add(1)
+                .ok_or("Project generation exhausted")?;
             state.project_epoch = epoch;
             state.voxel_preview = None;
             store.capture_dependencies.clear();
+            store.color_keyframes.clear();
+            store.branch_recipes.clear();
             store.timelines.clear();
             store.originals.clear();
             state.cloud_originals.clear();
@@ -514,6 +639,7 @@ pub fn handle_project_cmd(
             // or touching a destination. Portable export uses this same Save path.
             proj.validate_node_ids()
                 .map_err(|e| format!("Save failed: {e}"))?;
+            validate_recipes(&proj.nodes, &store.branch_recipes)?;
             for node in &proj.nodes {
                 for iteration in &node.iterations {
                     validate_archived_result(node, iteration)?;
@@ -530,7 +656,7 @@ pub fn handle_project_cmd(
                 };
                 let compact_bytes = serialized_size(&proj, &compact_metadata)?
                     .checked_add(compact_points).ok_or("Project size overflow")?;
-                capture_metadata.cylinders = compact_metadata.cylinders;
+                capture_metadata.cylinders = with_branches(&store.branch_recipes, compact_metadata.cylinders)?;
                 for (n, iterations) in proj.nodes.iter_mut().zip(archives) {
                     n.iterations = iterations;
                 }
@@ -542,6 +668,8 @@ pub fn handle_project_cmd(
             }
             if compact {
                 for node in &mut proj.nodes { node.iterations.clear(); }
+            } else {
+                capture_metadata.cylinders = with_branches(&store.branch_recipes, capture_metadata.cylinders)?;
             }
             let mut path = match cmd {
                 ProjectCmd::SaveProject(path) | ProjectCmd::SaveCompactCopy { path, .. } => path,
@@ -633,10 +761,19 @@ pub fn handle_project_cmd(
             let file = File::open(&path).map_err(|e| format!("Open failed: {e}"))?;
             let (proj, metadata) = RaptorProject::load_with_metadata(BufReader::new(file))
                 .map_err(|e| format!("Load failed: {e}"))?;
-            let epoch = state.project_epoch.checked_add(1).ok_or("Project generation exhausted")?;
+            let epoch = state
+                .project_epoch
+                .checked_add(1)
+                .ok_or("Project generation exhausted")?;
             // Reserve a usable next ID before any scene/counter/event publication.
-            let next_node = proj.nodes.iter().map(|n| n.id).max().unwrap_or(0)
-                .checked_add(1).filter(|id| *id < u64::MAX)
+            let next_node = proj
+                .nodes
+                .iter()
+                .map(|n| n.id)
+                .max()
+                .unwrap_or(0)
+                .checked_add(1)
+                .filter(|id| *id < u64::MAX)
                 .ok_or("Load failed: no remaining node ID capacity")?;
             // Validate every reconstruction payload before replacing the scene.
             let mut reconstruction = std::collections::HashMap::new();
@@ -648,7 +785,9 @@ pub fn handle_project_cmd(
             for node in &proj.nodes {
                 let LoadedCloud { sources, history } = decode_cloud(node, &mut pool, loaded_rev)
                     .map_err(|e| format!("Load reconstruction failed: {e}"))?;
-                if let Some(log) = history { timelines.insert(SceneNodeId(node.id),log); }
+                if let Some(log) = history {
+                    timelines.insert(SceneNodeId(node.id), log);
+                }
                 if !sources.is_empty() {
                     reconstruction.insert(SceneNodeId(node.id), sources);
                 }
@@ -676,16 +815,26 @@ pub fn handle_project_cmd(
                                 .map_err(|e| e.to_string())?;
                             let report = super::mesh::archive_codec::report_api(&decoded)?;
                             summaries.push(scan_api::ArchivedVariantSummary {
-                                iteration_id: iteration.id, result_node: SceneNodeId(node.id),
-                                source_node: SceneNodeId(detail.source_node_id), input_sha256: detail.input_sha256,
-                                voxel_mm: report.voxel_mm, observed_count: report.deviation_observed_count,
-                                unknown_count: report.deviation_unknown_count, deviation_rms_mm: report.deviation_rms_mm,
+                                iteration_id: iteration.id,
+                                result_node: SceneNodeId(node.id),
+                                source_node: SceneNodeId(detail.source_node_id),
+                                input_sha256: detail.input_sha256,
+                                voxel_mm: report.voxel_mm,
+                                observed_count: report.deviation_observed_count,
+                                unknown_count: report.deviation_unknown_count,
+                                deviation_rms_mm: report.deviation_rms_mm,
                             });
                             if proj.active_node_id == Some(node.id) {
-                                selected_detail = super::mesh::archive_codec::selected_detail(iteration)?;
-                                selected_report = Some((scan_api::ArchivedVariantSelection {
-                                    project_epoch: epoch, result_node: SceneNodeId(node.id), iteration_id: iteration.id,
-                                }, report));
+                                selected_detail =
+                                    super::mesh::archive_codec::selected_detail(iteration)?;
+                                selected_report = Some((
+                                    scan_api::ArchivedVariantSelection {
+                                        project_epoch: epoch,
+                                        result_node: SceneNodeId(node.id),
+                                        iteration_id: iteration.id,
+                                    },
+                                    report,
+                                ));
                             }
                         }
                     }
@@ -706,8 +855,11 @@ pub fn handle_project_cmd(
                     iterations.insert(SceneNodeId(node.id), loaded_iterations);
                 }
             }
-            let (features, measurements) = super::features::archive::decode(&metadata.cylinders, &proj.nodes, &pool.aliases)?;
-            (state.cylinder_measurements, state.precision_history) = super::precision::decode(measurements)?;
+            let (branches, history) = split_branches(&metadata.cylinders)?;
+            validate_recipes(&proj.nodes, &branches)?;
+            let (features, measurements) = super::features::archive::decode(history, &proj.nodes, &pool.aliases)?;
+            (state.cylinder_measurements, state.precision_history) =
+                super::precision::decode(measurements)?;
             (state.feature_maps, state.feature_meshes) = features;
             state.precision_preview = None;
             store.iteration_seq = store.iteration_seq.max(max_iter_id);
@@ -722,8 +874,11 @@ pub fn handle_project_cmd(
             store.merged_sources.clear();
             summaries.sort_by_key(|s| s.iteration_id);
             state.archived_variants = summaries;
-            state.mesh_report_node = selected_report.as_ref().map(|(selection, _)| selection.result_node);
-            state.selected_archived_variant = selected_report.as_ref().map(|(selection, _)| *selection);
+            state.mesh_report_node = selected_report
+                .as_ref()
+                .map(|(selection, _)| selection.result_node);
+            state.selected_archived_variant =
+                selected_report.as_ref().map(|(selection, _)| *selection);
             state.selected_archive_detail = selected_detail;
             state.archived_variant_show = None;
             state.mesh_report = selected_report.map(|(_, report)| report);
@@ -850,6 +1005,8 @@ pub fn handle_project_cmd(
                 .filter(|n| n.kind == SceneNodeKind::PointCloud)
                 .map(|n| n.vertex_count)
                 .sum();
+            store.color_keyframes = metadata.color_keyframes;
+            store.branch_recipes = branches;
             store.capture_dependencies = metadata
                 .dependencies
                 .into_iter()

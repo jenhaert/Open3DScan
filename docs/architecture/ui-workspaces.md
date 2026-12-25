@@ -9,6 +9,10 @@
 | Export | Objects and Projects. Export an eligible target, manage a project or transfer portable archives. | No capture. Selecting a category must not open a file dialog or overwrite data. |
 | Calibration | Dedicated wizard with board, poses, solution and result. Require verified scanner identity, ready state and no active laser at entry. | No ordinary scan controls. Do not enable physical Start on return to a non-Scan workspace. |
 
+## Viewport quality
+
+**Qualität / Quality** is a view setting shared by Scan, all Studio categories and Export. Keep it across navigation. Enable it when a displayed point cloud has relative quality values, regardless of which object is active. Split alignment uses the two displayed inputs rather than scene visibility. Light blue indicates low support, orange high support, not accuracy in millimeters. Missing or invalid values use Solid, not a midpoint. Selections retain their highlight and the timeline preview retains its own colors. This view does not change geometry or export colors.
+
 ## Transition policy
 
 - Startup opens Scan without automatically issuing Start. Changing a Studio tab does not rearm the device. Changing workspaces clears transient previews and invalid picks without applying edits.

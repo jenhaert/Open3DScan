@@ -6,6 +6,9 @@ use sha2::{Digest, Sha256};
 use std::io::{self, Read, Write};
 use std::sync::Arc;
 
+mod color;
+pub use color::{ColorKeyframe, ColorPixels};
+
 pub const PROJECT_MAGIC: &[u8; 8] = b"RAPTPRJ1";
 pub const PROJECT_VERSION: u32 = 5;
 #[cfg(test)]
@@ -139,13 +142,15 @@ pub struct RaptorProject {
     pub nodes: Vec<ProjectNode>,
 }
 
-/// Optional backwards-compatible v4 trailer. Old readers ignore it; old projects
-/// without a trailer explicitly carry no capture metadata. Paths are relative to
-/// the project directory (portable export rewrites every dependency).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// Optional capture trailer. Projects without keyframes keep RAPTCAP1; RAPTCAP2
+/// requires a color-aware metadata reader. No trailer means no capture metadata.
+/// Paths are relative to the project directory (portable export rewrites them).
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ProjectCaptureMetadata {
     pub dependencies: Vec<ProjectDependency>,
     pub integrity_report: Option<String>,
+    /// Original images in capture coordinates, not baked vertex colors.
+    pub color_keyframes: Vec<ColorKeyframe>,
     /// Optional versioned offline measurement archive, independent of capture history.
     pub cylinders: Vec<u8>,
 }
@@ -155,6 +160,7 @@ pub struct ProjectDependency {
     pub kind: crate::archive::ArchiveEntryKind,
 }
 const CAPTURE_MAGIC: &[u8; 8] = b"RAPTCAP1";
+const COLOR_CAPTURE_MAGIC: &[u8; 8] = b"RAPTCAP2";
 pub const MAX_CYLINDER_BYTES: usize = 128 * 1024 * 1024;
 fn capture_string(r: &mut impl Read) -> io::Result<String> {
     let n = read_u32(r)? as usize;
@@ -205,8 +211,11 @@ impl RaptorProject {
                 "too many capture dependencies",
             ));
         }
+        color::validate(&metadata.color_keyframes)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+        let has_color = !metadata.color_keyframes.is_empty();
         self.save(&mut w)?;
-        w.write_all(CAPTURE_MAGIC)?;
+        w.write_all(if has_color { COLOR_CAPTURE_MAGIC } else { CAPTURE_MAGIC })?;
         w.write_all(&(metadata.dependencies.len() as u32).to_le_bytes())?;
         for d in &metadata.dependencies {
             w.write_all(&[d.kind as u8])?;
@@ -215,6 +224,10 @@ impl RaptorProject {
         w.write_all(&[u8::from(metadata.integrity_report.is_some())])?;
         if let Some(report) = &metadata.integrity_report {
             write_capture_string(&mut w, report)?;
+        }
+        if has_color {
+            w.write_all(&[u8::from(!metadata.cylinders.is_empty())])?;
+            color::write(&mut w, &metadata.color_keyframes)?;
         }
         if !metadata.cylinders.is_empty() {
             use sha2::{Digest, Sha256};
@@ -235,7 +248,8 @@ impl RaptorProject {
             return Ok((project, ProjectCaptureMetadata::default()));
         }
         r.read_exact(&mut magic[1..])?;
-        if &magic != CAPTURE_MAGIC {
+        let has_color = &magic == COLOR_CAPTURE_MAGIC;
+        if !has_color && &magic != CAPTURE_MAGIC {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "unknown project metadata trailer",
@@ -281,7 +295,18 @@ impl RaptorProject {
                 ));
             }
         }
-        if r.read(&mut magic[..1])? != 0 {
+        if has_color {
+            r.read_exact(&mut flag)?;
+            if flag[0] > 1 {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid measurement flag"));
+            }
+            metadata.color_keyframes = color::read(&mut r)?;
+        }
+        let has_measurements = r.read(&mut magic[..1])? != 0;
+        if has_color && has_measurements != (flag[0] == 1) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "measurement trailer mismatch"));
+        }
+        if has_measurements {
             use sha2::{Digest, Sha256};
             r.read_exact(&mut magic[1..])?;
             let len = read_u32(&mut r)? as usize;
@@ -1017,6 +1042,7 @@ mod tests {
     fn capture_metadata_roundtrips_and_legacy_has_none() {
         let project = RaptorProject::default();
         let metadata = ProjectCaptureMetadata {
+            color_keyframes: Vec::new(),
             dependencies: vec![ProjectDependency {
                 path: "take.raptor-raw".into(),
                 kind: crate::archive::ArchiveEntryKind::RawRecording,

@@ -367,6 +367,33 @@ pub fn remove_isolated_components(
     keep
 }
 
+/// SOR proposes removals; strong geometric evidence can veto, never cause, deletion.
+/// The legacy path without relative scores is unchanged.
+pub fn supported_inliers(
+    points: &[[f64; 3]],
+    k: usize,
+    ratio: f64,
+    quality: Option<&[f32]>,
+) -> Result<Vec<usize>, &'static str> {
+    if !ratio.is_finite()
+        || quality
+            .is_some_and(|q| q.len() != points.len() || q.iter().any(|v| !(0.0..=1.0).contains(v)))
+    {
+        return Err("invalid outlier ratio or geometric quality");
+    }
+    let mut keep = remove_statistical_outliers(points, k, ratio);
+    if let Some(q) = quality {
+        keep.extend(
+            q.iter()
+                .enumerate()
+                .filter_map(|(i, &v)| (v >= 0.5).then_some(i)),
+        );
+        keep.sort_unstable();
+        keep.dedup();
+    }
+    Ok(keep)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -418,6 +445,32 @@ mod tests {
         assert_eq!(keep_band.len(), 3); // noise below + 2 object pts
         let keep_above = remove_plane(&pts, n, d, 1.0, true);
         assert_eq!(keep_above.len(), 2); // only 2 object pts
+    }
+
+    #[test]
+    fn supported_outlier_is_protected_without_promoting_unknowns() {
+        let mut p: Vec<_> = (0..100)
+            .map(|i| [(i % 10) as f64, (i / 10) as f64, 0.])
+            .collect();
+        p.push([100., 0., 0.]);
+        let mut q = vec![0.1; 101];
+        assert!(
+            !supported_inliers(&p, 16, 2., Some(&q))
+                .unwrap()
+                .contains(&100)
+        );
+        q[100] = 0.95;
+        assert!(
+            supported_inliers(&p, 16, 2., Some(&q))
+                .unwrap()
+                .contains(&100)
+        );
+        assert_eq!(
+            supported_inliers(&p, 16, 2., None).unwrap(),
+            remove_statistical_outliers(&p, 16, 2.)
+        );
+        q[0] = f32::NAN;
+        assert!(supported_inliers(&p, 16, 2., Some(&q)).is_err());
     }
 
     #[test]

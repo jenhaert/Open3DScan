@@ -1,6 +1,18 @@
 //! Bounded, lossless derived sidecar archival, separate from immutable raw capture.
 use std::{fs::{File, OpenOptions}, io::{self, BufReader, BufWriter, Read}, path::{Path, PathBuf}, sync::mpsc::{self, SyncSender}, thread::{self, JoinHandle}};
-use scan_io::derived::{DerivedRecord, DerivedWriter, FrameDerived, RawReference};
+use scan_io::derived::{DerivedRecord, DerivedWriter, FrameDerived, RawReference, LaserEvidence, LaserSample, Registration};
+
+/// Copy before pruning. The optical point defines the viewing ray, not a surface normal.
+pub(super) fn laser_frame(ir1:(u32,i64), ir2:(u32,i64), active:&[u8], points:&[scan_cal::triangulate::TriangulatedLaserPoint]) -> (FrameDerived,LaserEvidence) {
+    use sha2::{Digest,Sha256};
+    (FrameDerived { frame_seq:ir1.0, timestamp_us:ir1.1, pose:[f32::NAN;12], tracking_quality:0.,
+        points: points.iter().map(|p| p.point_mm.map(|v| v as f32)).collect(),
+        sigmas_mm:vec![], normals:vec![] }, LaserEvidence {
+        calibration_sha256:Sha256::digest(active).into(),ir2_seq:ir2.0,ir2_timestamp_us:ir2.1,
+        registration:Registration::Unavailable,
+        samples:points.iter().map(|p| LaserSample{plane_index:p.plane_index,row:p.row,match_error_px:p.match_error_px}).collect(),
+    })
+}
 
 /// Publish a complete report without replacing any file or following a target
 /// symlink. A same-directory hard link gives atomic no-clobber publication.
@@ -22,7 +34,7 @@ pub(super) fn publish_integrity_report(path: &Path, text: &str) -> io::Result<()
 /// Four queued frames impose backpressure; no `try_send`, pruning, or silent drop.
 pub(super) struct DerivedArchive {
     pub path: PathBuf,
-    sender: Option<SyncSender<FrameDerived>>,
+    sender: Option<SyncSender<(FrameDerived, Option<LaserEvidence>)>>,
     worker: Option<JoinHandle<io::Result<()>>>,
 }
 impl DerivedArchive {
@@ -32,16 +44,16 @@ impl DerivedArchive {
         let reference = RawReference { name: raw.file_name().and_then(|s| s.to_str()).ok_or_else(|| io::Error::other("raw name is not UTF-8"))?.into(), size_bytes: 0, crc32: 0 };
         let mut writer = DerivedWriter::create(BufWriter::new(file), &reference)?;
         let raw = raw.to_path_buf();
-        let (sender, receiver) = mpsc::sync_channel(4);
+        let (sender, receiver) = mpsc::sync_channel::<(FrameDerived,Option<LaserEvidence>)>(4);
         let worker = thread::Builder::new().name("capture-derived".into()).spawn(move || {
-            for frame in receiver { writer.write_record(&DerivedRecord::Frame(frame))?; }
+            for (frame, laser) in receiver { writer.write_observed(&DerivedRecord::Frame(frame), laser.as_ref())?; }
             let (size, crc) = raw_fingerprint(&raw)?;
             writer.finish_with_raw(size, crc)
         })?;
         Ok(Self { path, sender: Some(sender), worker: Some(worker) })
     }
-    pub fn submit(&mut self, frame: FrameDerived) -> io::Result<()> {
-        self.sender.as_ref().ok_or_else(|| io::Error::other("derived capture sealed"))?.send(frame).map_err(|_| io::Error::other("derived writer failed"))
+    pub fn submit(&mut self, frame: FrameDerived, laser: Option<LaserEvidence>) -> io::Result<()> {
+        self.sender.as_ref().ok_or_else(|| io::Error::other("derived capture sealed"))?.send((frame,laser)).map_err(|_| io::Error::other("derived writer failed"))
     }
     pub fn finish(mut self) -> io::Result<()> {
         self.sender.take();
@@ -98,6 +110,28 @@ mod tests {
     }
 
     #[test]
+    fn stereo_archive_retains_unpruned_labels_without_proxy_normals_or_sigma() {
+        use scan_cal::triangulate::TriangulatedLaserPoint;
+        let raw = std::env::temp_dir().join(format!("laser-{}.raw",std::process::id()));
+        std::fs::write(&raw,b"capture").unwrap();
+        let mut archive=DerivedArchive::create(&raw).unwrap();
+        let points=[TriangulatedLaserPoint{plane_index:6,row:8,point_mm:[1.,2.,45.],match_error_px:0.31},TriangulatedLaserPoint{plane_index:2,row:99,point_mm:[2.,4.,250.],match_error_px:0.25}];
+        let (frame, laser)=laser_frame((1,100),(7,101),b"active",&points);
+        archive.submit(frame,Some(laser)).unwrap();
+        let path=archive.path.clone();
+        archive.finish().unwrap();
+        let mut reader=DerivedReader::open(File::open(&path).unwrap()).unwrap();
+        let (DerivedRecord::Frame(f),l)=reader.next_observed().unwrap().unwrap();
+        let l=l.unwrap();
+        assert_eq!((f.frame_seq,f.timestamp_us,l.ir2_seq,l.ir2_timestamp_us),(1,100,7,101));
+        assert_eq!(f.points[0][2],45.);
+        assert_eq!((l.samples[0].plane_index,l.samples[1].row),(6,99));
+        assert!(f.pose[0].is_nan() && f.sigmas_mm.is_empty() && f.normals.is_empty());
+        std::fs::remove_file(raw).unwrap();
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn bounded_archive_drains_all_frames_and_binds_sealed_raw() {
         let dir = std::env::temp_dir().join(format!("capture-sidecar-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -107,7 +141,7 @@ mod tests {
         for seq in 0..20 {
             archive.submit(FrameDerived { frame_seq: seq, timestamp_us: seq as i64,
                 pose: [0.;12], tracking_quality: 1., points: vec![[1.,2.,3.]],
-                sigmas_mm: vec![], normals: vec![[0.,0.,1.]] }).unwrap();
+                sigmas_mm: vec![], normals: vec![[0.,0.,1.]] }, None).unwrap();
         }
         let path = archive.path.clone();
         archive.finish().unwrap();

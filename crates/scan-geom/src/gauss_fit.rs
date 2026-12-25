@@ -299,19 +299,67 @@ fn stats_of_residuals(residuals: &[f64]) -> ResidualStats {
 
 /// Fit an orthogonal-distance plane through the selected points.
 pub fn fit_plane(points: &[[f64; 3]], idx: &[u32]) -> Result<(Plane, ResidualStats), FitError> {
+    plane_impl(points, idx, None)
+}
+
+fn checked_weights(points: &[[f64; 3]], idx: &[u32], weights: &[f64]) -> Result<f64, FitError> {
+    let mut max: f64 = 0.;
+    if weights.len() != points.len() {
+        return Err(FitError::Degenerate("weight length"));
+    }
+    for &i in idx {
+        let i = i as usize;
+        if i >= points.len()
+            || !weights[i].is_finite()
+            || weights[i] <= 0.
+            || !points[i].iter().all(|v| v.is_finite())
+        {
+            return Err(FitError::Degenerate("invalid weighted point"));
+        }
+        max = max.max(weights[i]);
+    }
+    Ok(max)
+}
+
+/// Weighted orthogonal fit. Residual statistics still describe all selected points equally.
+pub fn fit_plane_weighted(
+    points: &[[f64; 3]],
+    idx: &[u32],
+    weights: &[f64],
+) -> Result<(Plane, ResidualStats), FitError> {
+    let max = checked_weights(points, idx, weights)?;
+    plane_impl(points, idx, Some((weights, max)))
+}
+
+fn plane_impl(
+    points: &[[f64; 3]],
+    idx: &[u32],
+    weights: Option<(&[f64], f64)>,
+) -> Result<(Plane, ResidualStats), FitError> {
     if idx.len() < 3 {
         return Err(FitError::InsufficientSupport {
             have: idx.len(),
             need: 3,
         });
     }
-    let centroid = centroid_of(points, idx);
+    let weight = |i: u32| weights.map_or(1., |(w, max)| w[i as usize] / max);
+    let centroid = if weights.is_some() {
+        let sum = idx.iter().map(|&i| weight(i)).sum::<f64>();
+        std::array::from_fn(|k| {
+            idx.iter()
+                .map(|&i| points[i as usize][k] * weight(i))
+                .sum::<f64>()
+                / sum
+        })
+    } else {
+        centroid_of(points, idx)
+    };
     let mut cov = [[0.0f64; 3]; 3];
     for &i in idx {
         let d = sub(points[i as usize], centroid);
         for r in 0..3 {
             for c in 0..3 {
-                cov[r][c] += d[r] * d[c];
+                cov[r][c] += weight(i) * d[r] * d[c];
             }
         }
     }
@@ -575,6 +623,37 @@ pub fn refine_cylinder(
     max_iterations: usize,
     held_radius: Option<f64>,
 ) -> Result<(Cylinder, RefineInfo), FitError> {
+    refine_impl(points, idx, init, max_iterations, held_radius, None)
+}
+
+/// Free radial least squares on unchanged point membership; weights indexed by source point.
+pub fn refine_cylinder_weighted(
+    points: &[[f64; 3]],
+    idx: &[u32],
+    init: Cylinder,
+    max_iterations: usize,
+    weights: &[f64],
+) -> Result<(Cylinder, RefineInfo), FitError> {
+    let max = checked_weights(points, idx, weights)?;
+    refine_impl(
+        points,
+        idx,
+        init,
+        max_iterations,
+        None,
+        Some((weights, max)),
+    )
+}
+
+fn refine_impl(
+    points: &[[f64; 3]],
+    idx: &[u32],
+    init: Cylinder,
+    max_iterations: usize,
+    held_radius: Option<f64>,
+    weights: Option<(&[f64], f64)>,
+) -> Result<(Cylinder, RefineInfo), FitError> {
+    let weight = |j: usize| weights.map_or(1., |(w, max)| w[idx[j] as usize] / max);
     let held = held_radius.is_some();
     let need = if held { 5 } else { 6 };
     if idx.len() < need {
@@ -598,19 +677,15 @@ pub fn refine_cylinder(
     };
     let rms_of = |m: &Cylinder| -> f64 {
         let mut ss = 0.0;
-        let mut n = 0usize;
-        for &q in &pts {
+        let mut n = 0.;
+        for (j, &q) in pts.iter().enumerate() {
             let e = cylinder_residual(q, m);
             if e.is_finite() {
-                ss += e * e;
-                n += 1;
+                ss += weight(j) * e * e;
+                n += weight(j);
             }
         }
-        if n == 0 {
-            f64::NAN
-        } else {
-            (ss / n as f64).sqrt()
-        }
+        if n == 0. { f64::NAN } else { (ss / n).sqrt() }
     };
     let mut cost = rms_of(&model);
     if !cost.is_finite() {
@@ -629,7 +704,7 @@ pub fn refine_cylinder(
         let mut jtj = vec![0.0f64; k * k];
         let mut jte = [0.0f64; 5];
         let mut m = 0usize;
-        for &q in &pts {
+        for (j, &q) in pts.iter().enumerate() {
             // Relative to the model's axis point (not the centroid): the
             // derivatives must see the same frame the cost does.
             let dq = sub(q, model.point);
@@ -651,9 +726,9 @@ pub fn refine_cylinder(
             let sv = w[0] / rho * v[0] + w[1] / rho * v[1] + w[2] / rho * v[2];
             let row = [-su, -sv, -t * su, -t * sv, -1.0];
             for r in 0..k {
-                jte[r] += row[r] * e;
+                jte[r] += weight(j) * row[r] * e;
                 for c in 0..k {
-                    jtj[r * k + c] += row[r] * row[c];
+                    jtj[r * k + c] += weight(j) * row[r] * row[c];
                 }
             }
             m += 1;
@@ -1985,21 +2060,34 @@ pub fn precision_cylinder(
     region: &[u32],
     opts: &MeasureOptions,
 ) -> Result<PrecisionCylinder, FitError> {
-    let free = MeasureOptions { held_radius_mm: None, ..*opts };
+    let free = MeasureOptions {
+        held_radius_mm: None,
+        ..*opts
+    };
     let mut support = measure_cylinder_on_indices(points, normals, region, &free)?;
     let mut robust = false;
     if free.sigma_factor == 0.0 && !support.window_applied {
         // Only propose clipping for a sparse, well-separated tail. Ordinary
         // scatter and continuous form changes must not trigger a new fit.
-        let errors: Vec<_> = support.used.iter().map(|&i| {
-            cylinder_residual(points[i as usize], &support.cylinder).abs()
-        }).collect();
+        let errors: Vec<_> = support
+            .used
+            .iter()
+            .map(|&i| cylinder_residual(points[i as usize], &support.cylinder).abs())
+            .collect();
         let cutoff = (6.0 * 1.4826 * median_of(errors.clone())).max(1e-10);
         let spikes = errors.iter().filter(|&&e| e > cutoff).count();
         if spikes > 0 && spikes * 20 <= errors.len() {
-            let clipped = measure_cylinder_on_indices(points, normals, region,
-                &MeasureOptions { sigma_factor: 3.0, ..free })?;
-            if clipped.refine_converged && !clipped.uncertainty.poorly_determined
+            let clipped = measure_cylinder_on_indices(
+                points,
+                normals,
+                region,
+                &MeasureOptions {
+                    sigma_factor: 3.0,
+                    ..free
+                },
+            )?;
+            if clipped.refine_converged
+                && !clipped.uncertainty.poorly_determined
                 && clipped.excluded.len() == spikes
                 && clipped.excluded.iter().all(|&i| {
                     cylinder_residual(points[i as usize], &support.cylinder).abs() > cutoff
@@ -2010,7 +2098,11 @@ pub fn precision_cylinder(
                 let wall: Vec<_> = region.iter().map(|&i| points[i as usize]).collect();
                 let link = 1.5 * estimate_spacing(&wall);
                 if link > 0.0 {
-                    let tail: Vec<_> = clipped.excluded.iter().map(|&i| points[i as usize]).collect();
+                    let tail: Vec<_> = clipped
+                        .excluded
+                        .iter()
+                        .map(|&i| points[i as usize])
+                        .collect();
                     let grid = UniformGrid::new(&tail, link);
                     let isolated = tail.iter().enumerate().all(|(i, &p)| {
                         let mut adjacent = false;
@@ -2030,25 +2122,52 @@ pub fn precision_cylinder(
     let mut axis_support = None;
     // Use the full wall only as a direction reference. Reject steps, flares
     // and incompatible ends before they can influence the window estimate.
-    if support.window_applied && support.refine_converged
-        && support.excluded.iter().all(|&i| {
-            cylinder_residual(points[i as usize], &cylinder).abs() <= 3.0 * rms_mm
-        })
-        && let Ok(wall) = measure_cylinder_on_indices(points, normals, region,
-            &MeasureOptions { window_inset_mm: None, sigma_factor: 0.0, ..free })
-        && wall.refine_converged && !wall.uncertainty.poorly_determined
+    if support.window_applied
+        && support.refine_converged
+        && support
+            .excluded
+            .iter()
+            .all(|&i| cylinder_residual(points[i as usize], &cylinder).abs() <= 3.0 * rms_mm)
+        && let Ok(wall) = measure_cylinder_on_indices(
+            points,
+            normals,
+            region,
+            &MeasureOptions {
+                window_inset_mm: None,
+                sigma_factor: 0.0,
+                ..free
+            },
+        )
+        && wall.refine_converged
+        && !wall.uncertainty.poorly_determined
         && wall.uncertainty.axis_deg < support.uncertainty.axis_deg
-        && dot(wall.cylinder.axis, cylinder.axis).abs().min(1.0).acos().to_degrees()
+        && dot(wall.cylinder.axis, cylinder.axis)
+            .abs()
+            .min(1.0)
+            .acos()
+            .to_degrees()
             <= 3.0 * support.uncertainty.axis_deg
         && let Ok((locked, info)) = refine_cylinder_axis_locked(
-            points, &support.used, wall.cylinder.axis, cylinder, 64, None)
+            points,
+            &support.used,
+            wall.cylinder.axis,
+            cylinder,
+            64,
+            None,
+        )
         && info.converged
     {
         cylinder = locked;
         rms_mm = info.rms_mm;
         axis_support = Some(wall.used);
     }
-    Ok(PrecisionCylinder { support, cylinder, axis_support, robust, rms_mm })
+    Ok(PrecisionCylinder {
+        support,
+        cylinder,
+        axis_support,
+        robust,
+        rms_mm,
+    })
 }
 
 /// Shared tail of both pipelines: clipped fit (+ held radius / window),
@@ -2262,7 +2381,10 @@ mod tests {
         for i in 200..210 {
             pts[i] = sub(pts[i], normals[i].map(|x| 0.2 * x));
         }
-        let opts = MeasureOptions { sigma_factor: 0., ..Default::default() };
+        let opts = MeasureOptions {
+            sigma_factor: 0.,
+            ..Default::default()
+        };
         let proposal = precision_cylinder(&pts, &normals, &all, &opts).unwrap();
         assert!(!proposal.robust);
         assert_eq!(proposal.support.used.len(), all.len());
@@ -2329,6 +2451,55 @@ mod tests {
     }
 
     #[test]
+    fn weighted_radius_tracks_stronger_wall() {
+        let init = Cylinder {
+            point: [0.; 3],
+            axis: [0., 0., 1.],
+            radius_mm: 5.05,
+        };
+        let mut p = vec![];
+        for r in [5., 5.1] {
+            for z in [-2., 2.] {
+                for i in 0..16 {
+                    let (s, c) = (i as f64 * std::f64::consts::TAU / 16.).sin_cos();
+                    p.push([r * c, r * s, z]);
+                }
+            }
+        }
+        let ids: Vec<u32> = (0..64).collect();
+        let fit = |w: &[f64]| {
+            refine_cylinder_weighted(&p, &ids, init, 50, w)
+                .unwrap()
+                .0
+                .radius_mm
+        };
+        let mut weights = vec![1.; 64];
+        weights[..32].fill(20.);
+        assert!(fit(&weights) < 5.01);
+        weights.reverse();
+        assert!(fit(&weights) > 5.09);
+    }
+
+    #[test]
+    fn weighted_plane_uses_original_points() {
+        let p = [
+            [0., 0., 0.],
+            [1., 0., 0.],
+            [0., 1., 0.],
+            [0., 0., 0.1],
+            [1., 0., 0.1],
+            [0., 1., 0.1],
+        ];
+        let i = [0, 1, 2, 3, 4, 5];
+        let run = |w: &[f64]| fit_plane_weighted(&p, &i, w);
+        assert!(run(&[10., 10., 10., 1., 1., 1.]).unwrap().0.point[2] < 0.01);
+        assert!(run(&[1., 1., 1., 10., 10., 10.]).unwrap().0.point[2] > 0.09);
+        assert!(run(&[0.; 6]).is_err());
+        assert!(run(&[1.; 5]).is_err());
+        assert!(fit_plane_weighted(&p, &[0, 0, 1], &[1.; 6]).is_err());
+    }
+
+    #[test]
     fn circle_and_cylinder_seeded_on_axis() {
         // Quarter arc, radius 8, off-axis data.
         let mut rng = Rng(0x5EED_0001);
@@ -2390,7 +2561,11 @@ mod tests {
         assert!(free_info.rms_mm < 0.05, "free rms {}", free_info.rms_mm);
         // The free fit must actually tilt away from z — otherwise the
         // comparison below would be vacuous.
-        assert!(free.axis[1] < -0.05, "free axis did not tilt: {:?}", free.axis);
+        assert!(
+            free.axis[1] < -0.05,
+            "free axis did not tilt: {:?}",
+            free.axis
+        );
         let (locked, lock_info) =
             refine_cylinder_axis_locked(&pts, &idx, [0.0, 0.0, 1.0], seed, 80, None).unwrap();
         assert_eq!(locked.axis, [0.0, 0.0, 1.0]);
@@ -2493,15 +2668,28 @@ mod tests {
         let err =
             refine_cylinder_axis_locked(&pts, &idx, [0.0, 0.0, 1.0], init, 40, None).unwrap_err();
         assert!(
-            matches!(err, FitError::Underdetermined { free_dof: 3, used_points: 10, .. }),
+            matches!(
+                err,
+                FitError::Underdetermined {
+                    free_dof: 3,
+                    used_points: 10,
+                    ..
+                }
+            ),
             "{err:?}"
         );
         // Dasselbe bei gehaltenem Ø: nur noch 2 Restfreiheitsgrade.
-        let err =
-            refine_cylinder_axis_locked(&pts, &idx, [0.0, 0.0, 1.0], init, 40, Some(6.0))
-                .unwrap_err();
+        let err = refine_cylinder_axis_locked(&pts, &idx, [0.0, 0.0, 1.0], init, 40, Some(6.0))
+            .unwrap_err();
         assert!(
-            matches!(err, FitError::Underdetermined { free_dof: 2, used_points: 10, .. }),
+            matches!(
+                err,
+                FitError::Underdetermined {
+                    free_dof: 2,
+                    used_points: 10,
+                    ..
+                }
+            ),
             "{err:?}"
         );
     }

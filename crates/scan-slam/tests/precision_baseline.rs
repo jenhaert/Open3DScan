@@ -260,7 +260,9 @@ fn observed_points(clean: &[ScanSample], cfg: &ScanConfig, pass: usize) -> Obser
         nrms.push(n);
         sigmas.push(cfg.sigma_mm as f32);
     }
-    (pts, nrms, Some(sigmas))
+    // A noiseless analytic fixture is a uniform control, not an inverse-variance
+    // measurement with infinite precision. Keep its exact geometry and thresholds.
+    (pts, nrms, (cfg.sigma_mm != 0.0).then_some(sigmas))
 }
 
 #[derive(Debug, Clone, Copy)]

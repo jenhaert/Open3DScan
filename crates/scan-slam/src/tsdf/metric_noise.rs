@@ -59,6 +59,10 @@ impl TsdfVolume {
     }
     #[inline]
     pub(super) fn supported(&self, k: [i32; 3], v: Voxel, w: f32, n: u16) -> bool {
+        // Explicit marker patches are renderable, not measured frame support.
+        if v.synthetic {
+            return v.weight >= w && v.weight.ceil() >= f32::from(n);
+        }
         if v.weight >= w && v.obs_frames >= n {
             return true;
         }
@@ -74,7 +78,9 @@ impl TsdfVolume {
             v.last_seen.into(),
             |key| {
                 let x = self.get_voxel(key)?;
-                (!x.synthetic && x.weight > 0.).then_some((
+                // A weak single hit may be rescued, but cannot itself stand in
+                // for a full-strength independent neighbor on another axis.
+                (!x.synthetic && x.weight > 0. && x.weight >= w / f32::from(n)).then_some((
                     x.sdf as f64 * scale,
                     x.last_seen.into(),
                     x.obs_frames.into(),

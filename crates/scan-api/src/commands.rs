@@ -167,6 +167,17 @@ pub enum EditCmd {
     },
 }
 
+/// Explicit offline processing only. Never infer a method from file contents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReplayMethod {
+    #[default]
+    Ray,
+    Surface,
+    Huber,
+    Restore(SceneNodeId),
+    Legacy,
+}
+
 /// Surface reconstruction, mesh repair, decimation, and UV texture mapping commands.
 #[derive(Debug, Clone)]
 pub enum MeshCmd {
@@ -184,6 +195,7 @@ pub enum MeshCmd {
         mode: ResolutionMode,
     },
     ReconstructMeasured {
+        method: ReplayMethod,
         raw: PathBuf,
         derived: PathBuf,
         mode: ResolutionMode,

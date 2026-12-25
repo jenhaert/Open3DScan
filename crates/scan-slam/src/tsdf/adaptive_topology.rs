@@ -189,6 +189,10 @@ impl AdaptiveTopology {
     /// March a single conforming complex over metric signed distances. A missing
     /// sample invalidates its tetrahedron; no gap filling or fabricated caps.
     pub fn extract(&self, signed_mm: impl Fn(AdaptiveKey) -> Option<f64>) -> super::TsdfMesh {
+        self.march(signed_mm).finish()
+    }
+
+    fn march(&self, signed_mm: impl Fn(AdaptiveKey) -> Option<f64>) -> MeshBuilder {
         let values: BTreeMap<_, _> = self
             .sample_keys()
             .filter_map(|k| signed_mm(k).filter(|v| v.is_finite()).map(|v| (k, v)))
@@ -199,7 +203,7 @@ impl AdaptiveTopology {
                 builder.polygonize(self.coarse_mm, t, [a, b, c, d]);
             }
         }
-        builder.finish()
+        builder
     }
 
     /// A preview point lies on an actual triangle of each intersected leaf.
@@ -255,6 +259,28 @@ impl AdaptiveTopology {
         signed_mm: impl Fn(AdaptiveKey) -> Option<f64>,
     ) -> super::TsdfMesh {
         let mut builder = MeshBuilder::default();
+        Self::stream(&mut builder, roots, coarse_mm, signed_mm);
+        builder.finish()
+    }
+
+    pub(super) fn extract_supported(
+        roots: &[(AdaptiveKey, bool)],
+        coarse_mm: f64,
+        signed_mm: impl Fn(AdaptiveKey) -> Option<f64>,
+        evidence: impl Fn(AdaptiveKey) -> (f32, u32, f32),
+    ) -> super::TsdfMesh {
+        let mut builder = MeshBuilder::default();
+        Self::stream(&mut builder, roots, coarse_mm, signed_mm);
+        builder.attach(coarse_mm, evidence);
+        builder.finish()
+    }
+
+    fn stream(
+        builder: &mut MeshBuilder,
+        roots: &[(AdaptiveKey, bool)],
+        coarse_mm: f64,
+        signed_mm: impl Fn(AdaptiveKey) -> Option<f64>,
+    ) {
         let is_refined = |k| roots.binary_search(&(k, true)).is_ok();
         for &(key, refined) in roots {
             // Quarter-grid offsets 0..=4. Cache misses as well as finite values.
@@ -276,7 +302,6 @@ impl AdaptiveTopology {
                 });
             }
         }
-        builder.finish()
     }
 }
 
@@ -288,6 +313,27 @@ struct MeshBuilder {
 }
 
 impl MeshBuilder {
+    // Both endpoints must support the crossing. Do not sum overlapping frame sets.
+    fn attach(&mut self, h: f64, evidence: impl Fn(AdaptiveKey) -> (f32, u32, f32)) {
+        let mesh = &mut self.mesh;
+        mesh.stats.resize(mesh.vertices.len(), Default::default());
+        mesh.quality.resize(mesh.vertices.len(), 0.);
+        for (&(a, b), &id) in &self.vertices {
+            let (w, n, r) = evidence(a);
+            let (v, m, s) = evidence(b);
+            let weight = w.min(v);
+            let obs_frames = n.min(m) as f32;
+            let spread = r.max(s);
+            mesh.stats[id as usize] = super::VertexStats {
+                weight,
+                obs_frames,
+                residual_ema: (spread / h as f32).min(1.),
+                view_diversity: 0.,
+            };
+            mesh.quality[id as usize] = super::geometric_quality(weight, obs_frames, spread);
+        }
+    }
+
     fn polygonize(&mut self, coarse_mm: f64, t: [AdaptiveKey; 4], data: [f64; 4]) {
         let count = data.iter().filter(|&&v| v < 0.0).count();
         if count == 0 || count == 4 {
@@ -523,7 +569,8 @@ impl AdaptiveTsdf {
         for o in data {
             let lo = o.position_mm.map(|v| ((v - radius) / h).floor() as i32);
             let hi = o.position_mm.map(|v| ((v + radius) / h).floor() as i32);
-            let variance = o.sigma_mm.powi(2) + s.variance_floor_mm2;
+            let variance =
+                o.sigma_mm.powi(2).max((0.001 * s.sigma_ref_mm).powi(2)) + s.variance_floor_mm2;
             for z in lo[2]..=hi[2] {
                 for y in lo[1]..=hi[1] {
                     for x in lo[0]..=hi[0] {
@@ -585,17 +632,45 @@ impl AdaptiveTsdf {
     }
 
     pub fn extract(&self, min_frames: u32) -> super::TsdfMesh {
-        self.topology.extract(|key| {
+        let mut builder = self.topology.march(|key| {
             self.sample(key)
                 .filter(|v| v.frames >= min_frames.max(1))
                 .map(|v| v.sdf_mm)
-        })
+        });
+        builder.attach(self.topology.coarse_mm, |key| {
+            let s = self.observations[&key];
+            (
+                s.weight as f32,
+                s.frames,
+                s.variance_mm2().unwrap_or_default().sqrt() as f32,
+            )
+        });
+        builder.finish()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adaptive_edges_transfer_weight_and_frames() {
+        let run = |weight| {
+            AdaptiveTopology::extract_supported(
+                &[([0; 3], false)],
+                0.5,
+                |k| Some(k[2] as f64 - 1.),
+                |_| (weight, 4, 0.),
+            )
+        };
+        let a = run(1.);
+        let b = run(10.);
+        assert!(!a.vertices.is_empty());
+        assert_eq!(a.vertices, b.vertices);
+        assert_eq!(a.stats.len(), a.vertices.len());
+        assert_eq!(a.stats[0].obs_frames, 4.);
+        assert!(a.quality[0] < b.quality[0]);
+    }
 
     #[test]
     fn live_matches_offline_across_transitions_and_sample_gaps() {

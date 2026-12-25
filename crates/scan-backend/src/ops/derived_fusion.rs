@@ -17,6 +17,8 @@
 //! adaptation. `fuse_spatial_from_derived` is the opt-in sparse two-level solver.
 //! Both require recorded uncertainty; neither changes the live capture defaults.
 
+pub mod laser;
+
 use scan_api::resolution::{AdaptiveRange, ResolutionMode, normalize_voxel_mm};
 use scan_io::derived::{DerivedReader, DerivedRecord, FrameDerived, RawReference, crc32_reader};
 use scan_slam::{FusionWeighting, TsdfVolume, WeightingMode};
@@ -431,6 +433,7 @@ mod t14_tests {
                 &mut state,
                 &mut events,
                 MeshCmd::ReconstructMeasured {
+                    method: scan_api::ReplayMethod::Legacy,
                     raw: raw.clone(),
                     derived: derived.clone(),
                     mode,
@@ -487,6 +490,7 @@ mod t14_tests {
             &mut state,
             &mut events,
             MeshCmd::ReconstructMeasured {
+                method: scan_api::ReplayMethod::Legacy,
                 raw,
                 derived,
                 mode: ResolutionMode::Fixed { voxel_mm: 0.5 },

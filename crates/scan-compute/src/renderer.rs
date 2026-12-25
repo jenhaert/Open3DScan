@@ -41,7 +41,7 @@ struct PointInstance {
     /// Linear/sRGB RGBA8 packed as `unorm8x4` (`unpack4x8unorm` in WGSL).
     color_rgba8: u32,
     /// Low 16 bits: signed deviation in `[-100, 100]` mm (`snorm16`).
-    /// High 16 bits: scan quality in `[0, 1]` (`unorm16`).
+    /// High 16 bits: 0..=65534 for scan quality, 65535 for unknown (see vs_point).
     dev_quality: u32,
 }
 
@@ -68,9 +68,11 @@ fn encode_oct_normal(n: [f32; 3]) -> u32 {
 }
 
 #[inline]
-fn pack_dev_quality(deviation_mm: f32, quality: f32) -> u32 {
+fn pack_dev_quality(deviation_mm: f32, quality: Option<f32>) -> u32 {
     let dev_snorm = ((deviation_mm / 100.0).clamp(-1.0, 1.0) * 32767.0).round() as i16 as u16;
-    let qual_unorm = (quality.clamp(0.0, 1.0) * 65535.0).round() as u16;
+    let qual_unorm = quality
+        .filter(|q| (0.0..=1.0).contains(q))
+        .map_or(u16::MAX, |q| (q * 65534.0).round() as u16);
     (dev_snorm as u32) | ((qual_unorm as u32) << 16)
 }
 
@@ -582,6 +584,7 @@ impl ViewportRenderer {
     fn pack_points(out: &mut Vec<PointInstance>, buf: &PointCloudBuffer, range: std::ops::Range<usize>) {
         out.clear();
         out.reserve(range.len());
+        let quality = buf.aligned_quality();
         for i in range {
             let pos = buf.positions[i];
             let normal = buf.normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]);
@@ -602,16 +605,11 @@ impl ViewportRenderer {
                 .as_ref()
                 .and_then(|d| d.get(i).copied())
                 .unwrap_or(0.0);
-            let quality = buf
-                .quality
-                .as_ref()
-                .and_then(|q| q.get(i).copied())
-                .unwrap_or(0.5);
             out.push(PointInstance {
                 position: pos,
                 normal_oct: encode_oct_normal(normal),
                 color_rgba8: u32::from_le_bytes(rgba),
-                dev_quality: pack_dev_quality(dev, quality),
+                dev_quality: pack_dev_quality(dev, quality.map(|q| q[i])),
             });
         }
     }
@@ -1130,6 +1128,29 @@ mod tests {
     }
 
     #[test]
+    fn quality_view_distinguishes_unknown_from_measured_endpoints() {
+        let mut buf = PointCloudBuffer {
+            positions: vec![[0.; 3]; 3],
+            ..Default::default()
+        };
+        let mut out = vec![];
+        let codes = |points: &[PointInstance]| {
+            points.iter().map(|p| p.dev_quality >> 16).collect::<Vec<_>>()
+        };
+        for quality in [None, Some(vec![0.5]), Some(vec![f32::NAN, -0.1, 1.1])] {
+            buf.quality = quality;
+            ViewportRenderer::pack_points(&mut out, &buf, 0..3);
+            assert_eq!(codes(&out), [65535; 3]);
+        }
+        buf.quality = Some(vec![0., 0.5, 1.]);
+        ViewportRenderer::pack_points(&mut out, &buf, 0..3);
+        assert_eq!(codes(&out), [0, 32767, 65534]);
+        buf.quality = Some(vec![0., f32::NAN, 1.]);
+        ViewportRenderer::pack_points(&mut out, &buf, 1..3);
+        assert_eq!(codes(&out), [65535, 65534]);
+    }
+
+    #[test]
     fn packed_point_instance_size_and_encoding() {
         assert_eq!(std::mem::size_of::<PointInstance>(), 24);
         let samples = [
@@ -1144,9 +1165,9 @@ mod tests {
             let dot = n[0] * d[0] + n[1] * d[1] + n[2] * d[2];
             assert!(dot > 0.9999, "oct normal round-trip dot={dot} for {n:?}");
         }
-        let packed = pack_dev_quality(-12.5, 0.75);
+        let packed = pack_dev_quality(-12.5, Some(0.75));
         let dev = ((packed & 0xffff) as i16 as f32 / 32767.0) * 100.0;
-        let qual = ((packed >> 16) & 0xffff) as f32 / 65535.0;
+        let qual = ((packed >> 16) & 0xffff) as f32 / 65534.0;
         assert!((dev + 12.5).abs() < 0.01);
         assert!((qual - 0.75).abs() < 0.001);
     }

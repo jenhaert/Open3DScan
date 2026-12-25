@@ -76,26 +76,59 @@ fn large_sparse_goal_mesh_archive_roundtrip() {
     let source = plane(&mut store, &mut state);
     // Sparse measurements allocate complete 8³ chunks. The old snapshot exceeded
     // 512 MiB even with a small, well-supported mesh and a short source name.
-    let samples: Vec<_> = (0..30_000).map(|i| [
-        (i%200*8+100) as f32, (i/200*8+100) as f32, 100., 0.8,
-    ]).collect();
-    store.volumes[&source].lock().unwrap().integrate_samples(&samples);
+    let samples: Vec<_> = (0..30_000)
+        .map(|i| {
+            [
+                (i % 200 * 8 + 100) as f32,
+                (i / 200 * 8 + 100) as f32,
+                100.,
+                0.8,
+            ]
+        })
+        .collect();
+    store.volumes[&source]
+        .lock()
+        .unwrap()
+        .integrate_samples(&samples);
     let count = store.volumes[&source].lock().unwrap().voxel_count();
     state.active_node = Some(source);
     goal(&mut store, &mut state, source).unwrap();
     let result = state.active_node.unwrap();
     let detail = store.iterations[&result][0].detail.as_ref().unwrap();
-    eprintln!("archive bytes={} vertices={}",detail.frozen_sources.len(),store.meshes[&result].positions.len());
-    assert!(detail.frozen_sources.len() < 512*1024*1024);
+    eprintln!(
+        "archive bytes={} vertices={}",
+        detail.frozen_sources.len(),
+        store.meshes[&result].positions.len()
+    );
+    assert!(detail.frozen_sources.len() < 512 * 1024 * 1024);
     let decoded = super::sources::decode_sources(&detail.frozen_sources).unwrap();
-    assert_eq!(decoded[0].volume.lock().unwrap().voxel_count(),count);
+    assert_eq!(decoded[0].volume.lock().unwrap().voxel_count(), count);
     drop(decoded);
-    store.delete_node(source,&mut state,&mut Vec::new());
-    let path=std::env::temp_dir().join(format!("large-goal-{}.raptor-proj",std::process::id()));
+    store.delete_node(source, &mut state, &mut Vec::new());
+    let path = std::env::temp_dir().join(format!("large-goal-{}.raptor-proj", std::process::id()));
     assert!(!path.exists());
-    handle_project_cmd(&mut store,&mut state,&mut vec![],ProjectCmd::SaveProject(path.clone())).unwrap();
-    handle_project_cmd(&mut store,&mut state,&mut vec![],ProjectCmd::OpenProject(path.clone())).unwrap();
-    assert!(store.iterations[&result][0].detail.as_ref().unwrap().validate().is_ok());
+    handle_project_cmd(
+        &mut store,
+        &mut state,
+        &mut vec![],
+        ProjectCmd::SaveProject(path.clone()),
+    )
+    .unwrap();
+    handle_project_cmd(
+        &mut store,
+        &mut state,
+        &mut vec![],
+        ProjectCmd::OpenProject(path.clone()),
+    )
+    .unwrap();
+    assert!(
+        store.iterations[&result][0]
+            .detail
+            .as_ref()
+            .unwrap()
+            .validate()
+            .is_ok()
+    );
     std::fs::remove_file(path).unwrap();
 }
 
@@ -113,7 +146,10 @@ fn lifecycle_creation_is_one_atomic_undo_and_frozen_redo() {
     let report = super::mesh::archive_codec::report(state.mesh_report.as_ref().unwrap()).encode();
     let summaries = state.archived_variants.clone();
     let mut events = Vec::new();
-    assert!(store.undo(&mut state, &mut events), "creation must be undoable");
+    assert!(
+        store.undo(&mut state, &mut events),
+        "creation must be undoable"
+    );
     assert!(!state.can_undo, "exactly one creation entry");
     assert!(!store.meshes.contains_key(&result));
     assert!(state.archived_variants.is_empty());
@@ -122,9 +158,18 @@ fn lifecycle_creation_is_one_atomic_undo_and_frozen_redo() {
     assert_eq!(state.shading_mode, shading);
     assert!(store.redo(&mut state, &mut events));
     assert!(Arc::ptr_eq(&mesh, &store.meshes[&result]));
-    assert!(Arc::ptr_eq(&archive.detail.as_ref().unwrap().frozen_sources,
-        &store.iterations[&result][0].detail.as_ref().unwrap().frozen_sources));
-    assert_eq!(report, super::mesh::archive_codec::report(state.mesh_report.as_ref().unwrap()).encode());
+    assert!(Arc::ptr_eq(
+        &archive.detail.as_ref().unwrap().frozen_sources,
+        &store.iterations[&result][0]
+            .detail
+            .as_ref()
+            .unwrap()
+            .frozen_sources
+    ));
+    assert_eq!(
+        report,
+        super::mesh::archive_codec::report(state.mesh_report.as_ref().unwrap()).encode()
+    );
     assert_eq!(state.archived_variants, summaries);
     assert_eq!(state.active_node, Some(result));
     assert!(store.undo(&mut state, &mut events));
@@ -144,13 +189,28 @@ fn lifecycle_deletion_preserves_unrelated_report_and_restores_owned_metadata() {
     state.active_node = Some(source);
     let mut events = Vec::new();
     store.delete_node(a, &mut state, &mut events);
-    assert_eq!(super::mesh::archive_codec::report(state.mesh_report.as_ref().expect("B report survives A deletion")).encode(), report);
+    assert_eq!(
+        super::mesh::archive_codec::report(
+            state
+                .mesh_report
+                .as_ref()
+                .expect("B report survives A deletion")
+        )
+        .encode(),
+        report
+    );
     assert_eq!(state.archived_variants.len(), 1);
     store.delete_node(b, &mut state, &mut events);
-    assert!(state.mesh_report.is_none(), "owner B deleted while source active");
+    assert!(
+        state.mesh_report.is_none(),
+        "owner B deleted while source active"
+    );
     assert!(state.archived_variants.is_empty());
     assert!(store.undo(&mut state, &mut events));
-    assert_eq!(super::mesh::archive_codec::report(state.mesh_report.as_ref().unwrap()).encode(), report);
+    assert_eq!(
+        super::mesh::archive_codec::report(state.mesh_report.as_ref().unwrap()).encode(),
+        report
+    );
     assert_eq!(state.archived_variants.len(), 1);
     assert_eq!(state.active_node, Some(source));
     assert!(store.redo(&mut state, &mut events));
@@ -162,15 +222,34 @@ fn lifecycle_deletion_preserves_unrelated_report_and_restores_owned_metadata() {
 fn lifecycle_editable_analysis_does_not_replace_other_archived_report() {
     let (mut store, mut state, source, archived) = archive_fixture();
     let editable = store.alloc_id();
-    store.meshes.insert(editable, store.meshes[&archived].clone());
-    let mut node = state.scene.iter().find(|n| n.id == archived).unwrap().clone();
+    store
+        .meshes
+        .insert(editable, store.meshes[&archived].clone());
+    let mut node = state
+        .scene
+        .iter()
+        .find(|n| n.id == archived)
+        .unwrap()
+        .clone();
     node.id = editable;
     state.scene.push(node);
     let report = super::mesh::archive_codec::report(state.mesh_report.as_ref().unwrap()).encode();
-    handle_mesh_cmd(&mut store, &mut state, &mut Vec::new(), MeshCmd::AnalyzeDeviation {mesh: editable, reference: source}).unwrap();
+    handle_mesh_cmd(
+        &mut store,
+        &mut state,
+        &mut Vec::new(),
+        MeshCmd::AnalyzeDeviation {
+            mesh: editable,
+            reference: source,
+        },
+    )
+    .unwrap();
     assert_eq!(store.meshes[&editable].revision, 2);
     assert!(store.meshes[&editable].deviation_mm.is_some());
-    assert_eq!(super::mesh::archive_codec::report(state.mesh_report.as_ref().unwrap()).encode(), report);
+    assert_eq!(
+        super::mesh::archive_codec::report(state.mesh_report.as_ref().unwrap()).encode(),
+        report
+    );
 }
 
 #[test]
@@ -180,11 +259,19 @@ fn lifecycle_goal_exhaustion_is_atomic_in_retained_and_legacy_paths() {
             let mut store = SceneStore::new();
             let mut state = AppStateSnapshot::default();
             let source = plane(&mut store, &mut state);
-            if !retained { store.volumes.clear(); }
-            if exhaust_node { store.next_id = u64::MAX; } else { store.iteration_seq = u64::MAX; }
+            if !retained {
+                store.volumes.clear();
+            }
+            if exhaust_node {
+                store.next_id = u64::MAX;
+            } else {
+                store.iteration_seq = u64::MAX;
+            }
             let before = format!("{:?}", state);
             let counters = (store.next_id, store.iteration_seq);
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| goal(&mut store, &mut state, source)));
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                goal(&mut store, &mut state, source)
+            }));
             assert!(outcome.is_ok(), "exhaustion must not panic");
             assert!(outcome.unwrap().is_err());
             assert_eq!(format!("{:?}", state), before);
@@ -201,16 +288,42 @@ fn lifecycle_open_rejects_impossible_next_node_before_swap() {
     let before = format!("{:?}", state);
     let counters = (store.next_id, store.iteration_seq);
     let node = scan_io::project::ProjectNode {
-        id: u64::MAX, name: "exhausted".into(), kind: scan_io::project::ProjectNodeKind::PointCloud,
-        visible: true, locked: false, transform: identity_mat4(), positions: Vec::new(), normals: Vec::new(),
-        colors: Vec::new(), indices: Vec::new(), quads: Vec::new(), uvs: Vec::new(), point_spacing_mm: 1.0,
-        markers: Vec::new(), deviation_mm: None, cross_section: Vec::new(), reconstruction: Vec::new(), quality: None, iterations: Vec::new(),
+        id: u64::MAX,
+        name: "exhausted".into(),
+        kind: scan_io::project::ProjectNodeKind::PointCloud,
+        visible: true,
+        locked: false,
+        transform: identity_mat4(),
+        positions: Vec::new(),
+        normals: Vec::new(),
+        colors: Vec::new(),
+        indices: Vec::new(),
+        quads: Vec::new(),
+        uvs: Vec::new(),
+        point_spacing_mm: 1.0,
+        markers: Vec::new(),
+        deviation_mm: None,
+        cross_section: Vec::new(),
+        reconstruction: Vec::new(),
+        quality: None,
+        iterations: Vec::new(),
     };
-    let project = scan_io::project::RaptorProject { active_node_id: None, nodes: vec![node] };
-    let path = std::env::temp_dir().join(format!("lifecycle-max-{}.raptor-proj", std::process::id()));
+    let project = scan_io::project::RaptorProject {
+        active_node_id: None,
+        nodes: vec![node],
+    };
+    let path =
+        std::env::temp_dir().join(format!("lifecycle-max-{}.raptor-proj", std::process::id()));
     project.save(std::fs::File::create(&path).unwrap()).unwrap();
     let mut events = Vec::new();
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle_project_cmd(&mut store, &mut state, &mut events, ProjectCmd::OpenProject(path.clone()))));
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        handle_project_cmd(
+            &mut store,
+            &mut state,
+            &mut events,
+            ProjectCmd::OpenProject(path.clone()),
+        )
+    }));
     let _ = std::fs::remove_file(path);
     assert!(outcome.is_ok(), "Open must not panic");
     assert!(outcome.unwrap().is_err());
@@ -226,18 +339,49 @@ fn lifecycle_source_delete_save_open_rebuilds_actual_reports_and_new_clears() {
     let report = super::mesh::archive_codec::report(state.mesh_report.as_ref().unwrap()).encode();
     store.delete_node(source, &mut state, &mut Vec::new());
     assert!(state.mesh_report.is_some());
-    let path = std::env::temp_dir().join(format!("lifecycle-load-{}.raptor-proj", std::process::id()));
-    handle_project_cmd(&mut store, &mut state, &mut Vec::new(), ProjectCmd::SaveProject(path.clone())).unwrap();
-    handle_project_cmd(&mut store, &mut state, &mut Vec::new(), ProjectCmd::NewProject).unwrap();
-    assert!(state.archived_variants.is_empty(), "New must clear summaries");
+    let path =
+        std::env::temp_dir().join(format!("lifecycle-load-{}.raptor-proj", std::process::id()));
+    handle_project_cmd(
+        &mut store,
+        &mut state,
+        &mut Vec::new(),
+        ProjectCmd::SaveProject(path.clone()),
+    )
+    .unwrap();
+    handle_project_cmd(
+        &mut store,
+        &mut state,
+        &mut Vec::new(),
+        ProjectCmd::NewProject,
+    )
+    .unwrap();
+    assert!(
+        state.archived_variants.is_empty(),
+        "New must clear summaries"
+    );
     assert!(state.mesh_report.is_none());
     assert!(state.mesh_report_node.is_none());
-    handle_project_cmd(&mut store, &mut state, &mut Vec::new(), ProjectCmd::OpenProject(path.clone())).unwrap();
+    handle_project_cmd(
+        &mut store,
+        &mut state,
+        &mut Vec::new(),
+        ProjectCmd::OpenProject(path.clone()),
+    )
+    .unwrap();
     let _ = std::fs::remove_file(path);
     assert_eq!(state.archived_variants, summaries);
     assert_eq!(state.mesh_report_node, Some(result));
-    assert_eq!(super::mesh::archive_codec::report(state.mesh_report.as_ref().expect("restore actual report")).encode(), report);
-    assert_eq!(store.iterations[&result][0].calibration_ref, "unknown (not bound to retained TSDF)");
+    assert_eq!(
+        super::mesh::archive_codec::report(
+            state.mesh_report.as_ref().expect("restore actual report")
+        )
+        .encode(),
+        report
+    );
+    assert_eq!(
+        store.iterations[&result][0].calibration_ref,
+        "unknown (not bound to retained TSDF)"
+    );
 }
 
 #[test]
@@ -246,7 +390,10 @@ fn lifecycle_selected_detail_contains_exact_small_settings_and_unknown_provenanc
     let record = store.iterations[&result][0].clone();
     let detail = record.detail.as_ref().unwrap();
     let parameters = scan_io::variant_codec::Parameters::decode(&detail.parameters).unwrap();
-    let selected = state.selected_archive_detail.as_ref().expect("creation publishes selected detail");
+    let selected = state
+        .selected_archive_detail
+        .as_ref()
+        .expect("creation publishes selected detail");
     assert_eq!(selected.input_sha256, detail.input_sha256);
     assert_eq!(selected.parameter_sha256, detail.parameter_sha256);
     assert_eq!(selected.result_sha256, detail.result_sha256);
@@ -255,49 +402,140 @@ fn lifecycle_selected_detail_contains_exact_small_settings_and_unknown_provenanc
     assert_eq!(selected.calibration_ref, record.calibration_ref);
     assert_eq!(selected.source_raw, None);
     assert_eq!(selected.algorithm_version, detail.algorithm_version);
-    assert_eq!(selected.settings.safety_budget_mm, parameters.safety_budget_mm);
-    assert_eq!(selected.settings.goals, state.mesh_report.as_ref().unwrap().requested_goals);
-    assert_eq!(Some(selected.settings.requested), state.mesh_report.as_ref().unwrap().requested_recipe);
-    assert_eq!(Some(selected.settings.effective), state.mesh_report.as_ref().unwrap().effective_recipe);
-    let check_repair = |api: &scan_api::ArchivedRepairParams, dto: &scan_io::variant_codec::Repair| {
+    assert_eq!(
+        selected.settings.safety_budget_mm,
+        parameters.safety_budget_mm
+    );
+    assert_eq!(
+        selected.settings.goals,
+        state.mesh_report.as_ref().unwrap().requested_goals
+    );
+    assert_eq!(
+        Some(selected.settings.requested),
+        state.mesh_report.as_ref().unwrap().requested_recipe
+    );
+    assert_eq!(
+        Some(selected.settings.effective),
+        state.mesh_report.as_ref().unwrap().effective_recipe
+    );
+    let check_repair = |api: &scan_api::ArchivedRepairParams,
+                        dto: &scan_io::variant_codec::Repair| {
         macro_rules! fields { ($($f:ident),*) => { $(assert_eq!(api.$f, dto.$f, stringify!($f));)* }; }
-        fields!(smooth_iterations_flat, smooth_iterations_round, smooth_lambda, round_strength,
-            artifact_extra_iterations, edge_angle_deg, flat_tolerance_deg, cluster_tolerance_deg,
-            artifact_residual, artifact_view_diversity, spike_sigma, spike_abs_mm, spike_max_pull_mm,
-            sharpen_iterations, sharpen_max_snap_mm, sharpen_snap_range_mm);
+        fields!(
+            smooth_iterations_flat,
+            smooth_iterations_round,
+            smooth_lambda,
+            round_strength,
+            artifact_extra_iterations,
+            edge_angle_deg,
+            flat_tolerance_deg,
+            cluster_tolerance_deg,
+            artifact_residual,
+            artifact_view_diversity,
+            spike_sigma,
+            spike_abs_mm,
+            spike_max_pull_mm,
+            sharpen_iterations,
+            sharpen_max_snap_mm,
+            sharpen_snap_range_mm
+        );
     };
-    check_repair(&selected.settings.requested_repair, &parameters.requested_repair);
-    assert_eq!(selected.settings.applied_repair.is_some(), parameters.applied_repair.is_some());
-    if let (Some(api), Some(dto)) = (&selected.settings.applied_repair, &parameters.applied_repair) { check_repair(api, dto); }
-    for (api, dto) in selected.settings.repair_attempts.iter().zip(&parameters.repair_attempts) { check_repair(api, dto); }
-    assert_eq!(selected.settings.requested_repair.artifact_extra_iterations, parameters.requested_repair.artifact_extra_iterations);
-    assert_eq!(selected.settings.repair_attempts.len(), parameters.repair_attempts.len());
-    assert_eq!(selected.settings.deviation_policy, scan_api::ArchivedDeviationPolicy::ApproximateMissingCornerFillCropIgnored);
+    check_repair(
+        &selected.settings.requested_repair,
+        &parameters.requested_repair,
+    );
+    assert_eq!(
+        selected.settings.applied_repair.is_some(),
+        parameters.applied_repair.is_some()
+    );
+    if let (Some(api), Some(dto)) = (
+        &selected.settings.applied_repair,
+        &parameters.applied_repair,
+    ) {
+        check_repair(api, dto);
+    }
+    for (api, dto) in selected
+        .settings
+        .repair_attempts
+        .iter()
+        .zip(&parameters.repair_attempts)
+    {
+        check_repair(api, dto);
+    }
+    assert_eq!(
+        selected.settings.requested_repair.artifact_extra_iterations,
+        parameters.requested_repair.artifact_extra_iterations
+    );
+    assert_eq!(
+        selected.settings.repair_attempts.len(),
+        parameters.repair_attempts.len()
+    );
+    assert_eq!(
+        selected.settings.deviation_policy,
+        scan_api::ArchivedDeviationPolicy::ApproximateMissingCornerFillCropIgnored
+    );
     let exact = selected.clone();
     assert!(store.undo(&mut state, &mut Vec::new()));
     assert!(state.selected_archive_detail.is_none());
     assert!(store.redo(&mut state, &mut Vec::new()));
     assert_eq!(state.selected_archive_detail.as_ref(), Some(&exact));
     let selection = state.selected_archived_variant.unwrap();
-    store.select_archived_variant(&mut state, selection).unwrap();
+    store
+        .select_archived_variant(&mut state, selection)
+        .unwrap();
     assert_eq!(state.selected_archive_detail.as_ref(), Some(&exact));
 }
 
 #[test]
 fn lifecycle_archived_transform_rejected_by_shared_persistence_check() {
     let (mut store, mut state, _, result) = archive_fixture();
-    let path = std::env::temp_dir().join(format!("lifecycle-transform-{}.raptor-proj", std::process::id()));
-    handle_project_cmd(&mut store, &mut state, &mut Vec::new(), ProjectCmd::SaveProject(path.clone())).unwrap();
+    let path = std::env::temp_dir().join(format!(
+        "lifecycle-transform-{}.raptor-proj",
+        std::process::id()
+    ));
+    handle_project_cmd(
+        &mut store,
+        &mut state,
+        &mut Vec::new(),
+        ProjectCmd::SaveProject(path.clone()),
+    )
+    .unwrap();
     let original = std::fs::read(&path).unwrap();
-    state.scene.iter_mut().find(|n| n.id == result).unwrap().transform[3][0] = 5.0;
-    assert!(handle_project_cmd(&mut store, &mut state, &mut Vec::new(), ProjectCmd::SaveProject(path.clone())).is_err());
+    state
+        .scene
+        .iter_mut()
+        .find(|n| n.id == result)
+        .unwrap()
+        .transform[3][0] = 5.0;
+    assert!(
+        handle_project_cmd(
+            &mut store,
+            &mut state,
+            &mut Vec::new(),
+            ProjectCmd::SaveProject(path.clone())
+        )
+        .is_err()
+    );
     assert_eq!(std::fs::read(&path).unwrap(), original);
     let mut project = scan_io::project::RaptorProject::load(original.as_slice()).unwrap();
-    project.nodes.iter_mut().find(|n| n.id == result.0).unwrap().transform[3][0] = 5.0;
+    project
+        .nodes
+        .iter_mut()
+        .find(|n| n.id == result.0)
+        .unwrap()
+        .transform[3][0] = 5.0;
     project.save(std::fs::File::create(&path).unwrap()).unwrap();
     let before = format!("{:?}", state);
     let mut events = Vec::new();
-    assert!(handle_project_cmd(&mut store, &mut state, &mut events, ProjectCmd::OpenProject(path.clone())).is_err());
+    assert!(
+        handle_project_cmd(
+            &mut store,
+            &mut state,
+            &mut events,
+            ProjectCmd::OpenProject(path.clone())
+        )
+        .is_err()
+    );
     assert_eq!(format!("{:?}", state), before);
     assert!(events.is_empty());
     let _ = std::fs::remove_file(path);
@@ -310,39 +548,116 @@ fn lifecycle_branch_source_edits_and_surviving_results_keep_original_bytes() {
     let a_mesh = store.meshes[&a].clone();
     let a_archive = store.iterations[&a][0].clone();
     let mut volume_before = Vec::new();
-    store.volumes[&source].lock().unwrap().write_snapshot(&mut volume_before).unwrap();
+    store.volumes[&source]
+        .lock()
+        .unwrap()
+        .write_snapshot(&mut volume_before)
+        .unwrap();
     let mut events = Vec::new();
-    handle_edit_cmd(&mut store, &mut state, &mut events, EditCmd::AlignToCoordSystem {
-        target: source, action: scan_api::CoordAlignAction::Transform {rot_deg: [0.0; 3], translate_mm: [20.0, 0.0, 0.0]},
-    }).unwrap();
-    handle_edit_cmd(&mut store, &mut state, &mut events, EditCmd::RemoveFloorPlane {
-        target: source, plane_normal: [1.0, 0.0, 0.0], plane_d: -20.0, distance_mm: 0.1, remove_below: true,
-    }).unwrap();
+    handle_edit_cmd(
+        &mut store,
+        &mut state,
+        &mut events,
+        EditCmd::AlignToCoordSystem {
+            target: source,
+            action: scan_api::CoordAlignAction::Transform {
+                rot_deg: [0.0; 3],
+                translate_mm: [20.0, 0.0, 0.0],
+            },
+        },
+    )
+    .unwrap();
+    handle_edit_cmd(
+        &mut store,
+        &mut state,
+        &mut events,
+        EditCmd::RemoveFloorPlane {
+            target: source,
+            plane_normal: [1.0, 0.0, 0.0],
+            plane_d: -20.0,
+            distance_mm: 0.1,
+            remove_below: true,
+        },
+    )
+    .unwrap();
     goal(&mut store, &mut state, source).unwrap();
     let b = state.active_node.unwrap();
     assert!(Arc::ptr_eq(&a_mesh, &store.meshes[&a]));
-    assert_eq!(store.iterations[&a][0].detail.as_ref().unwrap(), a_archive.detail.as_ref().unwrap());
-    assert_ne!(store.iterations[&b][0].detail.as_ref().unwrap().input_sha256, a_archive.detail.as_ref().unwrap().input_sha256);
-    assert_eq!(&*a_archive.detail.as_ref().unwrap().frozen_sources, original.as_slice());
+    assert_eq!(
+        store.iterations[&a][0].detail.as_ref().unwrap(),
+        a_archive.detail.as_ref().unwrap()
+    );
+    assert_ne!(
+        store.iterations[&b][0]
+            .detail
+            .as_ref()
+            .unwrap()
+            .input_sha256,
+        a_archive.detail.as_ref().unwrap().input_sha256
+    );
+    assert_eq!(
+        &*a_archive.detail.as_ref().unwrap().frozen_sources,
+        original.as_slice()
+    );
     let mut volume_after = Vec::new();
-    store.volumes[&source].lock().unwrap().write_snapshot(&mut volume_after).unwrap();
+    store.volumes[&source]
+        .lock()
+        .unwrap()
+        .write_snapshot(&mut volume_after)
+        .unwrap();
     assert_eq!(volume_before, volume_after);
     store.delete_node(source, &mut state, &mut events);
     assert_eq!(state.mesh_report_node, Some(b));
-    let path = std::env::temp_dir().join(format!("lifecycle-branches-{}.raptor-proj", std::process::id()));
-    handle_project_cmd(&mut store, &mut state, &mut events, ProjectCmd::SaveProject(path.clone())).unwrap();
-    handle_project_cmd(&mut store, &mut state, &mut events, ProjectCmd::OpenProject(path.clone())).unwrap();
+    let path = std::env::temp_dir().join(format!(
+        "lifecycle-branches-{}.raptor-proj",
+        std::process::id()
+    ));
+    handle_project_cmd(
+        &mut store,
+        &mut state,
+        &mut events,
+        ProjectCmd::SaveProject(path.clone()),
+    )
+    .unwrap();
+    handle_project_cmd(
+        &mut store,
+        &mut state,
+        &mut events,
+        ProjectCmd::OpenProject(path.clone()),
+    )
+    .unwrap();
     assert_eq!(state.archived_variants.len(), 2);
     for result in [a, b] {
         let iteration_id = store.iterations[&result][0].id;
-        let expected = store.iterations[&result][0].detail.as_ref().unwrap().report.clone();
-        let selection = scan_api::ArchivedVariantSelection {project_epoch: state.project_epoch, result_node: result, iteration_id};
-        store.select_archived_variant(&mut state, selection).unwrap();
-        assert_eq!(super::mesh::archive_codec::report(state.mesh_report.as_ref().unwrap()).encode(), expected);
-        assert_eq!(state.selected_archive_detail.as_ref().unwrap().result_node, result);
+        let expected = store.iterations[&result][0]
+            .detail
+            .as_ref()
+            .unwrap()
+            .report
+            .clone();
+        let selection = scan_api::ArchivedVariantSelection {
+            project_epoch: state.project_epoch,
+            result_node: result,
+            iteration_id,
+        };
+        store
+            .select_archived_variant(&mut state, selection)
+            .unwrap();
+        assert_eq!(
+            super::mesh::archive_codec::report(state.mesh_report.as_ref().unwrap()).encode(),
+            expected
+        );
+        assert_eq!(
+            state.selected_archive_detail.as_ref().unwrap().result_node,
+            result
+        );
     }
     let before = format!("{:?}", state);
-    let invalid = scan_api::ArchivedVariantSelection {project_epoch: state.project_epoch, result_node: a, iteration_id: store.iterations[&b][0].id};
+    let invalid = scan_api::ArchivedVariantSelection {
+        project_epoch: state.project_epoch,
+        result_node: a,
+        iteration_id: store.iterations[&b][0].id,
+    };
     assert!(store.select_archived_variant(&mut state, invalid).is_err());
     assert_eq!(format!("{:?}", state), before);
     let _ = std::fs::remove_file(path);
@@ -354,12 +669,29 @@ fn lifecycle_loaded_unsorted_iteration_history_uses_all_record_high_water() {
     let mut legacy = store.iterations[&result][0].clone();
     legacy.detail = None;
     legacy.id = 900;
-    let mut lower = legacy.clone(); lower.id = 10;
+    let mut lower = legacy.clone();
+    lower.id = 10;
     store.iterations.insert(source, vec![legacy, lower]);
-    let path = std::env::temp_dir().join(format!("lifecycle-unsorted-{}.raptor-proj", std::process::id()));
-    handle_project_cmd(&mut store, &mut state, &mut Vec::new(), ProjectCmd::SaveProject(path.clone())).unwrap();
-    let mut fresh = SceneStore::new(); let mut opened = AppStateSnapshot::default();
-    handle_project_cmd(&mut fresh, &mut opened, &mut Vec::new(), ProjectCmd::OpenProject(path.clone())).unwrap();
+    let path = std::env::temp_dir().join(format!(
+        "lifecycle-unsorted-{}.raptor-proj",
+        std::process::id()
+    ));
+    handle_project_cmd(
+        &mut store,
+        &mut state,
+        &mut Vec::new(),
+        ProjectCmd::SaveProject(path.clone()),
+    )
+    .unwrap();
+    let mut fresh = SceneStore::new();
+    let mut opened = AppStateSnapshot::default();
+    handle_project_cmd(
+        &mut fresh,
+        &mut opened,
+        &mut Vec::new(),
+        ProjectCmd::OpenProject(path.clone()),
+    )
+    .unwrap();
     goal(&mut fresh, &mut opened, source).unwrap();
     assert_eq!(fresh.iterations[&opened.active_node.unwrap()][0].id, 901);
     let _ = std::fs::remove_file(path);
@@ -369,42 +701,89 @@ fn lifecycle_loaded_unsorted_iteration_history_uses_all_record_high_water() {
 fn lifecycle_archived_mesh_routes_reject_before_mutation_editable_routes_work() {
     let (mut store, mut state, source, archived) = archive_fixture();
     let editable = store.alloc_id();
-    store.meshes.insert(editable, store.meshes[&archived].clone());
-    let mut node = state.scene.iter().find(|n| n.id == archived).unwrap().clone(); node.id = editable;
+    store
+        .meshes
+        .insert(editable, store.meshes[&archived].clone());
+    let mut node = state
+        .scene
+        .iter()
+        .find(|n| n.id == archived)
+        .unwrap()
+        .clone();
+    node.id = editable;
     state.scene.push(node);
     for index in 0..4 {
         let command = |target| match index {
-            0 => MeshCmd::FillHoles { target, params: scan_api::HoleFillParams::default() },
-            1 => MeshCmd::SmoothMesh { target, iterations: 1, lambda: 0.1 },
-            2 => MeshCmd::DecimateMesh { target, params: scan_api::DecimateParams::default() },
-            _ => MeshCmd::AnalyzeDeviation {mesh: target, reference: source},
+            0 => MeshCmd::FillHoles {
+                target,
+                params: scan_api::HoleFillParams::default(),
+            },
+            1 => MeshCmd::SmoothMesh {
+                target,
+                iterations: 1,
+                lambda: 0.1,
+            },
+            2 => MeshCmd::DecimateMesh {
+                target,
+                params: scan_api::DecimateParams::default(),
+            },
+            _ => MeshCmd::AnalyzeDeviation {
+                mesh: target,
+                reference: source,
+            },
         };
         let before = format!("{:?}", state);
-        let mesh = store.meshes[&archived].clone(); let mut events = Vec::new();
+        let mesh = store.meshes[&archived].clone();
+        let mut events = Vec::new();
         assert!(handle_mesh_cmd(&mut store, &mut state, &mut events, command(archived)).is_err());
         assert_eq!(format!("{:?}", state), before);
         assert!(Arc::ptr_eq(&mesh, &store.meshes[&archived]));
         assert!(events.is_empty());
         handle_mesh_cmd(&mut store, &mut state, &mut events, command(editable)).unwrap();
     }
-    let command = |target| EditCmd::AlignToCoordSystem {target, action: scan_api::CoordAlignAction::CenterOrigin};
-    let before = format!("{:?}", state); let mut events = Vec::new();
+    let command = |target| EditCmd::AlignToCoordSystem {
+        target,
+        action: scan_api::CoordAlignAction::CenterOrigin,
+    };
+    let before = format!("{:?}", state);
+    let mut events = Vec::new();
     assert!(handle_edit_cmd(&mut store, &mut state, &mut events, command(archived)).is_err());
-    assert_eq!(format!("{:?}", state), before); assert!(events.is_empty());
+    assert_eq!(format!("{:?}", state), before);
+    assert!(events.is_empty());
     handle_edit_cmd(&mut store, &mut state, &mut events, command(editable)).unwrap();
 }
 
 #[test]
 fn lifecycle_open_revision_exhaustion_leaves_counters_and_state_intact() {
     let (mut store, mut state, _, result) = archive_fixture();
-    let path = std::env::temp_dir().join(format!("lifecycle-revision-{}.raptor-proj", std::process::id()));
-    handle_project_cmd(&mut store, &mut state, &mut Vec::new(), ProjectCmd::SaveProject(path.clone())).unwrap();
+    let path = std::env::temp_dir().join(format!(
+        "lifecycle-revision-{}.raptor-proj",
+        std::process::id()
+    ));
+    handle_project_cmd(
+        &mut store,
+        &mut state,
+        &mut Vec::new(),
+        ProjectCmd::SaveProject(path.clone()),
+    )
+    .unwrap();
     Arc::make_mut(store.meshes.get_mut(&result).unwrap()).revision = u64::MAX;
-    let before = format!("{:?}", state); let counters = (store.next_id, store.iteration_seq);
+    let before = format!("{:?}", state);
+    let counters = (store.next_id, store.iteration_seq);
     let mut events = Vec::new();
-    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle_project_cmd(&mut store, &mut state, &mut events, ProjectCmd::OpenProject(path.clone()))));
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        handle_project_cmd(
+            &mut store,
+            &mut state,
+            &mut events,
+            ProjectCmd::OpenProject(path.clone()),
+        )
+    }));
     let _ = std::fs::remove_file(path);
-    assert!(outcome.is_ok(), "revision exhaustion is a load error, not a panic");
+    assert!(
+        outcome.is_ok(),
+        "revision exhaustion is a load error, not a panic"
+    );
     assert!(outcome.unwrap().is_err());
     assert_eq!(format!("{:?}", state), before);
     assert_eq!((store.next_id, store.iteration_seq), counters);
@@ -414,32 +793,83 @@ fn lifecycle_open_revision_exhaustion_leaves_counters_and_state_intact() {
 #[test]
 fn lifecycle_reselection_preserves_literal_stored_optional_provenance() {
     let (mut store, mut state, _, result) = archive_fixture();
-    let path = std::env::temp_dir().join(format!("lifecycle-provenance-{}.raptor-proj", std::process::id()));
-    handle_project_cmd(&mut store, &mut state, &mut Vec::new(), ProjectCmd::SaveProject(path.clone())).unwrap();
+    let path = std::env::temp_dir().join(format!(
+        "lifecycle-provenance-{}.raptor-proj",
+        std::process::id()
+    ));
+    handle_project_cmd(
+        &mut store,
+        &mut state,
+        &mut Vec::new(),
+        ProjectCmd::SaveProject(path.clone()),
+    )
+    .unwrap();
     // Synthetic explicit metadata fixture; not inferred from device or dependencies.
-    let mut project = scan_io::project::RaptorProject::load(std::fs::File::open(&path).unwrap()).unwrap();
-    let record = &mut project.nodes.iter_mut().find(|n| n.id == result.0).unwrap().iterations[0];
+    let mut project =
+        scan_io::project::RaptorProject::load(std::fs::File::open(&path).unwrap()).unwrap();
+    let record = &mut project
+        .nodes
+        .iter_mut()
+        .find(|n| n.id == result.0)
+        .unwrap()
+        .iterations[0];
     record.source_raw = Some("relative-known-binding.raptor-raw".into());
     record.calibration_ref = "literal synthetic calibration binding".into();
     record.detail.as_mut().unwrap().source_revision = Some(42);
     project.save(std::fs::File::create(&path).unwrap()).unwrap();
-    handle_project_cmd(&mut store, &mut state, &mut Vec::new(), ProjectCmd::OpenProject(path.clone())).unwrap();
+    handle_project_cmd(
+        &mut store,
+        &mut state,
+        &mut Vec::new(),
+        ProjectCmd::OpenProject(path.clone()),
+    )
+    .unwrap();
     let expected = state.selected_archive_detail.clone().unwrap();
-    assert_eq!(expected.source_raw.as_deref(), Some("relative-known-binding.raptor-raw"));
+    assert_eq!(
+        expected.source_raw.as_deref(),
+        Some("relative-known-binding.raptor-raw")
+    );
     assert_eq!(expected.source_revision, Some(42));
-    assert_eq!(expected.calibration_ref, "literal synthetic calibration binding");
+    assert_eq!(
+        expected.calibration_ref,
+        "literal synthetic calibration binding"
+    );
     let selection = state.selected_archived_variant.unwrap();
-    store.select_archived_variant(&mut state, selection).unwrap();
+    store
+        .select_archived_variant(&mut state, selection)
+        .unwrap();
     assert_eq!(state.selected_archive_detail.as_ref(), Some(&expected));
-    let relocated_dir = std::env::temp_dir().join(format!("lifecycle-provenance-saveas-{}", std::process::id()));
+    let relocated_dir = std::env::temp_dir().join(format!(
+        "lifecycle-provenance-saveas-{}",
+        std::process::id()
+    ));
     let first = relocated_dir.join("first.raptor-proj");
     let second = relocated_dir.join("second.raptor-proj");
     for destination in [&first, &second] {
-        handle_project_cmd(&mut store, &mut state, &mut Vec::new(), ProjectCmd::SaveProject(destination.clone())).unwrap();
-        let saved = scan_io::project::RaptorProject::load(std::fs::File::open(destination).unwrap()).unwrap();
-        let saved_record = &saved.nodes.iter().find(|n| n.id == result.0).unwrap().iterations[0];
-        assert_eq!(saved_record.source_raw.as_deref(), path.parent().unwrap().join("relative-known-binding.raptor-raw").to_str(),
-            "repeated SaveAs must resolve the literal binding against the loaded project, not the last SaveAs directory");
+        handle_project_cmd(
+            &mut store,
+            &mut state,
+            &mut Vec::new(),
+            ProjectCmd::SaveProject(destination.clone()),
+        )
+        .unwrap();
+        let saved =
+            scan_io::project::RaptorProject::load(std::fs::File::open(destination).unwrap())
+                .unwrap();
+        let saved_record = &saved
+            .nodes
+            .iter()
+            .find(|n| n.id == result.0)
+            .unwrap()
+            .iterations[0];
+        assert_eq!(
+            saved_record.source_raw.as_deref(),
+            path.parent()
+                .unwrap()
+                .join("relative-known-binding.raptor-raw")
+                .to_str(),
+            "repeated SaveAs must resolve the literal binding against the loaded project, not the last SaveAs directory"
+        );
     }
     let _ = std::fs::remove_dir_all(relocated_dir);
     let _ = std::fs::remove_file(path);
@@ -449,13 +879,24 @@ pub(crate) fn archive_fixture() -> (SceneStore, AppStateSnapshot, SceneNodeId, S
     archive_fixture_with_offset(0.0)
 }
 
-pub(crate) fn archive_fixture_with_offset(offset: f64) -> (SceneStore, AppStateSnapshot, SceneNodeId, SceneNodeId) {
+pub(crate) fn archive_fixture_with_offset(
+    offset: f64,
+) -> (SceneStore, AppStateSnapshot, SceneNodeId, SceneNodeId) {
     let mut store = SceneStore::new();
     let mut state = AppStateSnapshot::default();
     let source = plane(&mut store, &mut state);
     if offset != 0.0 {
-        apply_pose_to_node(&mut store, &mut state, &mut Vec::new(), source,
-            &Pose3 { t: [offset, 0.0, 0.0], ..Default::default() }).unwrap();
+        apply_pose_to_node(
+            &mut store,
+            &mut state,
+            &mut Vec::new(),
+            source,
+            &Pose3 {
+                t: [offset, 0.0, 0.0],
+                ..Default::default()
+            },
+        )
+        .unwrap();
     }
     goal(&mut store, &mut state, source).unwrap();
     let result = state.active_node.unwrap();
@@ -1091,26 +1532,84 @@ fn automatic_features_retained_source_and_undo() {
     let initial = sources::freeze_sources(&store.sources_for(source)).unwrap();
     let mut events = Vec::new();
     let project_epoch = state.project_epoch;
-    handle_mesh_cmd(&mut store, &mut state, &mut events, MeshCmd::DetectFeatures {source, project_epoch}).unwrap();
-    assert_eq!(state.feature_maps[0].regions.len(),1);
+    handle_mesh_cmd(
+        &mut store,
+        &mut state,
+        &mut events,
+        MeshCmd::DetectFeatures {
+            source,
+            project_epoch,
+        },
+    )
+    .unwrap();
+    assert_eq!(state.feature_maps[0].regions.len(), 1);
     let recipe = scan_api::FeatureRecipe::new(&state.feature_maps[0]);
-    handle_mesh_cmd(&mut store, &mut state, &mut events, MeshCmd::WithHoleLimit {
-        max_perimeter_mm: 6., command: Box::new(MeshCmd::FeatureMesh {recipe, project_epoch})
-    }).unwrap();
-    assert_eq!(state.mesh_report.as_ref().unwrap().requested_recipe.unwrap().hole_fill_max_perimeter_mm,6.);
-    assert_eq!(state.mesh_report.as_ref().unwrap().effective_recipe.unwrap().hole_fill_max_perimeter_mm,6.);
+    handle_mesh_cmd(
+        &mut store,
+        &mut state,
+        &mut events,
+        MeshCmd::WithHoleLimit {
+            max_perimeter_mm: 6.,
+            command: Box::new(MeshCmd::FeatureMesh {
+                recipe,
+                project_epoch,
+            }),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        state
+            .mesh_report
+            .as_ref()
+            .unwrap()
+            .requested_recipe
+            .unwrap()
+            .hole_fill_max_perimeter_mm,
+        6.
+    );
+    assert_eq!(
+        state
+            .mesh_report
+            .as_ref()
+            .unwrap()
+            .effective_recipe
+            .unwrap()
+            .hole_fill_max_perimeter_mm,
+        6.
+    );
     assert!(state.mesh_report.as_ref().unwrap().used_retained_volume);
-    assert_eq!(initial,sources::freeze_sources(&store.sources_for(source)).unwrap());
-    assert!(store.undo(&mut state,&mut events));
+    assert_eq!(
+        initial,
+        sources::freeze_sources(&store.sources_for(source)).unwrap()
+    );
+    assert!(store.undo(&mut state, &mut events));
     assert!(state.feature_meshes.is_empty());
-    assert!(store.redo(&mut state,&mut events));
-    assert_eq!(state.feature_meshes[0].recipe,recipe);
-    let path = std::env::temp_dir().join(format!("retained-feature-{}.raptor-proj", std::process::id()));
-    handle_project_cmd(&mut store,&mut state,&mut events,ProjectCmd::SaveProject(path.clone())).unwrap();
-    handle_project_cmd(&mut store,&mut state,&mut events,ProjectCmd::OpenProject(path.clone())).unwrap();
+    assert!(store.redo(&mut state, &mut events));
+    assert_eq!(state.feature_meshes[0].recipe, recipe);
+    let path = std::env::temp_dir().join(format!(
+        "retained-feature-{}.raptor-proj",
+        std::process::id()
+    ));
+    handle_project_cmd(
+        &mut store,
+        &mut state,
+        &mut events,
+        ProjectCmd::SaveProject(path.clone()),
+    )
+    .unwrap();
+    handle_project_cmd(
+        &mut store,
+        &mut state,
+        &mut events,
+        ProjectCmd::OpenProject(path.clone()),
+    )
+    .unwrap();
     std::fs::remove_file(path).unwrap();
-    assert_eq!(state.feature_meshes[0].recipe,recipe);
-    assert_eq!(state.archived_variants[0].result_node,state.feature_meshes[0].result);
+    assert_eq!(state.feature_meshes[0].recipe, recipe);
+    assert_eq!(
+        state.archived_variants[0].result_node,
+        state.feature_meshes[0].result
+    );
 }
 
 #[test]
@@ -1173,18 +1672,23 @@ fn multiscan_alignment_is_atomic_when_last_scan_has_no_markers() {
     let b = plane(&mut store, &mut state);
     let c = plane(&mut store, &mut state);
     let markers = |dx: f32| {
-        [[0., 0., 0.], [35., 4., 2.], [12., 48., -5.], [62., 55., 18.]]
-            .into_iter()
-            .map(|[x, y, z]| scan_api::DetectedMarker {
-                position_mm: [x + dx, y, z],
-                image_uv: [0.; 2],
-                normal: [0., 0., 1.],
-                curvature: [0.; 3],
-                distance_mm: 300.,
-                diameter_mm: 6.,
-                visible: true,
-            })
-            .collect::<Vec<_>>()
+        [
+            [0., 0., 0.],
+            [35., 4., 2.],
+            [12., 48., -5.],
+            [62., 55., 18.],
+        ]
+        .into_iter()
+        .map(|[x, y, z]| scan_api::DetectedMarker {
+            position_mm: [x + dx, y, z],
+            image_uv: [0.; 2],
+            normal: [0., 0., 1.],
+            curvature: [0.; 3],
+            distance_mm: 300.,
+            diameter_mm: 6.,
+            visible: true,
+        })
+        .collect::<Vec<_>>()
     };
     Arc::make_mut(store.clouds.get_mut(&a).unwrap()).markers = markers(0.);
     Arc::make_mut(store.clouds.get_mut(&b).unwrap()).markers = markers(40.);
@@ -1219,6 +1723,43 @@ fn multiscan_alignment_is_atomic_when_last_scan_has_no_markers() {
     assert!(store.undo(&mut state, &mut events));
     assert!(Arc::ptr_eq(&before, &store.clouds[&b]));
     assert!(store.volume_poses.is_empty() && !state.can_undo);
+}
+
+#[test]
+fn merge_preserves_relative_evidence_without_weighting_color() {
+    let mut store = SceneStore::new();
+    let mut state = AppStateSnapshot::default();
+    let a = plane(&mut store, &mut state);
+    let b = plane(&mut store, &mut state);
+    for (id, q, z, color) in [(a, 0.9, 0.1, 0), (b, 0.1, 0.4, 200)] {
+        let cloud = Arc::make_mut(store.clouds.get_mut(&id).unwrap());
+        for p in &mut cloud.positions {
+            p[2] = z;
+        }
+        cloud.quality.as_mut().unwrap().fill(q);
+        cloud.colors_rgba = vec![[color, color, color, 255]; cloud.positions.len()];
+    }
+    handle_edit_cmd(
+        &mut store,
+        &mut state,
+        &mut vec![],
+        EditCmd::MergeScans {
+            sources: vec![a, b],
+            voxel_mm: 1.,
+        },
+    )
+    .unwrap();
+    let cloud = &store.clouds[&state.active_node.unwrap()];
+    assert!(cloud.positions.iter().all(|p| (p[2] - 0.13).abs() < 1e-5));
+    assert!(
+        cloud
+            .quality
+            .as_ref()
+            .unwrap()
+            .iter()
+            .all(|&q| q <= 0.9 && q > 0.)
+    );
+    assert!(cloud.colors_rgba.iter().all(|c| c[0] == 100));
 }
 
 #[test]
@@ -1736,9 +2277,19 @@ fn nested_merge_roundtrip_cut_and_delete_keep_sources_independent() {
     );
     let created_result = opened.active_node.unwrap();
     assert!(fresh.undo(&mut opened, &mut events));
-    assert!(!fresh.meshes.contains_key(&created_result), "first Undo removes GoalMesh atomically");
-    assert_eq!(fresh.sources_for(merged).iter().filter(|s| s.support.is_empty()).count(), 1,
-        "creation Undo must not undo the preceding crop");
+    assert!(
+        !fresh.meshes.contains_key(&created_result),
+        "first Undo removes GoalMesh atomically"
+    );
+    assert_eq!(
+        fresh
+            .sources_for(merged)
+            .iter()
+            .filter(|s| s.support.is_empty())
+            .count(),
+        1,
+        "creation Undo must not undo the preceding crop"
+    );
     assert!(fresh.undo(&mut opened, &mut events));
     assert!(
         fresh
@@ -2023,12 +2574,23 @@ fn t11_portable_export_bundles_project_raw_and_derived() {
     std::fs::copy(&out, &archive_path).unwrap();
     let mut portable_store = SceneStore::new();
     let mut portable_state = AppStateSnapshot::default();
-    handle_project_cmd(&mut portable_store, &mut portable_state, &mut Vec::new(), ProjectCmd::OpenProject(archive_path)).unwrap();
+    handle_project_cmd(
+        &mut portable_store,
+        &mut portable_state,
+        &mut Vec::new(),
+        ProjectCmd::OpenProject(archive_path),
+    )
+    .unwrap();
     assert_eq!(portable_state.archived_variants, state.archived_variants);
-    assert_eq!(portable_state.selected_archive_detail, state.selected_archive_detail);
+    assert_eq!(
+        portable_state.selected_archive_detail,
+        state.selected_archive_detail
+    );
     assert_eq!(portable_state.mesh_report_node, state.mesh_report_node);
-    assert_eq!(super::mesh::archive_codec::report(portable_state.mesh_report.as_ref().unwrap()),
-        super::mesh::archive_codec::report(state.mesh_report.as_ref().unwrap()));
+    assert_eq!(
+        super::mesh::archive_codec::report(portable_state.mesh_report.as_ref().unwrap()),
+        super::mesh::archive_codec::report(state.mesh_report.as_ref().unwrap())
+    );
     assert_eq!(portable_store.capture_dependencies.len(), 2);
     for dependency in &portable_store.capture_dependencies {
         let expected = match dependency.kind {

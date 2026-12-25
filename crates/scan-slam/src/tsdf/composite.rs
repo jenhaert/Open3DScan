@@ -25,7 +25,7 @@ impl TsdfVolume {
             let radius = (f64::from(volume.voxel_size_mm) / vs).ceil() as i32 + 1;
             for (&ck, chunk) in &volume.chunks {
                 for (idx, v) in chunk.iter().enumerate() {
-                    if v.weight <= 0.0 {
+                    if v.weight <= 0.0 || v.synthetic {
                         continue;
                     }
                     let key = [
@@ -113,7 +113,7 @@ impl TsdfVolume {
             if mask.is_some_and(|m| m.is_removed(key)) {
                 return None;
             }
-            let v = self.get_voxel(key)?;
+            let v = self.get_voxel(key).filter(|v| !v.synthetic)?;
             result.sdf += v.sdf * self.trunc_dist_mm * weight;
             result.weight += v.weight * weight;
             result.residual_ema += v.residual_ema * weight;

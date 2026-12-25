@@ -22,6 +22,8 @@ fn original_cloud_derived_baseline_keeps_attributes_and_compact_omits_archives()
     store.volumes[&source].lock().unwrap().set_metric_noise(true);
     store.retain_original(&mut state, source, false);
     state.capture_integrity_report = Some("capture report".into());
+    let recipe: Arc<[u8]> = b"opaque versioned recipe".as_slice().into();
+    store.branch_recipes.push(recipe.clone());
     let mut run = |cmd| handle_project_cmd(&mut store, &mut state, &mut Vec::new(), cmd).unwrap();
     run(ProjectCmd::EstimateProject { request: 1, epoch: 0 });
     run(ProjectCmd::SaveCompactCopy { path: compact.clone(), epoch: 0 });
@@ -31,10 +33,12 @@ fn original_cloud_derived_baseline_keeps_attributes_and_compact_omits_archives()
     assert_eq!(sizes.compact_bytes, compact.metadata().unwrap().len());
     let (copy, metadata) = RaptorProject::load_with_metadata(File::open(compact).unwrap()).unwrap();
     assert!(metadata.dependencies.is_empty() && metadata.integrity_report.is_none());
+    assert!(split_branches(&metadata.cylinders).unwrap().0.is_empty());
     assert!(copy.nodes.iter().all(|n| n.iterations.is_empty() && n.reconstruction.is_empty()));
     assert!(copy.nodes.iter().any(|n| n.id == result.0 && !n.indices.is_empty()));
     handle_project_cmd(&mut store, &mut state, &mut Vec::new(), ProjectCmd::OpenProject(full)).unwrap();
     assert!(!state.cloud_originals[0].from_scan);
+    assert_eq!(store.branch_recipes, [recipe]);
     assert!(!store.iterations[&result].is_empty());
     let epoch = state.project_epoch;
     handle_project_cmd(&mut store, &mut state, &mut Vec::new(), ProjectCmd::CloneOriginal { node: source, epoch }).unwrap();
@@ -97,6 +101,20 @@ fn portable_save_relocate_import_open_replays_original_capture() {
     .unwrap();
     let project_path = original.join("source.raptor-proj");
     let meta = ProjectCaptureMetadata {
+        color_keyframes: vec![scan_io::project::ColorKeyframe {
+            source_id: [1; 32],
+            frame_id: 23,
+            host_timestamp_us: 501,
+            exposure_start_us: Some(440),
+            exposure_us: Some(40),
+            white_pulse_us: Some(35),
+            calibration_sha256: Some([2; 32]),
+            camera_to_source: Some([0., 0., 0., 1., 0., 0., 45.]),
+            color_confidence: Some(0.7),
+            width: 2,
+            height: 1,
+            pixels: scan_io::project::ColorPixels::Yuyv422(vec![24, 80, 57, 91].into()),
+        }],
         cylinders: Vec::new(),
         dependencies: vec![
             ProjectDependency {
@@ -141,7 +159,7 @@ fn portable_save_relocate_import_open_replays_original_capture() {
                 [0., 0., 1., 0.],
                 [0., 0., 0., 1.],
             ],
-            positions: vec![[1., 2., 3.]],
+            positions: vec![[1., 2., 3.], [3., 1., 2.]],
             normals: vec![],
             colors: vec![],
             indices: vec![],
@@ -151,7 +169,7 @@ fn portable_save_relocate_import_open_replays_original_capture() {
             deviation_mm: None,
             cross_section: vec![],
             reconstruction: vec![],
-            quality: None,
+            quality: Some(vec![0.9, 0.1]),
             quads: vec![],
             iterations: vec![iteration.clone()],
         }],
@@ -203,6 +221,7 @@ fn portable_save_relocate_import_open_replays_original_capture() {
     let (imported_project, imported_meta) =
         RaptorProject::load_with_metadata(File::open(&imported).unwrap()).unwrap();
     assert_eq!(imported_meta.dependencies.len(), 3);
+    assert_eq!(imported_meta.color_keyframes, meta.color_keyframes);
     assert_eq!(
         imported_project.nodes[0].iterations[0].calibration_ref,
         iteration.calibration_ref
@@ -244,6 +263,22 @@ fn portable_save_relocate_import_open_replays_original_capture() {
     );
     assert!(reader.next_record().unwrap().is_none());
     // Save/reopen the imported project must preserve references and reports.
+    let target = SceneNodeId(1);
+    crate::ops::handle_edit_cmd(
+        &mut store,
+        &mut state,
+        &mut events,
+        scan_api::EditCmd::RemoveLowQualityPoints {
+            target,
+            min_quality: 0.5,
+        },
+    )
+    .unwrap();
+    assert_eq!(store.clouds[&target].positions, [[1., 2., 3.]]);
+    assert!(store.undo(&mut state, &mut events));
+    assert_eq!(store.clouds[&target].positions.len(), 2);
+    assert!(store.redo(&mut state, &mut events));
+    assert_eq!(store.color_keyframes, meta.color_keyframes);
     let saved = relocated.join("resaved.raptor-proj");
     handle_project_cmd(
         &mut store,
@@ -270,6 +305,8 @@ fn portable_save_relocate_import_open_replays_original_capture() {
     )
     .unwrap();
     assert_eq!(state.capture_integrity_report, meta.integrity_report);
+    assert_eq!(store.clouds[&target].positions, [[1., 2., 3.]]);
+    assert_eq!(store.color_keyframes, meta.color_keyframes);
     println!("portable artifact demonstration: {}", dir.display());
 }
 #[test]
@@ -386,6 +423,7 @@ fn invalid_portable_dependencies_do_not_replace_scene_or_leave_import_directory(
         .enumerate()
     {
         let meta = ProjectCaptureMetadata {
+            color_keyframes: Vec::new(),
             cylinders: Vec::new(),
             dependencies: vec![ProjectDependency {
                 path: (*reference).into(),
@@ -456,6 +494,24 @@ fn no_scene_completed_capture_survives_save_export_relocation_import() {
         .to_text();
     std::fs::write(&report_path, &report).unwrap();
     let mut store = SceneStore::new();
+    use scan_io::project::{ColorKeyframe, ColorPixels};
+    let color = ColorKeyframe {
+        source_id: [4; 32],
+        frame_id: 7,
+        host_timestamp_us: 40,
+        exposure_start_us: None,
+        exposure_us: None,
+        white_pulse_us: None,
+        calibration_sha256: None,
+        camera_to_source: None,
+        color_confidence: None,
+        width: 1,
+        height: 1,
+        pixels: ColorPixels::Rgb8(vec![0, 0, 0].into()),
+    };
+    store.color_keyframes.push(color.clone());
+    let recipe: std::sync::Arc<[u8]> = b"opaque versioned recipe".as_slice().into();
+    store.branch_recipes.push(recipe.clone());
     for (path, kind) in [
         (raw.clone(), K::RawRecording),
         (derived, K::Derived),
@@ -504,6 +560,8 @@ fn no_scene_completed_capture_survives_save_export_relocation_import() {
     )
     .unwrap();
     assert!(store.capture_dependencies.is_empty());
+    assert!(store.color_keyframes.is_empty());
+    assert!(store.branch_recipes.is_empty());
     handle_project_cmd(
         &mut store,
         &mut state,
@@ -517,6 +575,8 @@ fn no_scene_completed_capture_survives_save_export_relocation_import() {
         Some(report.as_str())
     );
     assert_eq!(store.capture_dependencies.len(), 3);
+    assert_eq!(store.color_keyframes, [color]);
+    assert_eq!(store.branch_recipes, [recipe]);
     let imported = state.project_path.as_ref().unwrap().parent().unwrap();
     let replay = scan_io::capture_integrity::inspect_capture(
         &imported.join("no-scene.raptor-raw"),

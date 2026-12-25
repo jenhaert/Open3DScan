@@ -78,6 +78,7 @@ pub struct LiveFrameReport {
     pub redundant_points: usize,
     pub replayed_updates: usize,
     pub sample_updates: usize,
+    pub rejected_updates: usize,
     /// Root, sample or frame-bin admission hit its budget. Existing samples remain usable.
     pub capacity_limited: bool,
 }
@@ -108,7 +109,16 @@ impl LiveSample {
         (self.frames > 1).then(|| (self.second_moment / self.weight).max(0.0))
     }
 
-    fn observe(&mut self, candidate: Contribution, h: f64) {
+    pub fn weight(&self) -> f64 {
+        self.weight
+    }
+
+    fn observe(
+        &mut self,
+        candidate: Contribution,
+        h: f64,
+        policy: Option<super::FusionWeighting>,
+    ) -> bool {
         let sdf = candidate.sdf;
         let near = 1.0 / (1.0 + (sdf.abs() / (h * 0.25)).powi(4));
         let calibration = candidate
@@ -122,17 +132,28 @@ impl LiveSample {
         } else {
             1.
         };
-        let weight = (near * calibration * robust).max(1e-12);
+        let weight = if let Some(policy) = policy {
+            policy.bounded_weight(
+                candidate.sigma.expect("validated observation"),
+                (self.frames > 0).then_some(residual),
+            )
+        } else {
+            (near * calibration * robust).max(1e-12)
+        };
+        if weight <= f64::EPSILON {
+            return false;
+        }
         let total = self.weight + weight;
         let diff = sdf - self.sdf_mm;
         self.sdf_mm += diff * weight / total;
         self.second_moment += weight * diff * (sdf - self.sdf_mm);
-        self.weight = total.min(64.0);
+        self.weight = total.min(if policy.is_some() { 128. } else { 64. });
         self.second_moment *= self.weight / total;
         self.frames = self.frames.saturating_add(1);
         if candidate.sigma.is_some() {
             self.calibrated_frames = self.calibrated_frames.saturating_add(1);
         }
+        true
     }
 }
 
@@ -197,6 +218,7 @@ struct PreviewCache {
 }
 
 pub struct LiveAdaptiveTsdf {
+    policy: Option<super::FusionWeighting>,
     metric_noise: bool,
     preview: PreviewCache,
     cfg: LiveAdaptiveConfig,
@@ -213,7 +235,24 @@ pub struct LiveAdaptiveTsdf {
 }
 
 impl LiveAdaptiveTsdf {
-    pub fn metric_noise_enabled(&self) -> bool { self.metric_noise }
+    /// Opt-in calibrated stream. No mixing with projective or unknown-sigma observations.
+    pub fn calibrated(
+        cfg: LiveAdaptiveConfig,
+        policy: super::FusionWeighting,
+    ) -> Result<Self, &'static str> {
+        let mut field = Self::new(cfg)?;
+        if policy.mode == super::WeightingMode::Uniform {
+            return Err("robust policy required");
+        }
+        super::TsdfVolume::new(cfg.coarse_mm)
+            .validate_world_integration(&[], &[], None, None, None, 2.5, &policy)
+            .map_err(|_| "invalid calibrated policy")?;
+        field.policy = Some(policy);
+        Ok(field)
+    }
+    pub fn metric_noise_enabled(&self) -> bool {
+        self.metric_noise
+    }
     pub fn new(cfg: LiveAdaptiveConfig) -> Result<Self, &'static str> {
         let paused = cfg.max_roots == 0 && cfg.max_samples == 0 && cfg.max_cached_points == 0;
         if !cfg.coarse_mm.is_finite()
@@ -224,6 +263,7 @@ impl LiveAdaptiveTsdf {
             return Err("invalid live adaptive TSDF spacing or budget");
         }
         Ok(Self {
+            policy: None,
             metric_noise: false,
             frame_point_limit: cfg.max_frame_points,
             cfg: LiveAdaptiveConfig {
@@ -299,20 +339,29 @@ impl LiveAdaptiveTsdf {
         self.roots.get(&key).map(|r| r.refined)
     }
 
-    pub fn set_metric_noise(&mut self, active:bool) {
+    pub fn set_metric_noise(&mut self, active: bool) {
         if self.metric_noise != active {
-            self.metric_noise=active;
-            self.preview=PreviewCache::default();
+            self.metric_noise = active;
+            self.preview = PreviewCache::default();
         }
     }
 
-    fn visible(&self,key:Key,s:&LiveSample,n:u32)->bool {
-        if s.frames>=n {return true;}
-        if !self.metric_noise || n!=2 || s.frames!=1 {return false;}
-        let stride=if s.fine_users>0 {1} else {2};
-        super::metric_noise::plausible(key,self.h*0.25*f64::from(stride),stride,s.sdf_mm,s.last_frame,|k| {
-            self.sample(k).map(|p|(p.sdf_mm,p.last_frame,p.frames))
-        })
+    fn visible(&self, key: Key, s: &LiveSample, n: u32) -> bool {
+        if s.frames >= n {
+            return true;
+        }
+        if !self.metric_noise || n != 2 || s.frames != 1 {
+            return false;
+        }
+        let stride = if s.fine_users > 0 { 1 } else { 2 };
+        super::metric_noise::plausible(
+            key,
+            self.h * 0.25 * f64::from(stride),
+            stride,
+            s.sdf_mm,
+            s.last_frame,
+            |k| self.sample(k).map(|p| (p.sdf_mm, p.last_frame, p.frames)),
+        )
     }
 
     /// Metric stats for a canonical quarter-coarse lattice coordinate.
@@ -352,7 +401,7 @@ impl LiveAdaptiveTsdf {
                 |key| {
                     self.samples
                         .get(&key)
-                        .filter(|s| self.visible(key,s,threshold))
+                        .filter(|s| self.visible(key, s, threshold))
                         .map(|s| s.sdf_mm)
                 },
                 |p, n| points.push((p, n)),
@@ -373,11 +422,23 @@ impl LiveAdaptiveTsdf {
         let leaves: Vec<_> = self.roots.iter().map(|(&k, r)| (k, r.refined)).collect();
         // Logical stencil vertices are not persistent samples. Only
         // observations in the finite support band consume sample slots.
-        AdaptiveTopology::extract_live(&leaves, self.h, |key| {
-            self.sample(key)
-                .filter(|s| self.visible(key,s,min_frames.max(1)))
-                .map(|s| s.sdf_mm)
-        })
+        AdaptiveTopology::extract_supported(
+            &leaves,
+            self.h,
+            |key| {
+                self.sample(key)
+                    .filter(|s| self.visible(key, s, min_frames.max(1)))
+                    .map(|s| s.sdf_mm)
+            },
+            |key| {
+                let s = self.samples[&key];
+                (
+                    s.weight as f32,
+                    s.frames,
+                    s.variance_mm2().unwrap_or_default().sqrt() as f32,
+                )
+            },
+        )
     }
 
     /// A frame supplies at most one original observation to each canonical sample.
@@ -405,6 +466,12 @@ impl LiveAdaptiveTsdf {
         let mut bins: HashMap<Key, (f64, LiveObservation)> = HashMap::default();
         let step = self.h / f64::from(BINS);
         for p in observations {
+            if self.policy.is_some()
+                && (p.sigma_mm.is_none()
+                    || !matches!(p.direction, LiveDirection::GeometricNormal(_)))
+            {
+                return Err("calibrated fusion requires measured surface normal and sigma");
+            }
             let axis = p.direction.axis();
             if !p
                 .position_mm
@@ -675,7 +742,10 @@ impl LiveAdaptiveTsdf {
         }
         for (key, c) in matching {
             if let Some(sample) = self.samples.get_mut(&key) {
-                sample.observe(c, self.h);
+                if !sample.observe(c, self.h, self.policy) {
+                    report.rejected_updates += 1;
+                    continue;
+                }
                 sample.last_frame = frame;
             } else {
                 // A shared face, edge or corner belongs to any incident root.
@@ -687,7 +757,10 @@ impl LiveAdaptiveTsdf {
                     continue;
                 }
                 let mut sample = LiveSample::default();
-                sample.observe(c, self.h);
+                if !sample.observe(c, self.h, self.policy) {
+                    report.rejected_updates += 1;
+                    continue;
+                }
                 sample.last_frame = frame;
                 self.samples.insert(key, sample);
             }
@@ -815,9 +888,12 @@ impl LiveAdaptiveTsdf {
             }
         }
         let sample = self.samples.get_mut(&key).unwrap();
-        let n = matching.len();
+        let mut n = 0;
         for (frame, c) in matching {
-            sample.observe(c, self.h);
+            if !sample.observe(c, self.h, self.policy) {
+                continue;
+            }
+            n += 1;
             sample.last_frame = frame;
         }
         n

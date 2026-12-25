@@ -3,17 +3,26 @@
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 pub mod adaptive_topology;
+mod composite;
 pub mod live_adaptive;
 #[cfg(test)]
 #[path = "tsdf/live_adaptive_tests.rs"]
 mod live_adaptive_tests;
-mod composite;
-mod persistence;
 mod metric_noise;
 mod subset;
 #[cfg(test)]
 #[path = "tsdf/subset_tests.rs"]
 mod subset_tests;
+mod persistence;
+
+/// Counts voxel contributions, not rejected points or frames.
+#[derive(Debug, Default, Clone)]
+pub struct SplatReport {
+    pub accepted: u64,
+    pub correlated: u64,
+    pub rejected: u64,
+    pub rejected_by_voxel: HashMap<[i32; 3], u64>,
+}
 
 /// Recommended CPU worker count for background TSDF extraction.
 /// Caps at half of available logical threads (approx. physical cores on SMT CPUs
@@ -238,6 +247,23 @@ impl std::fmt::Display for TsdfIntegrationError {
 impl std::error::Error for TsdfIntegrationError {}
 
 impl FusionWeighting {
+    /// Validated inputs only. A missing prior is a bootstrap, not a zero SDF.
+    pub fn bounded_weight(&self, sigma_mm: f64, residual_mm: Option<f64>) -> f64 {
+        let r = f64::from(self.sigma_ref_mm);
+        let base =
+            (r * r / (sigma_mm.max(r * 0.001).powi(2) + f64::from(self.sigma_floor_mm2))).min(128.);
+        let d = residual_mm.unwrap_or_default().abs();
+        base * match self.mode {
+            WeightingMode::Uniform => 1.,
+            WeightingMode::Huber { delta_mm } => {
+                let gate = f64::from(delta_mm.max(1e-6));
+                gate / d.max(gate)
+            }
+            WeightingMode::Tukey { c_mm } => (1. - (d / f64::from(c_mm.max(1e-6))).powi(2))
+                .max(0.)
+                .powi(2),
+        }
+    }
     /// Exact legacy unit-weight behaviour (default integration path).
     pub const UNIFORM: Self = Self {
         mode: WeightingMode::Uniform,
@@ -312,6 +338,9 @@ impl VertexStats {
     fn from_corners(corners: &[Voxel; 8]) -> Self {
         let mut acc = Self::default();
         for c in corners {
+            if c.synthetic {
+                continue;
+            }
             acc.weight += c.weight;
             acc.obs_frames += f32::from(c.obs_frames);
             acc.residual_ema += c.residual_ema;
@@ -399,23 +428,27 @@ impl TsdfMesh {
         }
         let mut support = vec![0f64; n_verts];
         let threshold = if metric { 0.02 } else { min_faces as f64 };
-        let area = |a:u32,b:u32,c:u32| {
-            use crate::math::{cross,sub,dot};
-            let p = |i:u32| self.vertices[i as usize].map(f64::from);
-            let n=cross(sub(p(b),p(a)),sub(p(c),p(a)));
-            dot(n,n).sqrt()*0.5
+        let area = |a: u32, b: u32, c: u32| {
+            use crate::math::{cross, dot, sub};
+            let p = |i: u32| self.vertices[i as usize].map(f64::from);
+            let n = cross(sub(p(b), p(a)), sub(p(c), p(a)));
+            dot(n, n).sqrt() * 0.5
         };
-        for &[a,b,c] in &self.indices {
-            if [a,b,c].iter().all(|&i| (i as usize)<n_verts) {
-                support[find(&mut parent,a) as usize]+=if metric { area(a,b,c) } else { 1. };
+        for &[a, b, c] in &self.indices {
+            if [a, b, c].iter().all(|&i| (i as usize) < n_verts) {
+                support[find(&mut parent, a) as usize] += if metric { area(a, b, c) } else { 1. };
             }
         }
-        for &[a,b,c,d] in &self.quads {
-            if [a,b,c,d].iter().all(|&i| (i as usize)<n_verts) {
-                support[find(&mut parent,a) as usize]+=if metric {area(a,b,c)+area(a,c,d)} else {1.};
+        for &[a, b, c, d] in &self.quads {
+            if [a, b, c, d].iter().all(|&i| (i as usize) < n_verts) {
+                support[find(&mut parent, a) as usize] += if metric {
+                    area(a, b, c) + area(a, c, d)
+                } else {
+                    1.
+                };
             }
         }
-        if !metric && !support.iter().any(|&v| v>=threshold) {
+        if !metric && !support.iter().any(|&v| v >= threshold) {
             return;
         }
         // Build the keep-remap first, then compact each attribute array independently.
@@ -519,14 +552,18 @@ impl TsdfVolume {
     /// Return a bounded, deterministic sample of measured near-surface voxels.
     /// Keys index the lower corner (the TSDF sample lies half a voxel inward).
     pub fn preview_voxel_origins(&self, limit: usize) -> Vec<[f32; 3]> {
-        if limit == 0 { return Vec::new(); }
+        if limit == 0 {
+            return Vec::new();
+        }
         let mut chunks: Vec<_> = self.chunks.keys().copied().collect();
         chunks.sort_unstable();
         let stride = chunks.len().div_ceil(limit).max(1);
         let per_chunk = (limit / chunks.len().min(limit).max(1)).max(1);
         let mut out = Vec::new();
         for chunk in chunks.into_iter().step_by(stride) {
-            let slots = self.chunks[&chunk].iter().enumerate()
+            let slots = self.chunks[&chunk]
+                .iter()
+                .enumerate()
                 .filter(|(_, v)| v.weight > 0.0 && !v.synthetic && v.sdf.abs() <= 0.5);
             for (i, _) in slots.take(per_chunk) {
                 out.push(std::array::from_fn(|axis| {
@@ -612,7 +649,8 @@ impl TsdfVolume {
     pub fn prune_noise_voxels(&mut self, min_weight: f32, max_age_frames: u32) -> usize {
         let now = self.frame_counter;
         let min_frames = min_weight.ceil().clamp(1.0, f32::from(u16::MAX)) as u16;
-        let is_confirmed = |v: Voxel| v.weight >= min_weight && v.obs_frames >= min_frames;
+        let is_confirmed =
+            |v: Voxel| !v.synthetic && v.weight >= min_weight && v.obs_frames >= min_frames;
 
         // First collect stale low-count candidates that are NOT adjacent to any confirmed
         // surface voxel, so denoising evicts floating confetti without eroding real scan regions.
@@ -781,8 +819,8 @@ impl TsdfVolume {
     ///
     /// This is the uncertainty-aware counterpart of [`Self::integrate_points_world`]:
     /// every accepted voxel contribution is weighted by
-    /// `w_i = robust(r_i / sqrt(scale_i²)) · σ_ref² / scale_i²` with
-    /// `scale_i² = σ_i² + sigma_floor_mm²` and residual
+    /// `w_i = robust(r_i) · σ_ref² / scale_i²` with
+    /// `scale_i² = max(σ_i², (0.001 σ_ref)²) + sigma_floor_mm2` and residual
     /// `r_i = s_obs − s_current` in millimetres, matching the estimator proposed in
     /// `docs/architecture/precision-reconstruction-research.md` (Stage 1). The running
     /// mean is evaluated in metric units and converted back to the normalized
@@ -793,6 +831,7 @@ impl TsdfVolume {
     /// the unit-weight path). Quality overlays derived from `weight` assume count
     /// semantics and must be re-versioned before non-uniform modes reach the live path.
     ///
+    /// Supplied sigmas must be finite and positive; never feed a storage sentinel.
     /// With `weighting = FusionWeighting::UNIFORM` and `sigmas_mm = None` this method is
     /// numerically identical (within float rounding) to [`Self::integrate_points_world`]
     /// (parity-tested).
@@ -805,6 +844,32 @@ impl TsdfVolume {
         sigmas_mm: Option<&[f32]>,
         truncation_voxels: f32,
         weighting: &FusionWeighting,
+    ) -> Result<(), TsdfIntegrationError> {
+        self.integrate_frame_reported(
+            points,
+            normals,
+            colors,
+            view_dirs,
+            sigmas_mm,
+            truncation_voxels,
+            weighting,
+            None,
+        )
+    }
+
+    /// With a report, select the closest hit per voxel per frame, ties in input
+    /// order. Without a report retain the original all-splat reference path.
+    #[allow(clippy::too_many_arguments)]
+    pub fn integrate_frame_reported(
+        &mut self,
+        points: &[[f64; 3]],
+        normals: &[[f64; 3]],
+        colors: Option<&[[u8; 3]]>,
+        view_dirs: Option<&[[f64; 3]]>,
+        sigmas_mm: Option<&[f32]>,
+        truncation_voxels: f32,
+        weighting: &FusionWeighting,
+        mut report: Option<&mut SplatReport>,
     ) -> Result<(), TsdfIntegrationError> {
         let trunc = self.validate_world_integration(
             points,
@@ -833,7 +898,12 @@ impl TsdfVolume {
         let sigma_min2 = (f64::from(weighting.sigma_ref_mm) * 1e-3).powi(2);
         let robust = weighting.mode;
 
-        for (idx, (pw, nw)) in points.iter().zip(normals.iter()).enumerate() {
+        let mut nearest = HashMap::<[i32; 3], (f64, usize)>::default();
+        let grouped = report.is_some();
+        let hits = points.iter().zip(normals).enumerate();
+        for (select, (idx, (pw, nw))) in (0..=usize::from(grouped))
+            .flat_map(|pass| hits.clone().map(move |hit| (grouped && pass == 0, hit)))
+        {
             if !pw[0].is_finite()
                 || !pw[1].is_finite()
                 || !pw[2].is_finite()
@@ -879,6 +949,20 @@ impl TsdfVolume {
                             continue;
                         }
                         let key = [cx + dx, cy + dy, cz + dz];
+                        if let Some(stats) = report.as_deref_mut() {
+                            if select {
+                                let candidate = (vx * vx + dyz2, idx);
+                                let best = nearest.entry(key).or_insert(candidate);
+                                if candidate < *best {
+                                    *best = candidate;
+                                }
+                                continue;
+                            }
+                            if nearest[&key].1 != idx {
+                                stats.correlated += 1;
+                                continue;
+                            }
+                        }
                         let tsdf = (signed_d * inv_trunc).clamp(-1.0, 1.0);
                         // A robust residual is meaningful only relative to an existing
                         // estimate.  Treating an unallocated voxel as an observed SDF=0
@@ -907,11 +991,25 @@ impl TsdfVolume {
                                 }
                             }
                         };
-                        let w_i = w_robust * sigma_ref2 / scale2;
+                        let w_i = if grouped {
+                            weighting.bounded_weight(
+                                sigma_i.into(),
+                                previous.map(|v| (tsdf - f64::from(v.sdf)) * trunc),
+                            )
+                        } else {
+                            w_robust * sigma_ref2 / scale2
+                        };
                         if w_i <= f64::EPSILON {
+                            if let Some(stats) = report.as_deref_mut() {
+                                stats.rejected += 1;
+                                *stats.rejected_by_voxel.entry(key).or_default() += 1;
+                            }
                             // Fully rejected by the robust factor (e.g. Tukey beyond c):
                             // an explicit zero-weight observation must not touch the estimate.
                             continue;
+                        }
+                        if let Some(stats) = report.as_deref_mut() {
+                            stats.accepted += 1;
                         }
                         let entry = self.voxel_mut(key);
                         if entry.synthetic {
@@ -932,9 +1030,8 @@ impl TsdfVolume {
                         // dividing by that cap would move even an exact first sample.
                         let w_sum = f64::from(w_old) + w_i;
                         let w_new = w_sum.min(128.0) as f32;
-                        let sdf_mm_new = (entry.sdf as f64 * trunc * w_old as f64
-                            + tsdf * trunc * w_i)
-                                / w_sum;
+                        let sdf_mm_new =
+                            (entry.sdf as f64 * trunc * w_old as f64 + tsdf * trunc * w_i) / w_sum;
                         // Clamp to the normalized ±1 band: the metric-space mean of
                         // band-clamped observations is mathematically within range, but
                         // float rounding can exceed it by epsilon — the persistence
@@ -1030,7 +1127,7 @@ impl TsdfVolume {
         }
         if let Some(sigmas) = sigmas_mm {
             for (index, sigma) in sigmas.iter().enumerate() {
-                if !sigma.is_finite() || *sigma < 0.0 {
+                if !sigma.is_finite() || *sigma <= 0.0 {
                     return Err(TsdfIntegrationError::InvalidSigma { index });
                 }
             }
@@ -1201,7 +1298,7 @@ impl TsdfVolume {
                     return None;
                 }
                 self.get_voxel(k)
-                    .filter(|&v| self.supported(k,v,opts.min_weight,opts.min_obs_frames))
+                    .filter(|&v| self.supported(k, v, opts.min_weight, opts.min_obs_frames))
             };
             let mut tris: Vec<[u32; 3]> = Vec::with_capacity(
                 slice.len()
@@ -1366,7 +1463,12 @@ impl TsdfVolume {
                         let ni =
                             ((gz & mask) << (2 * shift)) | ((gy & mask) << shift) | (gx & mask);
                         let v = ch[ni];
-                        if !self.supported([bx+gx as i32,by+gy as i32,bz+gz as i32],v,opts.min_weight,opts.min_obs_frames) {
+                        if !self.supported(
+                            [bx + gx as i32, by + gy as i32, bz + gz as i32],
+                            v,
+                            opts.min_weight,
+                            opts.min_obs_frames,
+                        ) {
                             all_present = false;
                             break;
                         }
@@ -1529,7 +1631,12 @@ impl TsdfVolume {
                         let ni =
                             ((gz & mask) << (2 * shift)) | ((gy & mask) << shift) | (gx & mask);
                         let v = ch[ni];
-                        if !self.supported([bx+gx as i32,by+gy as i32,bz+gz as i32],v,min_weight,min_obs_frames) {
+                        if !self.supported(
+                            [bx + gx as i32, by + gy as i32, bz + gz as i32],
+                            v,
+                            min_weight,
+                            min_obs_frames,
+                        ) {
                             all_present = false;
                             break;
                         }
@@ -1947,7 +2054,6 @@ impl TsdfVolume {
             let avg_res = (res_sum / w_sum).clamp(0.0, 1.0) as f32;
             let fill_weight = min_weight.max(2.0);
             let min_frames = min_weight.ceil().clamp(1.0, f32::from(u16::MAX)) as u16;
-            let fill_obs_frames = fill_weight.ceil().clamp(1.0, f32::from(u16::MAX)) as u16;
             let p0 = sub(marker.center_mm, scale(n_fit, d_fit));
 
             // Remove any previously written synthetic voxels from an older orientation/position.
@@ -1985,10 +2091,7 @@ impl TsdfVolume {
                         }
                         let new_sdf = (signed_d / trunc).clamp(-1.0, 1.0) as f32;
                         if existing.is_some_and(|v| {
-                            v.synthetic
-                                && (v.sdf - new_sdf).abs() < 0.02
-                                && v.weight >= fill_weight
-                                && v.obs_frames >= fill_obs_frames
+                            v.synthetic && (v.sdf - new_sdf).abs() < 0.02 && v.weight >= fill_weight
                         }) {
                             continue;
                         }
@@ -2000,7 +2103,7 @@ impl TsdfVolume {
                                 residual_ema: avg_res,
                                 rgb: avg_rgb,
                                 last_seen: self.frame_counter,
-                                obs_frames: fill_obs_frames,
+                                obs_frames: 0,
                                 view_mask: 0,
                                 synthetic: true,
                             },
@@ -2043,7 +2146,7 @@ impl TsdfVolume {
                 y0 + ((ci >> 1) & 1) as i32,
                 z0 + ((ci >> 2) & 1) as i32,
             ];
-            if let Some(v) = self.get_voxel(key) {
+            if let Some(v) = self.get_voxel(key).filter(|v| !v.synthetic) {
                 vals[ci] = Some(v.sdf);
                 present_sum += v.sdf;
                 present_n += 1;
@@ -2272,6 +2375,22 @@ impl TsdfVolume {
     }
 }
 
+/// Relative reliability, never a metric sigma. Repeated splats cannot buy frame support.
+pub fn geometric_quality(weight: f32, frames: f32, residual_mm: f32) -> f32 {
+    let coverage = (frames / 12.).clamp(0., 1.);
+    let confidence = weight / (weight + 2.);
+    coverage * confidence * (0.30 + 0.70 * (1. - residual_mm / 0.5).clamp(0., 1.))
+}
+
+fn corner_quality(corners: &[Voxel; 8], trunc: f32) -> f32 {
+    corners
+        .iter()
+        .filter(|v| !v.synthetic)
+        .map(|v| geometric_quality(v.weight, v.obs_frames.into(), v.residual_ema * trunc))
+        .sum::<f32>()
+        / 8.
+}
+
 /// Shared corner-mean color + observation-quality computation for dual-cell vertices.
 fn corner_color_quality(corners: &[Voxel; 8], trunc_dist_mm: f32) -> ([u8; 3], f32) {
     let mut sum_c = [0.0f32; 3];
@@ -2280,12 +2399,7 @@ fn corner_color_quality(corners: &[Voxel; 8], trunc_dist_mm: f32) -> ([u8; 3], f
             sum_c[ch] += c.rgb[ch];
         }
     }
-    let avg_weight = corners.iter().map(|c| c.weight).sum::<f32>() / 8.0;
-    let avg_residual = corners.iter().map(|c| c.residual_ema).sum::<f32>() / 8.0;
-    let coverage = ((avg_weight - 1.0) / 11.0).clamp(0.0, 1.0);
-    let residual_mm = avg_residual * trunc_dist_mm;
-    let accuracy = (1.0 - residual_mm / 0.5).clamp(0.0, 1.0);
-    let quality = (coverage * (0.30 + 0.70 * accuracy)).clamp(0.0, 1.0);
+    let quality = corner_quality(corners, trunc_dist_mm);
     (
         [
             (sum_c[0] / 8.0).clamp(0.0, 255.0) as u8,
@@ -2364,12 +2478,7 @@ fn extract_cell_vertex(
         + (corners[7].sdf - corners[3].sdf);
     let nrm = normalize([gx as f64, gy as f64, gz as f64]);
 
-    let avg_weight = corners.iter().map(|c| c.weight).sum::<f32>() / 8.0;
-    let avg_residual = corners.iter().map(|c| c.residual_ema).sum::<f32>() / 8.0;
-    let coverage = ((avg_weight - 1.0) / 11.0).clamp(0.0, 1.0);
-    let residual_mm = avg_residual * trunc_dist_mm;
-    let accuracy = (1.0 - residual_mm / 0.5).clamp(0.0, 1.0);
-    let quality = (coverage * (0.30 + 0.70 * accuracy)).clamp(0.0, 1.0);
+    let quality = corner_quality(corners, trunc_dist_mm);
 
     Some((
         [avg_p[0] as f32, avg_p[1] as f32, avg_p[2] as f32],
@@ -2417,21 +2526,108 @@ mod tests {
     use super::*;
 
     #[test]
+    fn unknown_sigma_must_not_receive_maximal_inverse_variance() {
+        let mut volume = TsdfVolume::new(1.0);
+        let result = volume.integrate_points_world_weighted(
+            &[[0., 0., 0.25]],
+            &[[0., 0., 1.]],
+            None,
+            None,
+            Some(&[0.]),
+            2.0,
+            &FusionWeighting {
+                mode: WeightingMode::Huber { delta_mm: 0.1 },
+                ..FusionWeighting::UNIFORM
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(TsdfIntegrationError::InvalidSigma { index: 0 })
+        ));
+        assert_eq!(volume.voxel_count(), 0);
+    }
+
+    #[test]
+    fn evidence_excludes_fill_and_caps_frame_coverage() {
+        let real = Voxel {
+            weight: 20.,
+            obs_frames: 1,
+            sdf: 0.1,
+            ..Default::default()
+        };
+        let fill = Voxel {
+            synthetic: true,
+            obs_frames: 12,
+            sdf: -0.5,
+            ..real
+        };
+        assert_eq!(
+            VertexStats::from_corners(&[fill; 8]),
+            VertexStats::default()
+        );
+        let q = |v| corner_color_quality(&[v; 8], 2.5).1;
+        assert_eq!(q(fill), 0.);
+        assert!(
+            q(real)
+                < q(Voxel {
+                    obs_frames: 12,
+                    ..real
+                })
+        );
+        let mut corners = [real; 8];
+        corners[0].sdf = -0.1;
+        assert_eq!(
+            extract_cell_vertex(0, 0, 0, &corners, 1., 2.5).unwrap().3,
+            q(real)
+        );
+        let mut a = TsdfVolume::new(1.);
+        let mut b = TsdfVolume::new(1.);
+        a.insert_voxel([0; 3], fill);
+        assert_eq!(a.sample_world_signed_mm([0.5; 3]), None);
+        b.insert_voxel([0; 3], real);
+        let c = TsdfVolume::resample_sources(
+            &[(&a, Pose3::identity(), None), (&b, Pose3::identity(), None)],
+            1.,
+        );
+        assert_eq!(c.get_voxel([0; 3]).unwrap().obs_frames, 1);
+        assert_eq!(
+            c.sample_world_signed_mm([0.5; 3]),
+            b.sample_world_signed_mm([0.5; 3])
+        );
+    }
+
+    #[test]
     fn robust_first_measured_observation_overrides_conflicting_synthetic_sample() {
         let mut volume = TsdfVolume::new(1.0);
-        volume.insert_voxel([0, 0, 0], Voxel {
-            sdf: -0.5,
-            weight: 20.0,
-            obs_frames: 8,
-            synthetic: true,
-            ..Default::default()
-        });
-        volume.integrate_points_world_weighted(
-            &[[0.0, 0.0, 0.25]], &[[0.0, 0.0, 1.0]], None, None, Some(&[0.01]),
-            2.0, &FusionWeighting { mode: WeightingMode::Tukey { c_mm: 0.01 }, ..FusionWeighting::UNIFORM },
-        ).unwrap();
+        volume.insert_voxel(
+            [0, 0, 0],
+            Voxel {
+                sdf: -0.5,
+                weight: 20.0,
+                obs_frames: 8,
+                synthetic: true,
+                ..Default::default()
+            },
+        );
+        volume
+            .integrate_points_world_weighted(
+                &[[0.0, 0.0, 0.25]],
+                &[[0.0, 0.0, 1.0]],
+                None,
+                None,
+                Some(&[0.01]),
+                2.0,
+                &FusionWeighting {
+                    mode: WeightingMode::Tukey { c_mm: 0.01 },
+                    ..FusionWeighting::UNIFORM
+                },
+            )
+            .unwrap();
         let voxel = volume.get_voxel([0, 0, 0]).unwrap();
-        assert!(!voxel.synthetic, "a repair is not prior evidence against the first measurement");
+        assert!(
+            !voxel.synthetic,
+            "a repair is not prior evidence against the first measurement"
+        );
         assert_eq!(voxel.obs_frames, 1);
         assert_eq!(volume.sample_world_signed_mm([0.5; 3]), Some(0.25));
     }
@@ -2546,7 +2742,8 @@ mod tests {
             for offset in [-0.51, -0.49, 0.0, 0.49, 0.51] {
                 let mut vol = TsdfVolume::new(mm);
                 let x = offset * f64::from(mm);
-                vol.integrate_points_world(&[[x, x, 0.]], &[[0., 0., 1.]], None, None, 2.).unwrap();
+                vol.integrate_points_world(&[[x, x, 0.]], &[[0., 0., 1.]], None, None, 2.)
+                    .unwrap();
                 let mesh = vol.extract_mesh(1.);
                 assert!(!mesh.vertices.is_empty(), "mm={mm} offset={offset}");
                 assert!(mesh.vertices.iter().all(|v| v[2].abs() < 1e-6));
@@ -2701,11 +2898,24 @@ mod saturation_tests {
                 ..Default::default()
             })
         };
-        assert!(extract(&after.vertices).vertices.iter().any(|v| v[0].abs() < 1. && v[1].abs() < 1.));
-        let cut: Vec<_> = after.vertices.iter().copied().filter(|v| v[0] >= 8.).collect();
+        assert!(
+            extract(&after.vertices)
+                .vertices
+                .iter()
+                .any(|v| v[0].abs() < 1. && v[1].abs() < 1.)
+        );
+        let cut: Vec<_> = after
+            .vertices
+            .iter()
+            .copied()
+            .filter(|v| v[0] >= 8.)
+            .collect();
         let cropped = extract(&cut);
         assert!(!cropped.vertices.is_empty());
-        assert!(cropped.vertices.iter().all(|v| v[0] >= 6.), "detached marker fill after cut");
+        assert!(
+            cropped.vertices.iter().all(|v| v[0] >= 6.),
+            "detached marker fill after cut"
+        );
         assert_eq!(vol.extract_mesh(2.).vertices, after.vertices);
         for (v, c) in center_verts {
             assert!(
@@ -2898,25 +3108,58 @@ mod saturation_tests {
 
     #[test]
     fn metric_noise_rejects_isolated_or_same_frame_but_accepts_supported_fine_hits() {
-        let mut v=TsdfVolume::new(0.1);
-        let hit=Voxel{weight:1.,obs_frames:1,last_seen:7,..Default::default()};
+        let mut v = TsdfVolume::new(0.1);
+        let hit = Voxel {
+            weight: 1.,
+            obs_frames: 1,
+            last_seen: 7,
+            ..Default::default()
+        };
         v.set_metric_noise(true);
-        assert!(!v.supported([0;3],hit,2.,2));
-        for k in [[1,0,0],[0,1,0]] {v.insert_voxel(k,hit);}
-        assert!(!v.supported([0;3],hit,2.,2));
-        for k in [[1,0,0],[0,1,0]] {v.insert_voxel(k,Voxel{last_seen:8,..hit});}
-        assert!(v.supported([0;3],hit,2.,2));
+        assert!(!v.supported([0; 3], hit, 2., 2));
+        for k in [[1, 0, 0], [0, 1, 0]] {
+            v.insert_voxel(k, hit);
+        }
+        assert!(!v.supported([0; 3], hit, 2., 2));
+        for k in [[1, 0, 0], [0, 1, 0]] {
+            v.insert_voxel(
+                k,
+                Voxel {
+                    last_seen: 8,
+                    ..hit
+                },
+            );
+        }
+        assert!(v.supported([0; 3], hit, 2., 2));
+        for k in [[1, 0, 0], [0, 1, 0]] {
+            v.insert_voxel(
+                k,
+                Voxel {
+                    last_seen: 8,
+                    weight: 0.001,
+                    ..hit
+                },
+            );
+        }
+        assert!(!v.supported([0; 3], hit, 2., 2));
         v.set_metric_noise(false);
-        assert!(!v.supported([0;3],hit,2.,2));
+        assert!(!v.supported([0; 3], hit, 2., 2));
     }
 
     #[test]
     fn metric_noise_area_not_triangle_count() {
-        let mut mesh=TsdfMesh::default();
-        mesh.vertices=vec![[0.,0.,0.],[1.,0.,0.],[0.,1.,0.],[2.,0.,0.],[2.01,0.,0.],[2.,0.01,0.]];
-        mesh.indices=vec![[0,1,2],[3,4,5]];
+        let mut mesh = TsdfMesh::default();
+        mesh.vertices = vec![
+            [0., 0., 0.],
+            [1., 0., 0.],
+            [0., 1., 0.],
+            [2., 0., 0.],
+            [2.01, 0., 0.],
+            [2., 0.01, 0.],
+        ];
+        mesh.indices = vec![[0, 1, 2], [3, 4, 5]];
         mesh.filter_metric_islands();
-        assert_eq!(mesh.indices.len(),1);
+        assert_eq!(mesh.indices.len(), 1);
     }
 
     #[test]
@@ -3106,6 +3349,10 @@ mod saturation_tests {
             .get_voxel([0, 0, 0])
             .expect("center voxel should be filled");
         assert!(center_vox.synthetic);
+        assert_eq!(
+            center_vox.obs_frames, 0,
+            "fill is renderable but unmeasured"
+        );
 
         // Drain dirty chunks; repeated dirty fill with no new scans is a no-op.
         let dirty = vol.take_dirty_chunks();

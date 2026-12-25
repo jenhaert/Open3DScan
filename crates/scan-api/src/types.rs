@@ -544,6 +544,15 @@ pub struct PointCloudBuffer {
     pub revision: u64,
 }
 
+impl PointCloudBuffer {
+    /// Only index quality by point when the two arrays belong to the same layout.
+    pub fn aligned_quality(&self) -> Option<&[f32]> {
+        self.quality
+            .as_deref()
+            .filter(|q| q.len() == self.positions.len())
+    }
+}
+
 /// Flat GPU-ready triangle/quad mesh buffers.
 #[derive(Debug, Clone, Default)]
 pub struct MeshBuffer {
@@ -1095,8 +1104,20 @@ pub struct LiveVoxelPreview {
     pub cells: std::sync::Arc<[LiveVoxelDiagnostic]>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct ReplayFrames {
+    pub used: usize,
+    pub untracked: usize,
+    pub correlated: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct VoxelPreview {
+    pub replay_frames: Option<ReplayFrames>,
+    pub method: crate::ReplayMethod,
+    /// Actual grid extrema, not requested limits or a precision estimate.
+    pub effective_mm: [f32; 2],
+    pub rejected: Option<u64>,
     pub project_epoch: u64,
     pub node: SceneNodeId,
     pub cells: std::sync::Arc<[VoxelDisplayCell]>,

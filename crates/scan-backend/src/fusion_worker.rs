@@ -443,7 +443,8 @@ fn fusion_thread_main(
                             FusionField::Adaptive(_) => Duration::from_secs(1),
                         };
                         // Never throttle integration or the final publication.
-                        let ms = crate::current_preview_profile().mesh_ms(interval.as_millis() as u64);
+                        let ms =
+                            crate::current_preview_profile().mesh_ms(interval.as_millis() as u64);
                         t.elapsed() >= Duration::from_millis(ms)
                     })
                 {
@@ -542,12 +543,14 @@ pub(crate) mod capture_stop_tests {
     fn adaptive_noise_preserves_confirmed_fine_cloud_on_stop() {
         let mut volume = TsdfVolume::new(0.02);
         volume.set_metric_noise(true);
-        let points: Vec<_> = (0..4).flat_map(|x| (0..4).map(move |y| {
-            [x as f64 * 0.02, y as f64 * 0.02, 0.0]
-        })).collect();
+        let points: Vec<_> = (0..4)
+            .flat_map(|x| (0..4).map(move |y| [x as f64 * 0.02, y as f64 * 0.02, 0.0]))
+            .collect();
         let normals = vec![[0., 0., 1.]; points.len()];
         for _ in 0..2 {
-            volume.integrate_points_world(&points, &normals, None, None, 2.).unwrap();
+            volume
+                .integrate_points_world(&points, &normals, None, None, 2.)
+                .unwrap();
         }
         let preview = volume.extract_mesh_filtered(2., 2, 0);
         assert!(!preview.indices.is_empty());
@@ -593,7 +596,9 @@ pub(crate) mod capture_stop_tests {
     #[test]
     fn manual_detail_worker_pins_hits_across_queued_switch() {
         let mut fusion = FusionWorker::new(0.5);
-        fusion.reset_adaptive(LiveAdaptiveConfig::default()).unwrap();
+        fusion
+            .reset_adaptive(LiveAdaptiveConfig::default())
+            .unwrap();
         for i in 0..3 {
             let mut job = adaptive_test_job(i);
             job.manual_mode = true;
@@ -605,7 +610,11 @@ pub(crate) mod capture_stop_tests {
         let preview = fusion.poll_inbox();
         assert!(preview.adaptive_counts.unwrap().fine_leaves > 0);
         let cells = preview.latest_surface.unwrap().live_cells.unwrap();
-        assert!(cells.iter().any(|c| c.cell.size_mm == 0.25 && c.reason == "manual detail"));
+        assert!(
+            cells
+                .iter()
+                .any(|c| c.cell.size_mm == 0.25 && c.reason == "manual detail")
+        );
     }
 
     #[test]
@@ -624,18 +633,25 @@ pub(crate) mod capture_stop_tests {
         let surface = preview.latest_surface.unwrap();
         assert_eq!(surface.point_spacing_mm, 0.5);
         assert!(surface.vertex_count > 0);
-        assert!(surface.vertex_count<=preview.adaptive_counts.unwrap().coarse_leaves);
+        assert!(surface.vertex_count <= preview.adaptive_counts.unwrap().coarse_leaves);
         assert!(surface.quality.is_empty());
         let cells = surface.live_cells.unwrap();
         assert!(!cells.is_empty() && cells.len() <= scan_api::LIVE_CELL_LIMIT);
-        assert!(cells.iter().all(|c| c.cell.size_mm == 0.5 && !c.cell.fine
-            && c.sigma_mm.is_none() && !c.reason.is_empty()));
+        assert!(cells.iter().all(|c| c.cell.size_mm == 0.5
+            && !c.cell.fine
+            && c.sigma_mm.is_none()
+            && !c.reason.is_empty()));
         assert!(cells.iter().any(|c| c.frames == 2));
         let answer = fusion.request_final(Vec::new(), 1.0, 2, 0);
         let mesh = answer.recv_timeout(Duration::from_secs(10)).unwrap().mesh;
         assert!(!mesh.indices.is_empty());
         assert!(mesh.vertices.iter().all(|p| (p[2] - 0.13).abs() < 1e-5));
-        assert!(mesh.quality.is_empty());
+        assert_eq!(mesh.quality.len(), mesh.vertices.len());
+        assert!(
+            mesh.stats
+                .iter()
+                .all(|v| v.obs_frames == 2. && v.weight > 0.)
+        );
         let counts = preview.adaptive_counts.unwrap();
         assert_eq!(counts.fine_leaves, 0);
         assert_eq!(fusion.voxel_count(), counts.samples);
@@ -652,19 +668,22 @@ pub(crate) mod capture_stop_tests {
 
     #[test]
     fn shift_rejection_counter_survives_poll_and_clears_on_reset() {
-        let mut f=FusionWorker::new(0.5);
-        f.inbox.lock().unwrap().shift_rejections=3;
-        assert_eq!(f.poll_inbox().shift_rejections,3);
-        assert_eq!(f.poll_inbox().shift_rejections,3);
+        let mut f = FusionWorker::new(0.5);
+        f.inbox.lock().unwrap().shift_rejections = 3;
+        assert_eq!(f.poll_inbox().shift_rejections, 3);
+        assert_eq!(f.poll_inbox().shift_rejections, 3);
         f.reset_adaptive(Default::default()).unwrap();
         assert!(f.share_volume().is_none());
-        assert_eq!(f.poll_inbox().shift_rejections,0);
+        assert_eq!(f.poll_inbox().shift_rejections, 0);
     }
 
     #[test]
     fn adaptive_capacity_warning_stays_set_until_a_new_volume() {
         let mut fusion = FusionWorker::new(0.5);
-        let config = LiveAdaptiveConfig { max_frame_points: 1, ..Default::default() };
+        let config = LiveAdaptiveConfig {
+            max_frame_points: 1,
+            ..Default::default()
+        };
         fusion.reset_adaptive(config).unwrap();
         assert!(fusion.try_integrate(adaptive_test_job(0)));
         assert!(fusion.share_volume().is_none()); // Barrier.
@@ -741,7 +760,9 @@ fn process_integrate_job(
         FusionField::Fixed(volume) => volume,
         FusionField::Adaptive(field) => {
             let start = Instant::now();
-            if let Some(mib) = job.budget_mib { field.update_budget(mib); }
+            if let Some(mib) = job.budget_mib {
+                field.update_budget(mib);
+            }
             field.set_metric_noise(job.noise == scan_api::NoiseFilter::Adaptive);
             let result = match job.view_dirs.as_deref() {
                 Some(rays) if rays.len() == job.points.len() => field.integrate_controlled(
@@ -793,15 +814,19 @@ fn process_integrate_job(
     }
     let mut volume = volume.lock().unwrap_or_else(|e| e.into_inner());
     volume.set_metric_noise(job.noise == scan_api::NoiseFilter::Adaptive);
-    let prune = job.noise == scan_api::NoiseFilter::Classic && job.min_obs_frames > 1
-        && job.frame_index > 0 && job.frame_index.is_multiple_of(120);
+    let prune = job.noise == scan_api::NoiseFilter::Classic
+        && job.min_obs_frames > 1
+        && job.frame_index > 0
+        && job.frame_index.is_multiple_of(120);
     if prune {
         volume.prune_noise_voxels(job.min_weight, 180);
     }
     // Never tighten geometric filtering under memory pressure.
-    if volume.voxel_count() >= job.max_voxels || job.budget_mib.is_some_and(|mb| {
-        volume.chunk_bytes() as u64 >= u64::from(mb)*1024*1024
-    }) {
+    if volume.voxel_count() >= job.max_voxels
+        || job
+            .budget_mib
+            .is_some_and(|mb| volume.chunk_bytes() as u64 >= u64::from(mb) * 1024 * 1024)
+    {
         let count = volume.voxel_count();
         voxel_count.store(count, Ordering::Relaxed);
         if let Ok(mut guard) = inbox.lock() {
@@ -833,8 +858,15 @@ fn process_integrate_job(
     voxel_count.store(volume.voxel_count(), Ordering::Relaxed);
     // A job refused for capacity, a full queue or a TSDF error is not an edit step.
     if let Some(stamp) = job.timeline {
-        stamp.log.lock().unwrap().push(stamp.timestamp, prune, job.points, job.normals,
-            job.colors, stamp.markers, stamp.laser);
+        stamp.log.lock().unwrap().push(
+            stamp.timestamp,
+            prune,
+            job.points,
+            job.normals,
+            job.colors,
+            stamp.markers,
+            stamp.laser,
+        );
     }
     if let Ok(mut guard) = inbox.lock() {
         guard.fusion_elapsed.push(elapsed);
@@ -842,12 +874,17 @@ fn process_integrate_job(
     *pending_surface_params = Some((job.min_weight, job.min_obs_frames));
 }
 
-fn adaptive_cells(field: &LiveAdaptiveTsdf, mesh: &TsdfMesh) -> Option<Arc<[scan_api::LiveVoxelDiagnostic]>> {
+fn adaptive_cells(
+    field: &LiveAdaptiveTsdf,
+    mesh: &TsdfMesh,
+) -> Option<Arc<[scan_api::LiveVoxelDiagnostic]>> {
     if mesh.vertices.is_empty() {
         return None;
     }
     Some(
-        field.diagnostics(scan_api::LIVE_CELL_LIMIT).into_iter()
+        field
+            .diagnostics(scan_api::LIVE_CELL_LIMIT)
+            .into_iter()
             .map(|d| scan_api::LiveVoxelDiagnostic {
                 cell: scan_api::VoxelDisplayCell {
                     min_mm: d.center_mm.map(|v| v - 0.5 * d.voxel_mm),
@@ -949,13 +986,17 @@ fn run_publish_final(
     // as the preview: triangle area is not a validity test for sparse points.
     // Mesh-only island cleanup would compact away even confirmed laser hits.
     let mut mesh = volume.extract_mesh_filtered(min_weight, min_obs_frames, min_component_tris);
-    if mesh.vertices.is_empty() && min_weight == 2.0 && min_component_tris==12 {
+    if mesh.vertices.is_empty() && min_weight == 2.0 && min_component_tris == 12 {
         if !marker_holes.is_empty() {
             volume.fill_marker_holes(marker_holes, 1.0);
         }
         mesh = volume.extract_mesh(1.0);
     }
-    FinalSurface { mesh, elapsed: start.elapsed(), live_cells: None }
+    FinalSurface {
+        mesh,
+        elapsed: start.elapsed(),
+        live_cells: None,
+    }
 }
 
 fn adaptive_mesh(
@@ -966,8 +1007,11 @@ fn adaptive_mesh(
     // Adaptive uses metric radial weights and no synthetic marker-hole splats.
     // Fixed-volume weight thresholds are not portable; enforce frame support.
     let mut mesh = field.extract(u32::from(min_obs_frames));
-    if field.metric_noise_enabled() { mesh.filter_metric_islands(); }
-    else { mesh.remove_small_components(min_component_tris.max(1)); }
+    if field.metric_noise_enabled() {
+        mesh.filter_metric_islands();
+    } else {
+        mesh.remove_small_components(min_component_tris.max(1));
+    }
     mesh.colors.resize(mesh.vertices.len(), [180, 180, 180]);
     mesh
 }

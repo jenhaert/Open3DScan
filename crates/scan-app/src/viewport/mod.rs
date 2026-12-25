@@ -118,10 +118,14 @@ impl ViewportWidget {
         time_secs: f64,
         show_selection_tools: bool,
         interaction: &mut ViewportInteraction,
+        prefs: &crate::preferences::Preferences,
     ) -> Rect {
+        let shading = toolbar::ShadingControls::new(snap, prefs, backend, &interaction.split_align);
         if interaction.split_align.active {
             self.clear_active_stroke();
-            self.ui_split_align(ui, render_state, backend, snap, interaction)
+            let rect = self.ui_split_align(ui, render_state, backend, snap, interaction, shading.mode);
+            shading.split_toolbar(ui, rect, commands);
+            rect
         } else {
             self.ui_single(
                 ui,
@@ -132,6 +136,7 @@ impl ViewportWidget {
                 time_secs,
                 show_selection_tools,
                 interaction,
+                shading,
             )
         }
     }

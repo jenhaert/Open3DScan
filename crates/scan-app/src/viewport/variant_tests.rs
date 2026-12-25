@@ -74,11 +74,33 @@ fn viewport_frame(
                 0.0,
                 false,
                 &mut interaction,
+                &Default::default(),
             );
         },
     );
     out.textures_delta.clear();
     assert!(commands.is_empty());
+}
+
+#[test]
+fn quality_view_fallback_preserves_preview_and_deviation_modes() {
+    let prefs = crate::preferences::Preferences::default();
+    let split = crate::interaction::SplitAlignState::default();
+    let backend = scan_backend::MockScannerBackend::new();
+    let mode = |snap: &AppStateSnapshot| {
+        toolbar::ShadingControls::new(snap, &prefs, &backend, &split).mode
+    };
+    let mut snap = AppStateSnapshot {
+        shading_mode: ShadingMode::ScanQuality,
+        ..Default::default()
+    };
+    assert_eq!(mode(&snap), ShadingMode::Solid);
+    snap.timeline_preview = Some((SceneNodeId(1), Default::default()));
+    assert_eq!(mode(&snap), ShadingMode::VertexColor);
+    assert_eq!(snap.shading_mode, ShadingMode::ScanQuality);
+    snap.timeline_preview = None;
+    snap.shading_mode = ShadingMode::DeviationHeatmap;
+    assert_eq!(mode(&snap), ShadingMode::DeviationHeatmap);
 }
 
 #[test]

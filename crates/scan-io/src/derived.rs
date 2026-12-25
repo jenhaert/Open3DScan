@@ -7,7 +7,7 @@
 //! measurement uncertainty, normals, poses, and tracking quality.
 //!
 //! Layout (little-endian):
-//! - Header: 8-byte magic `RAPTDERV` + `u32` version (`1`) + `u32` record count
+//! - Header: 8-byte magic `RAPTDERV` + `u32` version (1..=3) + `u32` record count
 //!   + `u64` raw file size + `u32` raw CRC32 + `u16` raw-name length + raw name
 //! - Records: `u8` kind (`1 = Frame`) + `u32` payload length + payload + `u32`
 //!   payload CRC32 (IEEE). The reader verifies every CRC and the record count;
@@ -16,7 +16,10 @@
 use std::io::{self, Read, Seek, SeekFrom, Write};
 
 pub const DERV_MAGIC: &[u8; 8] = b"RAPTDERV";
-pub const DERV_VERSION: u32 = 2;
+pub const DERV_VERSION: u32 = 3;
+const MAX_FRAME_POINTS: usize = 1_200_000;
+mod laser;
+pub use laser::{LaserEvidence, LaserSample, Registration};
 
 const RECORD_FRAME: u8 = 1;
 
@@ -73,15 +76,22 @@ pub struct FrameDerived {
     /// Triangulated surface points in the scanner frame.
     pub points: Vec<[f32; 3]>,
     /// Per-point measurement standard uncertainty in mm (σ source for
-    /// `integrate_points_world_weighted`). Same length as `points`, or empty when unknown (v2 explicit absence).
+    /// `integrate_points_world_weighted`). Zero denotes an unknown entry, not a
+    /// valid fusion input. Same length as `points`, or empty when unknown (v2+).
     pub sigmas_mm: Vec<f32>,
     /// Per-point surface normals. Same length as `points`, or empty when unavailable (v2).
     pub normals: Vec<[f32; 3]>,
 }
 
 impl FrameDerived {
-    fn encode(&self) -> io::Result<Vec<u8>> {
+    fn encode(&self, laser: Option<&LaserEvidence>) -> io::Result<Vec<u8>> {
         let n = self.points.len();
+        if self.sigmas_mm.iter().any(|s| !s.is_finite() || *s < 0.) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid sigma"));
+        }
+        if n > MAX_FRAME_POINTS {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "oversized frame"));
+        }
         if (!self.sigmas_mm.is_empty() && self.sigmas_mm.len() != n) || (!self.normals.is_empty() && self.normals.len() != n) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -96,7 +106,7 @@ impl FrameDerived {
         }
         p.extend_from_slice(&self.tracking_quality.to_le_bytes());
         p.extend_from_slice(&(n as u32).to_le_bytes());
-        p.push(u8::from(!self.sigmas_mm.is_empty()) | (u8::from(!self.normals.is_empty()) << 1));
+        p.push(u8::from(!self.sigmas_mm.is_empty()) | (u8::from(!self.normals.is_empty()) << 1) | (u8::from(laser.is_some()) << 2));
         for pt in &self.points {
             for c in pt {
                 p.extend_from_slice(&c.to_le_bytes());
@@ -110,10 +120,11 @@ impl FrameDerived {
                 p.extend_from_slice(&c.to_le_bytes());
             }
         }
+        if let Some(l) = laser { l.append(self, &mut p)?; }
         Ok(p)
     }
 
-    fn decode(payload: &[u8], version: u32) -> io::Result<Self> {
+    fn decode(payload: &[u8], version: u32) -> io::Result<(Self, Option<LaserEvidence>)> {
         fn take<'a>(p: &mut &'a [u8], n: usize) -> io::Result<&'a [u8]> {
             if p.len() < n {
                 return Err(io::Error::new(
@@ -138,35 +149,39 @@ impl FrameDerived {
         let tracking_quality = f32_at(&mut p)?;
         let n = u32::from_le_bytes(take(&mut p, 4)?.try_into().unwrap()) as usize;
         // Hard bound: 32 MiB payload implies at most ~1.2 M points.
-        if n > 1_200_000 {
+        if n > MAX_FRAME_POINTS {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "FrameDerived point count exceeds bound",
             ));
         }
         let flags = if version >= 2 { take(&mut p, 1)?[0] } else { 3 };
-        if flags > 3 { return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid attribute presence flags")); }
+        if flags > 3 && !(version == 3 && flags == 4) { return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid attribute presence flags")); }
         let has_sigmas = flags & 1 != 0;
         let has_normals = flags & 2 != 0;
         let mut points = Vec::with_capacity(n);
         for _ in 0..n {
             points.push([f32_at(&mut p)?, f32_at(&mut p)?, f32_at(&mut p)?]);
         }
-        let mut sigmas_mm = Vec::with_capacity(n);
+        let mut sigmas_mm = Vec::with_capacity(if has_sigmas { n } else { 0 });
         for _ in 0..if has_sigmas { n } else { 0 } {
-            sigmas_mm.push(f32_at(&mut p)?);
+            let sigma = f32_at(&mut p)?;
+            if !sigma.is_finite() || sigma < 0. {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid sigma"));
+            }
+            sigmas_mm.push(sigma);
         }
-        let mut normals = Vec::with_capacity(n);
+        let mut normals = Vec::with_capacity(if has_normals { n } else { 0 });
         for _ in 0..if has_normals { n } else { 0 } {
             normals.push([f32_at(&mut p)?, f32_at(&mut p)?, f32_at(&mut p)?]);
         }
-        if !p.is_empty() {
+        if flags != 4 && !p.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "trailing bytes in FrameDerived payload",
             ));
         }
-        Ok(Self {
+        let frame = Self {
             frame_seq,
             timestamp_us,
             pose,
@@ -174,7 +189,9 @@ impl FrameDerived {
             points,
             sigmas_mm,
             normals,
-        })
+        };
+        let laser = (flags == 4).then(|| LaserEvidence::decode(&frame,p)).transpose()?;
+        Ok((frame,laser))
     }
 }
 
@@ -210,7 +227,7 @@ impl<W: Write + Seek> DerivedWriter<W> {
     /// recording this data derives from (name, size, CRC32 of its full content).
     pub fn create(mut inner: W, raw: &RawReference) -> io::Result<Self> {
         let name_bytes = raw.name.as_bytes();
-        if name_bytes.len() > u16::MAX as usize {
+        if name_bytes.len() > 1024 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "raw reference name too long",
@@ -230,8 +247,12 @@ impl<W: Write + Seek> DerivedWriter<W> {
     }
 
     pub fn write_record(&mut self, rec: &DerivedRecord) -> io::Result<()> {
+        self.write_observed(rec, None)
+    }
+
+    pub fn write_observed(&mut self, rec: &DerivedRecord, laser: Option<&LaserEvidence>) -> io::Result<()> {
         let (kind, payload) = match rec {
-            DerivedRecord::Frame(f) => (RECORD_FRAME, f.encode()?),
+            DerivedRecord::Frame(f) => (RECORD_FRAME, f.encode(laser)?),
         };
         self.inner.write_all(&[kind])?;
         self.inner
@@ -287,7 +308,7 @@ impl<R: Read> DerivedReader<R> {
         let mut u32b = [0u8; 4];
         inner.read_exact(&mut u32b)?;
         let version = u32::from_le_bytes(u32b);
-        if version != 1 && version != DERV_VERSION {
+        if !(1..=DERV_VERSION).contains(&version) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("unsupported .raptor-derv version {version}"),
@@ -329,6 +350,11 @@ impl<R: Read> DerivedReader<R> {
     /// Next record; verifies the per-record CRC. `Ok(None)` requires that the
     /// declared record count was fully read — a short file is an error.
     pub fn next_record(&mut self) -> io::Result<Option<DerivedRecord>> {
+        Ok(self.next_observed()?.map(|(record, _)| record))
+    }
+
+    /// Full fidelity read. Legacy frames carry no stripe provenance.
+    pub fn next_observed(&mut self) -> io::Result<Option<(DerivedRecord, Option<LaserEvidence>)>> {
         if self.records_read >= self.expected_records {
             // Any trailing bytes after the declared count are corruption.
             let mut probe = [0u8; 1];
@@ -373,7 +399,10 @@ impl<R: Read> DerivedReader<R> {
             ));
         }
         let rec = match kind_b[0] {
-            RECORD_FRAME => DerivedRecord::Frame(FrameDerived::decode(&payload, self.version)?),
+            RECORD_FRAME => {
+                let (frame, laser) = FrameDerived::decode(&payload, self.version)?;
+                (DerivedRecord::Frame(frame), laser)
+            }
             other => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,

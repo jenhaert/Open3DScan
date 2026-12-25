@@ -13,6 +13,7 @@ fn stroke(xs: &[f32], additive: bool, shift: bool, switch_project: bool) -> Vec<
     view.main_pane.camera.target = cloud.positions[0];
     view.selection_additive = additive;
     let ctx = egui::Context::default();
+    let prefs = crate::preferences::Preferences::default();
     let mut commands = Vec::new();
     let modifiers = Modifiers {
         shift,
@@ -51,6 +52,7 @@ fn stroke(xs: &[f32], additive: bool, shift: bool, switch_project: bool) -> Vec<
                     0.0,
                     true,
                     &mut ViewportInteraction::default(),
+                    &prefs,
                 );
             },
         );
