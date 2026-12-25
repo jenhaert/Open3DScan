@@ -2372,7 +2372,21 @@ impl LiveScannerBackend {
                 if self.session.is_some() {
                     return Err("Stop scanning before project operations".into());
                 }
-                if self.capture_finish.is_some() || (self.final_surface.is_some() && (self.scan_used_adaptive || self.active_scan_node.is_some_and(|id|self.store.timelines.contains_key(&id)))) {
+                // Even scans without a timeline acquire their immutable source
+                // only when the final surface replaces the live preview.
+                if self.final_surface.is_some() && self.capture_finish.is_none()
+                    && !self.scan_used_adaptive
+                    && self.active_scan_node.is_some_and(|id| !self.store.timelines.contains_key(&id))
+                    && matches!(cmd, scan_api::ProjectCmd::SaveProject(_))
+                {
+                    // Preserve immediate Save after Stop for fixed-grid RAW
+                    // captures. Queue a barrier behind the final extraction.
+                    self.fusion.flush_final();
+                    let _ = self.fusion.share_volume();
+                    self.poll_fusion_updates();
+                    self.poll_final_surface();
+                }
+                if self.capture_finish.is_some() || self.final_surface.is_some() {
                     return Err("Aufnahme oder Oberfläche wird noch abgeschlossen".into());
                 }
                 let epoch=self.state.project_epoch;

@@ -415,6 +415,22 @@ impl SceneTreePanel {
                                 });
                             });
                             }).body(|ui| node_details(ui, ctx.snap, node, ctx.commands));
+                        if node.kind == SceneNodeKind::PointCloud
+                            && let Some(original) = ctx.snap.cloud_originals.iter().find(|o| o.node == node.id) {
+                            ui.push_id(("original", ctx.snap.project_epoch, node.id.0), |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.add_space(18.0);
+                                    let name = if original.from_scan { "Original" } else if de { "Ausgangsstand" } else { "Baseline" };
+                                    ui.label(RichText::new(format!("{name} · {} · {}", original.points, if de { "schreibgeschützt" } else { "read-only" })).size(11.0).color(TEXT_MUTED));
+                                    let enabled = ctx.snap.active_job.is_none() && !crate::app::capture_active(ctx.snap);
+                                    if ui.add_enabled(enabled, egui::Button::new(if de { "Klonen" } else { "Clone" }))
+                                        .on_hover_text(if de { "Unveränderten Ausgangsstand als neue aktive Arbeitskopie anlegen; bearbeitete Wolke ausblenden." } else { "Create an active working copy of the unchanged source; hide the edited cloud." })
+                                        .on_disabled_hover_text(if de { "Kein Ausgangsstand verfügbar oder Vorgang läuft." } else { "No source available or an operation is running." }).clicked() {
+                                        ctx.commands.push(UiCommand::Project(scan_api::ProjectCmd::CloneOriginal { node: node.id, epoch: ctx.snap.project_epoch }));
+                                    }
+                                });
+                            });
+                        }
                     }
                         });
                     }

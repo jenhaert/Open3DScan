@@ -10,6 +10,7 @@ mod metrology;
 mod precision;
 mod features;
 mod project;
+mod originals;
 #[cfg(test)]
 pub(crate) mod metrology_fit_tests;
 #[cfg(test)]
@@ -105,6 +106,7 @@ pub fn handle_edit_cmd(
 
 #[derive(Clone)]
 pub(crate) struct SceneSnapshot {
+    originals: originals::Originals,
     timelines: HashMap<SceneNodeId, crate::timeline::Shared>,
     label: String,
     volumes: HashMap<SceneNodeId, Arc<std::sync::Mutex<scan_slam::TsdfVolume>>>,
@@ -131,6 +133,7 @@ pub(crate) struct SceneSnapshot {
 /// Mutable scene store shared by both live and mock backends.
 #[derive(Default)]
 pub struct SceneStore {
+    originals: originals::Originals,
     pub(crate) timelines: HashMap<SceneNodeId, crate::timeline::Shared>,
     pub clouds: HashMap<SceneNodeId, Arc<PointCloudBuffer>>,
     pub meshes: HashMap<SceneNodeId, Arc<MeshBuffer>>,
@@ -252,6 +255,8 @@ impl SceneStore {
         let before = self.capture_snapshot(state, "Delete Node");
         state.scene.retain(|n| n.id != id);
         self.clouds.remove(&id);
+        self.originals.remove(&id);
+        state.cloud_originals.retain(|entry| entry.node != id);
         self.meshes.remove(&id);
         self.cross_sections.remove(&id);
         self.volumes.remove(&id);
@@ -301,6 +306,7 @@ impl SceneStore {
         label: impl Into<String>,
     ) -> SceneSnapshot {
         SceneSnapshot {
+            originals: self.originals.clone(),
             timelines: self.timelines.clone(),
             label: label.into(),
             volumes: self.volumes.clone(),
@@ -352,6 +358,7 @@ impl SceneStore {
         events: &mut Vec<BackendEvent>,
     ) {
         self.clouds = snap.clouds;
+        self.originals = snap.originals;
         self.volumes = snap.volumes;
         self.volume_poses = snap.volume_poses;
         self.merged_sources = snap.merged_sources;
@@ -359,6 +366,7 @@ impl SceneStore {
         self.meshes = snap.meshes;
         self.cross_sections = snap.cross_sections;
         state.scene = snap.scene;
+        self.refresh_originals(state);
         state.active_node = snap.active_node;
         state.markers = snap.markers;
         self.iterations = snap.iterations;

@@ -211,6 +211,35 @@ fn is_portable_archive(path: &std::path::Path) -> Result<bool, String> {
         .map_err(|e| format!("Open failed: {e}"))?;
     Ok(&magic == scan_io::archive::ARCHIVE_MAGIC)
 }
+fn encode_cloud(store: &SceneStore, id: SceneNodeId) -> Result<Vec<u8>, String> {
+    let sources = store.sources_for(id);
+    let mut data = super::sources::encode_sources(&sources).map_err(|e| e.to_string())?;
+    if let Some(log) = store.timelines.get(&id) && !data.is_empty() {
+        data = crate::timeline::pack(&data, &log.lock().unwrap()).map_err(|e| e.to_string())?;
+    }
+    if let Some(original) = store.original_to_save(id) {
+        data = original.encode(id, &sources, &data).map_err(|e| e.to_string())?;
+    }
+    Ok(data)
+}
+
+struct LoadedCloud {
+    sources: Vec<super::sources::TsdfSource>,
+    history: Option<crate::timeline::Shared>,
+    original: Option<super::originals::Original>,
+}
+
+fn decode_cloud(node: &ProjectNode) -> std::io::Result<LoadedCloud> {
+    use super::originals::Original;
+    let (data, original) = Original::split(SceneNodeId(node.id), &node.reconstruction)?;
+    if original.is_some() && node.kind != ProjectNodeKind::PointCloud {
+        return Err(std::io::Error::other("Original has no point-cloud owner"));
+    }
+    let (sources, history) = decode_scan(data)?;
+    let original = original.map(|bytes| Original::decode(bytes, &sources)).transpose()?;
+    Ok(LoadedCloud { sources, history, original })
+}
+
 fn decode_scan(data: &[u8]) -> std::io::Result<(Vec<super::sources::TsdfSource>, Option<crate::timeline::Shared>)> {
     if data.starts_with(crate::timeline::MAGIC) || data.starts_with(crate::timeline::LASER_MAGIC) {
         let (source, timeline) = crate::timeline::unpack(data)?;
@@ -264,7 +293,7 @@ fn import_portable_project(
             }
         }
         for node in &project.nodes {
-            decode_scan(&node.reconstruction)
+            decode_cloud(node)
                 .map_err(|e| format!("Invalid archived reconstruction: {e}"))?;
         }
         Ok(path)
@@ -275,6 +304,24 @@ fn import_portable_project(
     result
 }
 
+// Count through the real writer, including variable-length replay and archive data.
+#[derive(Default)]
+struct ByteCount(u64);
+impl Write for ByteCount {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.checked_add(data.len() as u64)
+            .ok_or_else(|| std::io::Error::other("Project size overflow"))?;
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+}
+
+fn serialized_size(project: &RaptorProject, metadata: &scan_io::project::ProjectCaptureMetadata) -> Result<u64, String> {
+    let mut counter = ByteCount::default();
+    project.save_with_metadata(&mut counter, metadata).map_err(|e| e.to_string())?;
+    Ok(counter.0)
+}
+
 pub fn handle_project_cmd(
     store: &mut SceneStore,
     state: &mut AppStateSnapshot,
@@ -282,12 +329,18 @@ pub fn handle_project_cmd(
     cmd: ProjectCmd,
 ) -> Result<(), String> {
     match cmd {
+        ProjectCmd::CloneOriginal { node, epoch } => {
+            store.clone_original(state, events, node, epoch)?;
+        }
         ProjectCmd::NewProject => {
             let epoch = state.project_epoch.checked_add(1).ok_or("Project generation exhausted")?;
             state.project_epoch = epoch;
             state.voxel_preview = None;
             store.capture_dependencies.clear();
             store.timelines.clear();
+            store.originals.clear();
+            state.cloud_originals.clear();
+            state.project_sizes = None;
             store.iterations.clear();
             store.iteration_base_path = None;
             store.clouds.clear();
@@ -317,9 +370,20 @@ pub fn handle_project_cmd(
             state.device.detected_markers = 0;
             push_log(state, events, LogLevel::Info, "Started new empty project");
         }
-        ProjectCmd::SaveProject(mut path) => {
-            if path.extension().is_none() {
-                path.set_extension("raptor-proj");
+        ProjectCmd::SaveProject(_) | ProjectCmd::SaveCompactCopy { .. } | ProjectCmd::EstimateProject { .. } => {
+            if let ProjectCmd::SaveCompactCopy { epoch, .. } | ProjectCmd::EstimateProject { epoch, .. } = &cmd
+                && *epoch != state.project_epoch
+            {
+                return Err("Project changed while saving".into());
+            }
+            let compact = matches!(cmd, ProjectCmd::SaveCompactCopy { .. });
+            if compact && state.scene.is_empty() {
+                return Err("A compact copy needs scene geometry".into());
+            }
+            let estimating = matches!(cmd, ProjectCmd::EstimateProject { .. });
+            let mut reconstruction_bytes = ByteCount::default();
+            if estimating {
+                state.project_sizes = None;
             }
             let mut proj = RaptorProject {
                 active_node_id: state.active_node.map(|id| id.0),
@@ -334,6 +398,18 @@ pub fn handle_project_cmd(
                     SceneNodeKind::CrossSection => ProjectNodeKind::CrossSection,
                 };
                 if let Some(cloud) = store.clouds.get(&node.id) {
+                    // While estimating, count and release one payload at a time.
+                    // The writer still counts the fixed u64 length prefix for
+                    // an empty reconstruction, so only add the payload bytes.
+                    let reconstruction = if compact {
+                        Vec::new()
+                    } else if estimating {
+                        reconstruction_bytes.write_all(&encode_cloud(store, node.id)?)
+                            .map_err(|e| e.to_string())?;
+                        Vec::new()
+                    } else {
+                        encode_cloud(store, node.id)?
+                    };
                     proj.nodes.push(ProjectNode {
                         id: node.id.0,
                         name: node.name.clone(),
@@ -363,11 +439,7 @@ pub fn handle_project_cmd(
                             .collect(),
                         deviation_mm: cloud.deviation_mm.clone(),
                         cross_section: Vec::new(),
-                        reconstruction: super::sources::encode_sources(&store.sources_for(node.id))
-                            .and_then(|data| match store.timelines.get(&node.id) {
-                                Some(log) if !data.is_empty() => crate::timeline::pack(&data, &log.lock().unwrap()),
-                                _ => Ok(data),
-                            }).map_err(|e| format!("Save reconstruction failed: {e}"))?,
+                        reconstruction,
                         quality: cloud.quality.clone(),
                         quads: Vec::new(),
                         iterations: store.iterations.get(&node.id).cloned().unwrap_or_default(),
@@ -431,14 +503,42 @@ pub fn handle_project_cmd(
                     validate_archived_result(node, iteration)?;
                 }
             }
+            let mut capture_metadata = if compact { Default::default() } else { metadata_for_save(store, state)? };
+            capture_metadata.cylinders = super::features::archive::encode(state, super::precision::encode(state)?)?;
+            absolutize_iteration_paths(&mut proj, store.iteration_base_path.as_deref().or(state.project_path.as_deref()));
+            let estimate = if let ProjectCmd::EstimateProject { request, .. } = cmd {
+                let full_bytes = serialized_size(&proj, &capture_metadata)?
+                    .checked_add(reconstruction_bytes.0).ok_or("Project size overflow")?;
+                Some((request, full_bytes))
+            } else { None };
+            if compact || estimate.is_some() {
+                for node in &mut proj.nodes {
+                    node.reconstruction.clear();
+                    node.iterations.clear();
+                }
+                capture_metadata = scan_io::project::ProjectCaptureMetadata {
+                    cylinders: capture_metadata.cylinders,
+                    ..Default::default()
+                };
+            }
+            if let Some((request, full_bytes)) = estimate {
+                state.project_sizes = Some(scan_api::ProjectSizes {
+                    request, full_bytes, compact_bytes: serialized_size(&proj, &capture_metadata)?,
+                });
+                return Ok(());
+            }
+            let mut path = match cmd {
+                ProjectCmd::SaveProject(path) | ProjectCmd::SaveCompactCopy { path, .. } => path,
+                _ => unreachable!(),
+            };
+            if path.extension().is_none() {
+                path.set_extension("raptor-proj");
+            }
             if let Some(parent) = path.parent()
                 && !parent.as_os_str().is_empty()
             {
                 std::fs::create_dir_all(parent).map_err(|e| format!("Save failed: {e}"))?;
             }
-            let mut capture_metadata = metadata_for_save(store, state)?;
-            capture_metadata.cylinders = super::features::archive::encode(state, super::precision::encode(state)?)?;
-            absolutize_iteration_paths(&mut proj, store.iteration_base_path.as_deref().or(state.project_path.as_deref()));
             // Unique, exclusively-created sibling staging never follows or clobbers
             // a stale .tmp path (including a symlink) from another process.
             use std::sync::atomic::{AtomicU64, Ordering};
@@ -474,6 +574,15 @@ pub fn handle_project_cmd(
                 format!("Save failed: {e}")
             })?;
             drop(writer);
+            if compact {
+                // Atomic create-if-absent: aliases, symlinks and racing writers cannot
+                // overwrite the full project. Never fall back to a replacing rename.
+                let result = std::fs::hard_link(&tmp_path, &path);
+                let _ = std::fs::remove_file(&tmp_path);
+                result.map_err(|e| format!("Choose a new file for the compact copy: {e}"))?;
+                push_log(state, events, LogLevel::Info, format!("Saved compact copy to {}", path.display()));
+                return Ok(());
+            }
             std::fs::rename(&tmp_path, &path).map_err(|e| {
                 let _ = std::fs::remove_file(&tmp_path);
                 format!("Save failed: {e}")
@@ -515,10 +624,14 @@ pub fn handle_project_cmd(
                 .ok_or("Load failed: no remaining node ID capacity")?;
             // Validate every reconstruction payload before replacing the scene.
             let mut reconstruction = std::collections::HashMap::new();
+            let mut originals = super::originals::Originals::new();
             let mut timelines = std::collections::HashMap::new();
             for node in &proj.nodes {
-                let (sources, history) = decode_scan(&node.reconstruction)
+                let LoadedCloud { sources, history, original } = decode_cloud(node)
                     .map_err(|e| format!("Load reconstruction failed: {e}"))?;
+                if let Some(original) = original {
+                    originals.insert(SceneNodeId(node.id), Arc::new(original));
+                }
                 if let Some(log) = history { timelines.insert(SceneNodeId(node.id),log); }
                 if !sources.is_empty() {
                     reconstruction.insert(SceneNodeId(node.id), sources);
@@ -591,6 +704,7 @@ pub fn handle_project_cmd(
             state.precision_preview = None;
             store.iteration_seq = store.iteration_seq.max(max_iter_id);
             state.project_epoch = epoch;
+            state.project_sizes = None;
             state.voxel_preview = None;
             store.clouds.clear();
             store.meshes.clear();
@@ -701,6 +815,8 @@ pub fn handle_project_cmd(
             }
             store.next_id = store.next_id.max(next_node);
             store.merged_sources = reconstruction;
+            // Legacy and compact files provide a baseline, never proof of a raw scan.
+            store.restore_originals(state, originals);
             store.timelines = timelines;
             store.iterations = iterations;
             store.iteration_base_path = Some(path.clone());

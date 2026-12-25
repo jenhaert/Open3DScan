@@ -379,6 +379,7 @@ impl ExportPanel {
                     can_save_project(ctx.snap),
                     egui::Button::new(tr(de, ("Speichern …", "Save…"))),
                 )
+                .on_hover_text(tr(de, ("Vollständiges Projekt inklusive Originalpunktwolken, TSDF und Messverlauf speichern; ohne externe Kameradateien.", "Save the full project including original clouds, TSDF and measurement history; excluding external camera files.")))
                 .on_disabled_hover_text(tr(de, ("Projekt ist leer.", "Project is empty.")))
                 .clicked()
             {

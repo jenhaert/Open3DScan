@@ -91,6 +91,7 @@ impl LiveScannerBackend {
     }
 
     pub(super) fn seal_history(&mut self, id: SceneNodeId) {
+        self.store.retain_original(&mut self.state, id, true);
         if let (Some(t), Some(cloud)) = (self.store.timelines.get(&id), self.store.clouds.get(&id))
         {
             t.lock().unwrap().geometry = geometry(cloud);
@@ -344,6 +345,7 @@ impl LiveScannerBackend {
         }
         self.store.clouds.insert(result, cloud.clone());
         crate::ops::update_node_cloud_stats(&mut self.state, result, &cloud);
+        self.store.retain_original(&mut self.state, result, false);
         self.state.active_node = Some(result);
         self.state.markers = cloud.markers.clone();
         self.state.device.detected_markers = cloud.markers.len();

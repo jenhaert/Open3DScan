@@ -14,6 +14,34 @@ fn finish(b: &mut LiveScannerBackend) {
 }
 
 #[test]
+fn original_cloud_waits_for_final_surface_even_without_timeline() {
+    let mut b = LiveScannerBackend::offline();
+    let id = b.store.alloc_id();
+    b.active_scan_node = Some(id);
+    b.store.clouds.insert(id, Arc::new(PointCloudBuffer::default()));
+    b.state.scene.push(SceneNode {
+        id, name: "No timeline".into(), kind: SceneNodeKind::PointCloud, visible: true,
+        locked: false, vertex_count: 0, triangle_count: 0,
+        bounds_mm: compute_bounds(&[]), transform: identity_mat4(),
+    });
+    let (tx, rx) = std::sync::mpsc::channel();
+    b.final_surface = Some((id, rx));
+    let estimate = UiCommand::Project(ProjectCmd::EstimateProject { request: 1, epoch: b.state.project_epoch });
+    assert!(b.send_inner(estimate.clone()).is_err());
+    assert!(b.state.cloud_originals.is_empty());
+    tx.send(FinalSurface {
+        mesh: scan_slam::tsdf::TsdfMesh { vertices: vec![[1., 2., 3.]], ..Default::default() },
+        ..Default::default()
+    }).unwrap();
+    b.poll_final_surface();
+    assert_eq!(b.state.cloud_originals[0].points, 1);
+    assert!(b.state.cloud_originals[0].from_scan);
+    b.send_inner(estimate).unwrap();
+    let sizes = b.state.project_sizes.unwrap();
+    assert!(sizes.full_bytes > sizes.compact_bytes);
+}
+
+#[test]
 fn density_balance_preserves_cleanup_and_alignment_after_reopen() {
     use scan_api::EditCmd;
     use std::sync::Mutex;
@@ -45,6 +73,7 @@ fn density_balance_preserves_cleanup_and_alignment_after_reopen() {
         point_spacing_mm: 0.5, ..Default::default()
     }));
     b.seal_history(id);
+    let uncut = b.store.clouds[&id].clone();
     b.send_inner(UiCommand::Edit(EditCmd::RemoveLowQualityPoints {
         target: id, min_quality: 0.18,
     })).unwrap();
@@ -88,6 +117,21 @@ fn density_balance_preserves_cleanup_and_alignment_after_reopen() {
     assert_eq!(copy.normals, aligned.normals);
     assert_eq!(copy.quality.as_ref().unwrap().len(), copy.positions.len());
     assert_eq!(b.store.sources_for(result)[0].pose, pose);
+    assert_eq!(b.store.clouds[&id].positions, aligned.positions);
+    b.send_inner(UiCommand::Project(ProjectCmd::CloneOriginal {
+        node: id, epoch: b.state.project_epoch,
+    })).unwrap();
+    let fork = b.state.active_node.unwrap();
+    assert_eq!(b.store.clouds[&fork].positions.len(), uncut.positions.len());
+    assert_eq!(b.store.clouds[&fork].positions, uncut.positions);
+    assert_eq!(b.store.clouds[&fork].quality, uncut.quality);
+    assert_eq!(b.store.clouds[&fork].normals, uncut.normals);
+    let source = &b.store.sources_for(fork)[0];
+    assert_eq!(source.pose, Pose3::identity());
+    assert_eq!(source.owners, uncut.positions);
+    assert!(Arc::ptr_eq(&source.volume, &b.store.sources_for(id)[0].volume));
+    assert!(source.volume.lock().unwrap().metric_noise_enabled());
+    assert!(!b.store.timelines.contains_key(&fork));
     assert_eq!(b.store.clouds[&id].positions, aligned.positions);
 }
 
