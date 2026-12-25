@@ -303,6 +303,14 @@ impl Default for LiveScannerBackend {
 }
 
 impl LiveScannerBackend {
+    pub(super) fn for_dashboard() -> Self {
+        let mut this = Self::disconnected();
+        this.idle_buttons_suspended = true;
+        // Discover on the first tick in Scan, not while browsing projects.
+        this.usb_poll_accum = 1.5;
+        this
+    }
+
     pub fn new() -> Self {
         let mut this = Self::disconnected();
         if let Err(error) = this.refresh_device() {
@@ -6401,6 +6409,16 @@ mod scheduling_tests {
         b.last_center_press = Some(Instant::now());
         b.update_discovery(vec![], true);
         assert!(b.last_button_seq.is_none() && b.last_center_press.is_none());
+    }
+
+    #[test]
+    fn dashboard_starts_without_discovery_or_idle_buttons() {
+        let mut b = LiveScannerBackend::for_dashboard();
+        assert!(b.idle_buttons_suspended && b.idle_hid.is_none());
+        assert!(b.arm_scanner().is_err());
+        assert!(b.refresh_device().is_err());
+        b.tick(2.0);
+        assert!(b.device.is_none() && b.session.is_none());
     }
 
     #[test]

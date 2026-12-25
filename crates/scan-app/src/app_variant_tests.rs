@@ -268,6 +268,70 @@ fn app_frame_events(
 }
 
 #[test]
+fn dashboard_only_releases_physical_start_on_successful_scan_navigation() {
+    let ctx = egui::Context::default();
+    let control = Arc::new(Mutex::new(Control::default()));
+    let state = Arc::new(Mutex::new(AppStateSnapshot::default()));
+    let mut app = RaptorStudioApp::new(
+        &eframe::CreationContext::_new_kittest(ctx.clone()),
+        Box::new(SnapshotBackend(state.clone(), control.clone())),
+        WindowState::default(), None,
+    ).with_dashboard();
+    app.dashboard = Some(dashboard::Dashboard::fixture("test.raptor-proj".into()));
+    let text = app_frame(&mut app, &ctx);
+    assert!(text.contains("Neuer Scan") || text.contains("New scan"));
+    assert!(control.lock().unwrap().suspension.is_empty());
+    control.lock().unwrap().fail_enqueue = true;
+    app.enter_scan(&app.backend.snapshot());
+    assert!(app.dashboard.is_some());
+    control.lock().unwrap().fail_enqueue = false;
+    app.enter_scan(&app.backend.snapshot());
+    assert!(app.dashboard.is_none());
+    assert_eq!(app.stage, WorkflowStage::Scan);
+    assert_eq!(control.lock().unwrap().suspension, [false, false]);
+    assert!(control.lock().unwrap().projects.is_empty());
+}
+
+#[test]
+fn dashboard_card_waits_for_confirmed_open_and_retries_after_failure() {
+    let ctx = egui::Context::default();
+    let state = Arc::new(Mutex::new(AppStateSnapshot::default()));
+    let control = Arc::new(Mutex::new(Control::default()));
+    let mut app = RaptorStudioApp::new(
+        &eframe::CreationContext::_new_kittest(ctx.clone()),
+        Box::new(SnapshotBackend(state.clone(), control.clone())),
+        WindowState::default(), None,
+    ).with_dashboard();
+    let path = PathBuf::from("/test/Prüfstück.raptor-proj");
+    app.dashboard = Some(dashboard::Dashboard::fixture(path.clone()));
+    app.settings.saved.language = crate::preferences::Language::English;
+    let press = |app: &mut RaptorStudioApp| {
+        let pos = app_frame_events(app, &ctx, vec![]).into_iter()
+            .find(|(t, _)| t == "Prüfstück").unwrap().1;
+        for pressed in [true, false] {
+            app_frame_events(app, &ctx, vec![egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE }]);
+        }
+    };
+    assert!(app_frame(&mut app, &ctx).contains("No preview available"));
+    press(&mut app);
+    assert!(matches!(control.lock().unwrap().projects.as_slice(), [ProjectCmd::OpenProject(p)] if *p == path));
+    assert!(app_frame(&mut app, &ctx).contains("My scans"));
+    press(&mut app);
+    state.lock().unwrap().active_job = Some(JobProgress { label: "Open".into(), fraction: None });
+    assert!(app_frame(&mut app, &ctx).contains("Opening project"));
+    press(&mut app);
+    assert_eq!(control.lock().unwrap().projects.len(), 2);
+    let mut opened = scan_backend::MockScannerBackend::new().snapshot();
+    opened.project_epoch = 1;
+    *state.lock().unwrap() = opened;
+    app_frame(&mut app, &ctx);
+    assert!(app.dashboard.is_none());
+    assert_eq!(app.stage, WorkflowStage::Edit);
+    assert!(control.lock().unwrap().suspension.is_empty());
+}
+
+#[test]
 fn calibration_release_retries_only_in_scan_until_accepted() {
     let ctx = egui::Context::default();
     let control = Arc::new(Mutex::new(Control::default()));

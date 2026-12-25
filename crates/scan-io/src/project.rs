@@ -7,6 +7,7 @@ use std::io::{self, Read, Write};
 use std::sync::Arc;
 
 mod color;
+pub mod preview;
 pub use color::{ColorKeyframe, ColorPixels};
 
 pub const PROJECT_MAGIC: &[u8; 8] = b"RAPTPRJ1";
@@ -1101,6 +1102,47 @@ mod tests {
             b.extend_from_slice(&0u32.to_le_bytes()); // cross-sections
         }
         b
+    }
+
+    #[test]
+    fn preview_reads_legacy_and_skips_empty_nodes_and_reconstruction() {
+        use std::io::Cursor;
+        for v in [1, 2] {
+            let p = preview::sample(Cursor::new(legacy_project(v))).unwrap().unwrap();
+            assert_eq!(p.positions, [[1.0, 2.0, 3.0]]);
+        }
+        let mut project = RaptorProject::load(legacy_project(2).as_slice()).unwrap();
+        let mut first = project.nodes[0].clone();
+        first.id = 1;
+        first.positions.clear();
+        first.reconstruction = vec![3; 1 << 20];
+        project.nodes.insert(0, first);
+        project.nodes[1].positions = (0..200_000).map(|i| [i as f32, 1., 0.]).collect();
+        let mut buf = vec![];
+        project.save(&mut buf).unwrap();
+        let p = preview::sample(Cursor::new(&buf)).unwrap().unwrap();
+        assert_eq!(p.count, 200_000);
+        assert!(p.positions.len() <= 65536 && p.positions.last().unwrap()[0] > 199_000.);
+        assert!(preview::sample(Cursor::new(&buf[..100])).is_err());
+        assert!(preview::sample(Cursor::new(b"not a project")).is_err());
+    }
+
+    #[test]
+    fn preview_prefers_visible_scans_and_ignores_invalid_points() {
+        let mut project = RaptorProject::load(legacy_project(2).as_slice()).unwrap();
+        let mut cloud = project.nodes[0].clone();
+        cloud.id = 42;
+        cloud.positions.push([f32::NAN; 3]);
+        project.nodes[0].kind = ProjectNodeKind::Mesh;
+        project.nodes.push(cloud);
+        for visible in [true, false] {
+            project.nodes[1].visible = visible;
+            let mut buf = Vec::new();
+            project.save(&mut buf).unwrap();
+            let sample = preview::sample(std::io::Cursor::new(buf)).unwrap().unwrap();
+            assert_eq!(sample.kind == ProjectNodeKind::PointCloud, visible);
+            assert_eq!(sample.positions, [[1.0, 2.0, 3.0]]);
+        }
     }
 
     #[test]

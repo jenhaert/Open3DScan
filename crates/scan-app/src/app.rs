@@ -44,6 +44,7 @@ use crate::window_state::WindowState;
 #[cfg(test)]
 #[path = "app_variant_tests.rs"]
 mod app_variant_tests;
+mod dashboard;
 pub(crate) mod ribbon;
 
 pub(crate) fn capture_active(s: &scan_api::AppStateSnapshot) -> bool {
@@ -100,6 +101,9 @@ pub struct RaptorStudioApp {
     show_camera_hud: bool,
     show_console: bool,
     project_dialog: Option<ProjectDialog>,
+    dashboard: Option<dashboard::Dashboard>,
+    recent_path: Option<PathBuf>,
+    track_projects: bool,
     viewport: ViewportWidget,
     interaction: ViewportInteraction,
     scene_tree: SceneTreePanel,
@@ -144,6 +148,9 @@ impl RaptorStudioApp {
             show_camera_hud: true,
             show_console: false,
             project_dialog: None,
+            dashboard: None,
+            recent_path: None,
+            track_projects: false,
             viewport,
             interaction: ViewportInteraction::default(),
             scene_tree: SceneTreePanel::default(),
@@ -517,6 +524,12 @@ impl eframe::App for RaptorStudioApp {
         self.backend.tick(dt);
         self.drain_events();
         let mut snap = self.backend.snapshot();
+        self.observe_project(&snap);
+        if self.dashboard.is_some() && self.show_dashboard(ui, &snap) {
+            paint_toasts(ui.ctx(), &self.toasts);
+            self.pace_frame(ui, &snap);
+            return;
+        }
         self.mesh_panel.sync_snapshot(&snap);
         if self.wizard.open {
             // No competing capture shortcuts or device selectors in the main window.
@@ -931,7 +944,21 @@ impl eframe::App for RaptorStudioApp {
 
         // 7. Non-blocking floating toast notifications
         paint_toasts(ui.ctx(), &self.toasts);
+        self.pace_frame(ui, &snap);
+    }
 
+    fn on_exit(&mut self) {
+        if self.smoke_frames_remaining.is_none() {
+            self.window_state.save();
+        }
+        if self.stage == WorkflowStage::Scan {
+            let _ = self.backend.send(UiCommand::Capture(CaptureCmd::StopScan));
+        }
+    }
+}
+
+impl RaptorStudioApp {
+    fn pace_frame(&mut self, ui: &egui::Ui, snap: &scan_api::AppStateSnapshot) {
         // Profile-paced live UI; input and notifications remain responsive; 4 Hz background polling when idle
         if matches!(
             snap.device.session_state,
@@ -958,14 +985,6 @@ impl eframe::App for RaptorStudioApp {
         }
     }
 
-    fn on_exit(&mut self) {
-        if self.smoke_frames_remaining.is_none() {
-            self.window_state.save();
-        }
-        if self.stage == WorkflowStage::Scan {
-            let _ = self.backend.send(UiCommand::Capture(CaptureCmd::StopScan));
-        }
-    }
 }
 
 fn native_project_file_dialog(save: bool, current: &str) -> Option<String> {

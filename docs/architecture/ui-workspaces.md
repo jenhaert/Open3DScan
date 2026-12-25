@@ -15,7 +15,9 @@
 
 ## Transition policy
 
-- Startup opens Scan without automatically issuing Start. Changing a Studio tab does not rearm the device. Changing workspaces clears transient previews and invalid picks without applying edits.
+- Startup opens **Meine Scans / My scans**. Start the native worker with discovery and idle buttons suspended before the first tick. **New scan** enters Scan through the usual queue guard, without arming. Opening a project waits for a new project epoch, then fits the active part in Studio (Export for a document without editable geometry). Failed opens leave the dashboard available. Capture takes priority over the start screen.
+- The dashboard lists up to 24 `.raptor-proj` files by modification time, not acquisition time. It combines confirmed document paths in `recent-projects.json` with non-recursive discovery in the working directory, home, Documents/Dokumente, Open3DScan-Scandaten and Open3DScan-Captures. A background reader samples up to 65,536 positions from one cloud or mesh per file, preferring visible clouds over derived meshes. These in-memory thumbnails are not measurements. Missing geometry or unsupported preview data does not prevent normal Open. No raw streams, archive extraction, project writes or device calls are involved in browsing.
+- Changing a Studio tab does not rearm the device. Changing workspaces clears transient previews and invalid picks without applying edits.
 - While scanning, paused/armed or recording raw data, block navigation away from Scan. A snapshot reporting active capture takes precedence over stale workspace state. Finish recording explicitly before leaving; do not silently stop or abandon it.
 - On crossing the Scan boundary, queue `SetIdleButtonsSuspended` before accepting the change. Reject the transition on enqueue failure. This also suppresses the backend’s idle HID polling; do not rely on a hidden button for safety.
 - Hardware preferences describe device configuration. They are not a second capture surface. The wizard suspends idle Start while it owns the device. Its progress indicator cannot skip validation steps.

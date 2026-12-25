@@ -80,7 +80,7 @@ fn main() -> eframe::Result {
             eprintln!("Explicit MOCK/SMOKE mode: synthetic data, not a hardware recording");
             Box::new(MockScannerBackend::new())
         }
-        launch::BackendMode::Live => Box::new(WorkerBackend::new()),
+        launch::BackendMode::Live => Box::new(WorkerBackend::for_dashboard()),
     };
 
     let wgpu_options = egui_wgpu::WgpuConfiguration {
@@ -155,7 +155,7 @@ fn main() -> eframe::Result {
                 backend,
                 saved_window,
                 smoke_frames,
-            )))
+            ).with_dashboard()))
         }),
     )
 }

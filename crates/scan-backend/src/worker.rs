@@ -83,6 +83,11 @@ pub struct WorkerBackend {
     disconnected: bool,
 }
 impl WorkerBackend {
+    /// Suspend before the first worker tick, even during slow GPU startup.
+    pub fn for_dashboard() -> Self {
+        Self::spawn(LiveScannerBackend::for_dashboard)
+    }
+
     pub fn new() -> Self {
         Self::spawn(LiveScannerBackend::new)
     }
