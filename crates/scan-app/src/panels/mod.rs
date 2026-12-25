@@ -19,7 +19,7 @@ use scan_api::{AppStateSnapshot, SceneNodeId, UiCommand};
 use crate::icons::Icon;
 use crate::interaction::ViewportInteraction;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WorkflowStage {
     Scan,
     Edit,
@@ -30,7 +30,23 @@ pub enum WorkflowStage {
     Export,
 }
 
+/// A workspace is a boundary for controls, not a document or a scene node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Workspace {
+    Scan,
+    Studio,
+    Export,
+    Calibration,
+}
+
 impl WorkflowStage {
+    pub fn workspace(self) -> Workspace {
+        match self {
+            Self::Scan => Workspace::Scan,
+            Self::Export => Workspace::Export,
+            Self::Edit | Self::Align | Self::Mesh | Self::Texture | Self::Metrology => Workspace::Studio,
+        }
+    }
     pub const ALL: [Self; 7] = [
         Self::Scan,
         Self::Edit,

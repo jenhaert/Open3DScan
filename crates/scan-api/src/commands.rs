@@ -58,6 +58,8 @@ pub enum CaptureCmd {
     ContinueScan { node: SceneNodeId, epoch: u64 },
     /// One-based journal ID; archived suffixes remain addressable.
     SeekScan { node: SceneNodeId, epoch: u64, frame: usize },
+    /// Offline reconstruction of the selected journal branch as a separate cloud.
+    BalanceScan { node: SceneNodeId, epoch: u64, cursor: usize, cap: u8 },
     PauseScan,
     /// Same semantics as the physical scanner Start button: armed → active scanning,
     /// scanning → pause, paused → resume. Lets the user drive pause/resume from the UI

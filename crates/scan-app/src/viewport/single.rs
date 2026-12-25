@@ -53,7 +53,7 @@ impl ViewportWidget {
             && snap.selection_tool != SelectionTool::None
             && pick_mode == SinglePickMode::None && !hole_mode;
         let shift_held = ui.input(|i| i.modifiers.shift);
-        let scanner_pose_active = snap.scanner_pose.is_some_and(|sp| sp.attach_viewport);
+        let scanner_pose_active = !show_selection_tools && snap.scanner_pose.is_some_and(|sp| sp.attach_viewport);
 
         let user_moved_camera = self
             .main_pane
@@ -97,7 +97,7 @@ impl ViewportWidget {
 
         // Follow scanner pose during Armed/Scanning; detach on Pause/Stop or user orbit.
         let user_dragging = response.dragged();
-        if self.follow_scan
+        if !show_selection_tools && self.follow_scan
             && let Some(sp) = snap.scanner_pose
             && sp.attach_viewport
         {
@@ -146,7 +146,7 @@ impl ViewportWidget {
             }
         }
 
-        let markers_to_draw: &[DetectedMarker] = if !is_live_scan && !scene_markers.is_empty() {
+        let markers_to_draw: &[DetectedMarker] = if show_selection_tools || (!is_live_scan && !scene_markers.is_empty()) {
             &scene_markers
         } else {
             &snap.markers
@@ -154,7 +154,7 @@ impl ViewportWidget {
         #[cfg(feature = "experimental-t14")]
         let voxel_display = {
             use crate::interaction::VoxelDisplay;
-            let display = if interaction.voxel_display == VoxelDisplay::Live
+            let display = if !show_selection_tools && interaction.voxel_display == VoxelDisplay::Live
                 && matches!(snap.device.live_resolution, scan_api::ResolutionMode::Adaptive { .. })
             {
                 VoxelDisplay::Live
@@ -202,7 +202,7 @@ impl ViewportWidget {
             &nodes_to_render,
             markers_to_draw,
             self.show_markers,
-            self.show_laser_lines,
+            !show_selection_tools && self.show_laser_lines,
             effective_shading,
             render_grid,
         );
@@ -315,16 +315,18 @@ impl ViewportWidget {
             );
         }
 
-        paint_tracking_banner(
-            &painter,
-            rect,
-            snap.device.session_state,
-            snap.device.tracking_health,
-            snap.device.tracking_mode,
-            !show_selection_tools,
-            !snap.scene.is_empty(),
-            time_secs,
-        );
+        if !show_selection_tools {
+            paint_tracking_banner(
+                &painter,
+                rect,
+                snap.device.session_state,
+                snap.device.tracking_health,
+                snap.device.tracking_mode,
+                !show_selection_tools,
+                !snap.scene.is_empty(),
+                time_secs,
+            );
+        }
 
         self.ui_floating_toolbar(
             ui,

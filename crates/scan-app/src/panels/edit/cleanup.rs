@@ -1,12 +1,13 @@
 //! One cleanup threshold at a time. Preview highlights use the cloud selection buffer.
 use super::{EditCmd, PanelCtx, SceneNodeId, Tool, UiCommand, tr};
-use crate::ui_kit::{format_count, labeled_slider};
+use crate::ui_kit::{fields, format_count};
 use std::{
     ops::RangeInclusive,
     time::{Duration, Instant},
 };
 
 pub(super) const STD: RangeInclusive<f64> = 0.5..=5.0;
+pub(super) const DENSITY: RangeInclusive<u8> = 3..=12;
 pub(super) const ISLAND: RangeInclusive<f64> = 0.01..=0.50;
 pub(super) const QUALITY: RangeInclusive<f64> = 0.05..=0.95;
 
@@ -19,6 +20,7 @@ struct Preview {
 }
 
 pub(super) struct CleanupTool {
+    pub(super) density_cap: u8,
     pub(super) std_ratio: f64,
     pub(super) min_ratio: f64,
     pub(super) min_quality: f64,
@@ -27,6 +29,7 @@ pub(super) struct CleanupTool {
 impl Default for CleanupTool {
     fn default() -> Self {
         Self {
+            density_cap: 3,
             std_ratio: 2.,
             min_ratio: 0.05,
             min_quality: 0.20,
@@ -60,8 +63,25 @@ impl CleanupTool {
         de: bool,
     ) {
         let threshold = match tool {
+            Tool::Balance => {
+                let Some(t) = super::balance_timeline(ctx.snap) else {
+                    ui.weak(tr(de, "Keine Messzeitleiste verfügbar.", "No scan timeline available."));
+                    return;
+                };
+                ui.small(format!("{} {} / {} · {:.3} mm", tr(de, "Messstand", "Scan step"),
+                    t.cursor, t.frames, t.voxel_mm));
+                fields::slider(ui, tr(de, "Max. Messschritte je Stelle", "Max. steps per location"),
+                    &mut self.density_cap, DENSITY, |n| n.to_string());
+                ui.small(tr(de,
+                    "Niedrigere Werte begrenzen Wiederholungen stärker. Laser+ zählt jede Linie separat.",
+                    "Lower values limit repeated measurements more strongly. Laser+ counts each line separately."));
+                ui.label(tr(de,
+                    "Erstellt eine Kopie mit Zuschnitt, Bereinigung und Ausrichtung. Quelle und Messverlauf bleiben erhalten.",
+                    "Creates a copy with the current crop, cleanup and alignment. The source and timeline are preserved."));
+                return; // Replay only on confirmation, never as a selection preview.
+            }
             Tool::Outliers => {
-                labeled_slider(
+                fields::slider(
                     ui,
                     tr(de, "Ausreißergrenze", "Outlier threshold"),
                     &mut self.std_ratio,
@@ -71,7 +91,7 @@ impl CleanupTool {
                 self.std_ratio
             }
             Tool::Islands => {
-                labeled_slider(
+                fields::slider(
                     ui,
                     tr(de, "Mindestanteil pro Insel", "Minimum island ratio"),
                     &mut self.min_ratio,
@@ -81,7 +101,7 @@ impl CleanupTool {
                 self.min_ratio
             }
             Tool::Quality => {
-                labeled_slider(
+                fields::slider(
                     ui,
                     tr(de, "Mindestqualität", "Minimum scan quality"),
                     &mut self.min_quality,
@@ -109,7 +129,7 @@ impl CleanupTool {
             ));
             return;
         }
-        ui.checkbox(&mut live, tr(de, "Vorschau im Modell", "Live preview"));
+        fields::toggle(ui, &mut live, tr(de, "Vorschau im Modell", "Live preview"));
         if !live {
             self.cancel(ctx);
             return;

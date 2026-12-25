@@ -2066,7 +2066,8 @@ impl TsdfVolume {
     /// This is how point cloud edits are taken into account consistently during meshing:
     /// deleted regions stop supporting their voxels, so extraction treats them as absent
     /// while the volume itself (the unchanged original scan data) is never modified.
-    /// Voxels observed through marker-hole bridging (`synthetic`) are never masked away.
+    /// Marker bridges have surface points too: once cropped, an unsupported
+    /// synthetic patch must not reappear as a disconnected piece of mesh.
     pub fn build_edit_mask(
         &self,
         cloud_positions: &[[f32; 3]],
@@ -2120,7 +2121,7 @@ impl TsdfVolume {
             let by = f64::from(ck[1] << CHUNK_SHIFT);
             let bz = f64::from(ck[2] << CHUNK_SHIFT);
             for (idx, v) in chunk.iter().enumerate() {
-                if v.weight <= 0.0 || v.synthetic {
+                if v.weight <= 0.0 {
                     continue;
                 }
                 let lx = (idx as i32 & CHUNK_MASK) as f64;
@@ -2684,6 +2685,24 @@ mod saturation_tests {
             !center_verts.is_empty(),
             "marker hole at origin should now be bridged with surface vertices"
         );
+        // A retained marker bridge follows the same edit mask as the scan.
+        // It must survive on the part but not reappear after cropping it away.
+        let extract = |support: &[[f32; 3]]| {
+            let mask = vol.build_edit_mask(support, 1.6);
+            vol.extract_mesh_opts(&ExtractOptions {
+                min_weight: 2.,
+                min_obs_frames: 1,
+                min_component_faces: 0,
+                edit_mask: Some(&mask),
+                ..Default::default()
+            })
+        };
+        assert!(extract(&after.vertices).vertices.iter().any(|v| v[0].abs() < 1. && v[1].abs() < 1.));
+        let cut: Vec<_> = after.vertices.iter().copied().filter(|v| v[0] >= 8.).collect();
+        let cropped = extract(&cut);
+        assert!(!cropped.vertices.is_empty());
+        assert!(cropped.vertices.iter().all(|v| v[0] >= 6.), "detached marker fill after cut");
+        assert_eq!(vol.extract_mesh(2.).vertices, after.vertices);
         for (v, c) in center_verts {
             assert!(
                 v[2].abs() < 0.25,

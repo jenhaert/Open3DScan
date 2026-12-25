@@ -9,7 +9,7 @@ use scan_api::{
 use super::PanelCtx;
 use crate::app::ribbon::catalog::Tool;
 use crate::interaction::{MetrologyPickParams, SinglePickMode};
-use crate::ui_kit::{labeled_slider, primary_button, segmented_pills};
+use crate::ui_kit::{fields, primary_button};
 use serde_json::{Value, json};
 
 pub struct MetrologyPanel {
@@ -221,17 +221,20 @@ impl MetrologyPanel {
     ) {
         let tr = |ger, eng| if de { ger } else { eng };
         if tool == Tool::ImportCad {
-            ui.label(tr("STEP-Dateipfad", "STEP file path"));
-            ui.add(
-                egui::TextEdit::singleline(&mut self.step_path)
-                    .desired_width(f32::INFINITY)
-                    .hint_text(tr("referenz.step", "reference.step")),
+            fields::file_path(
+                ui,
+                tr("STEP-Dateipfad", "STEP file path"),
+                &mut self.step_path,
+                tr("referenz.step", "reference.step"),
             );
             if self.step_file().is_none() {
-                ui.weak(tr(
-                    "Pfad zu einer .step- oder .stp-Datei eingeben.",
-                    "Enter the path to a .step or .stp file.",
-                ));
+                fields::validation(
+                    ui,
+                    tr(
+                        "Pfad zu einer .step- oder .stp-Datei eingeben.",
+                        "Enter the path to a .step or .stp file.",
+                    ),
+                );
             }
             return;
         }
@@ -264,12 +267,8 @@ impl MetrologyPanel {
             }
             Tool::Section => {
                 ui.label(tr("Ebenennormale", "Plane normal"));
-                if let Some(axis) =
-                    segmented_pills(ui, self.slice_axis, &[(0, "X"), (1, "Y"), (2, "Z")])
-                {
-                    self.slice_axis = axis;
-                }
-                labeled_slider(
+                fields::segment(ui, &mut self.slice_axis, &[(0, "X"), (1, "Y"), (2, "Z")]);
+                fields::slider(
                     ui,
                     tr("Ebenenversatz", "Plane offset"),
                     &mut self.slice_offset_mm,
@@ -278,33 +277,23 @@ impl MetrologyPanel {
                 );
             }
             Tool::Heatmap => {
-                let selected = self.reference_node(snap);
-                if selected.is_none() {
-                    self.reference = None;
-                }
                 ui.label(tr("Referenzobjekt", "Reference object"));
-                egui::ComboBox::from_id_salt("heatmap_reference")
-                    .width(ui.available_width())
-                    .selected_text(
-                        selected
-                            .map_or(tr("Referenz wählen …", "Choose a reference …"), |n| {
-                                n.name.as_str()
-                            }),
-                    )
-                    .show_ui(ui, |ui| {
-                        for n in snap.scene.iter().filter(|n| Some(n.id) != snap.active_node) {
-                            ui.selectable_value(
-                                &mut self.reference,
-                                Some((snap.project_epoch, n.id)),
-                                format!("{} · #{}", n.name, n.id.0),
-                            );
-                        }
-                    });
+                fields::object_picker(
+                    ui,
+                    "heatmap_reference",
+                    &mut self.reference,
+                    tr("Referenz wählen …", "Choose a reference …"),
+                    snap.project_epoch,
+                    snap.scene.iter().filter(|n| Some(n.id) != snap.active_node),
+                );
                 if self.reference.is_none() {
-                    ui.weak(tr(
-                        "Ein zweites Objekt als Referenz wählen.",
-                        "Choose a different object as the reference.",
-                    ));
+                    fields::validation(
+                        ui,
+                        tr(
+                            "Ein zweites Objekt als Referenz wählen.",
+                            "Choose a different object as the reference.",
+                        ),
+                    );
                 }
                 ui.weak(tr(
 "Derzeit zeigt die Karte Abstände zur Ebene Y = 0 statt zum Referenzobjekt.",
@@ -329,7 +318,7 @@ impl MetrologyPanel {
 
     fn recipe_ui(ui: &mut egui::Ui, de: bool, params: &mut MetrologyPickParams) {
         let tr = |ger, eng| if de { ger } else { eng };
-        labeled_slider(
+        fields::slider(
             ui,
             tr("Sigma-Faktor", "Sigma factor"),
             &mut params.sigma_factor,
@@ -342,45 +331,41 @@ impl MetrologyPanel {
                 }
             },
         );
-        ui.add_space(2.0);
-        ui.horizontal_wrapped(|ui| {
-            let mut fixed = params.held_radius_mm.is_some();
-            ui.checkbox(&mut fixed, tr("Fester Ø (Nennmaß)", "Fixed Ø (nominal)"));
-            let mut diameter = 2.0 * params.held_radius_mm.unwrap_or(5.0);
-            if fixed {
-                ui.add(
-                    egui::DragValue::new(&mut diameter)
-                        .speed(0.01)
-                        .range(0.1..=500.0)
-                        .suffix(" mm Ø"),
-                );
-            }
-            params.held_radius_mm = held_radius(fixed, diameter);
-        });
-        ui.horizontal_wrapped(|ui| {
-            let mut windowed = params.window_inset_mm.is_some();
-            ui.checkbox(
-                &mut windowed,
-                tr("Auswertefenster axial", "Axial evaluation window"),
-            );
-            if windowed {
-                let w = params.window_inset_mm.get_or_insert([0.5, 0.5]);
-                ui.add(
-                    egui::DragValue::new(&mut w[0])
-                        .speed(0.05)
-                        .range(0.0..=50.0)
-                        .suffix(" mm ↧"),
-                );
-                ui.add(
-                    egui::DragValue::new(&mut w[1])
-                        .speed(0.05)
-                        .range(0.0..=50.0)
-                        .suffix(" mm ↥"),
-                );
-            } else {
-                params.window_inset_mm = None;
-            }
-        });
+        fields::advanced(
+            ui,
+            "cylinder_dimensions",
+            tr("Erweiterte Einstellungen", "Advanced settings"),
+            true,
+            |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let mut fixed = params.held_radius_mm.is_some();
+                    fields::toggle(
+                        ui,
+                        &mut fixed,
+                        tr("Fester Ø (Nennmaß)", "Fixed Ø (nominal)"),
+                    );
+                    let mut diameter = 2.0 * params.held_radius_mm.unwrap_or(5.0);
+                    if fixed {
+                        fields::number(ui, &mut diameter, 0.1..=500.0, 0.01, " mm Ø");
+                    }
+                    params.held_radius_mm = held_radius(fixed, diameter);
+                });
+                ui.horizontal_wrapped(|ui| {
+                    let mut windowed = params.window_inset_mm.is_some();
+                    fields::toggle(
+                        ui,
+                        &mut windowed,
+                        tr("Auswertefenster axial", "Axial evaluation window"),
+                    );
+                    if windowed {
+                        let w = params.window_inset_mm.get_or_insert([0.5, 0.5]);
+                        fields::vector(ui, w, 0.0..=50.0, 0.05, [" mm ↧", " mm ↥"]);
+                    } else {
+                        params.window_inset_mm = None;
+                    }
+                });
+            },
+        );
         ui.add_space(4.0);
     }
 

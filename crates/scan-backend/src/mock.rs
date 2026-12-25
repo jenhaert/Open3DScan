@@ -354,7 +354,7 @@ impl ScannerBackend for MockScannerBackend {
                 CaptureCmd::SetButtonConfig(cfg) => {
                     self.state.device.button_config = cfg;
                 }
-                CaptureCmd::ContinueScan { .. } | CaptureCmd::SeekScan { .. } => {
+                CaptureCmd::ContinueScan { .. } | CaptureCmd::SeekScan { .. } | CaptureCmd::BalanceScan { .. } => {
                     return Err("Timeline requires a recorded live marker scan".into());
                 }
                 CaptureCmd::StartScan => {

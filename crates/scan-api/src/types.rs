@@ -964,10 +964,19 @@ pub struct LaserLineSegment {
     pub color: [f32; 4],
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LaserSummary {
+    /// Full-resolution counts by calibrated plane (before preview sampling).
+    pub counts: [u32; 7],
+    pub marker_rms_mm: Option<f64>,
+    pub camera_mm: [f64; 3],
+}
+
 #[derive(Debug, Clone)]
 pub struct ScanStep {
     pub parent: usize,
     pub timestamp_us: i64,
+    pub laser: Option<LaserSummary>,
     pub sample: Vec<[f32;3]>,
 }
 
@@ -990,6 +999,8 @@ pub struct AppStateSnapshot {
     pub device: DeviceStatus,
     pub available_scanners: Vec<DiscoveredScannerInfo>,
     pub recording_raw: bool,
+    /// Session setting: record laser provenance in eligible timeline steps.
+    pub laser_plus: bool,
     /// Automatic post-seal capture inspection; None until a capture finishes.
     pub capture_integrity_report: Option<String>,
     pub project_path: Option<PathBuf>,

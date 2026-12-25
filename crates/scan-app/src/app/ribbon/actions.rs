@@ -3,6 +3,16 @@ use Tool::*;
 
 impl RaptorStudioApp {
     pub(crate) fn missing(&self, t: Tool, s: &AppStateSnapshot) -> Option<String> {
+        let tr = |de, en| self.settings.tr(de, en).to_owned();
+        if t.owner() == Owner::Scan && self.stage != WorkflowStage::Scan {
+            return Some(tr("Nur im Scanmodus", "Scan mode only"));
+        }
+        if capture_active(s)
+            && !matches!(t.owner(), Owner::Scan)
+            && !matches!(t, Fit | Grid | ResetView)
+        {
+            return Some(tr("Zuerst Aufnahme beenden", "Stop capture first"));
+        }
         // Raw reconstruction reads a recording, not the selected scene node.
         #[cfg(feature = "experimental-t14")]
         if t == Reconstruct
@@ -19,12 +29,22 @@ impl RaptorStudioApp {
 
     pub(crate) fn missing_for_apply(&self, t: Tool, s: &AppStateSnapshot) -> Option<String> {
         let tr = |de, en| self.settings.tr(de, en).to_owned();
-        let target = |kind| crate::panels::edit::action_target(s, kind);
+        let de = self.settings.saved.language == crate::preferences::Language::Deutsch;
+        let target = |kind| crate::panels::edit::localized_target(s, kind, de);
         let selected = s.scene.iter().any(|n| Some(n.id) == s.active_node);
         let mesh = || crate::hole_tool::HoleTool::target(s);
         match t {
             Grid | ResetView | Coordinates | Multi | Register | Merge | ImportCad | Reports
             | Variants | Deviation | Features | Precision => None,
+            CaptureMode | Device | CaptureSetup | Exposure | Fusion | MarkerMap | ScanProfiles | ScanDiagnostics
+            | ExportProject | Portable | Preferences | Diagnostics => None,
+            ExportObject => (!selected).then(|| tr("Objekt wählen", "Select an object")),
+            CalibrationWizard => (!crate::calibration_library::can_open(s)).then(|| {
+                tr(
+                    "Verifizierten, inaktiven Scanner auswählen",
+                    "Select a verified idle scanner",
+                )
+            }),
             Decimate => target(SceneNodeKind::Mesh).err(),
             Fit => (!selected).then(|| tr("Objekt wählen", "Select an object")),
             Paint => Some(self.text(t.item().tip).into()),
@@ -49,6 +69,11 @@ impl RaptorStudioApp {
             Generate if self.mesh_panel.precision_open() => {
                 Some(tr("Präzisionsdialog schließen", "Close precision dialog"))
             }
+            Balance => target(SceneNodeKind::PointCloud).err().or_else(|| {
+                crate::panels::edit::balance_timeline(s).is_none().then(|| {
+                    tr("Punktwolke mit Messzeitleiste wählen", "Select a cloud with a scan timeline")
+                })
+            }),
             BoxPick | Lasso | Brush | Clear | Invert | Generate | Outliers | Reconstruct
             | Selection | DeletePoints | DeleteMarkers | Islands | Quality | Floor => {
                 target(SceneNodeKind::PointCloud).err()
@@ -78,10 +103,29 @@ impl RaptorStudioApp {
         if self.missing(t, s).is_some() {
             return;
         }
+        if matches!(t, Preferences | Diagnostics) {
+            use crate::settings_nav::Page;
+            self.settings.begin_page(if t == Preferences { Page::Look } else { Page::System });
+            return;
+        }
+        if t.interaction() == Interaction::Live {
+            self.select_scan_section(t);
+            return;
+        }
+        if t.interaction() == Interaction::Wizard {
+            self.open_calibration(s, commands);
+            return;
+        }
         if let Some(stage) = t.stage()
             && !(t == Smooth && self.stage == WorkflowStage::Mesh)
         {
             self.set_stage(stage, s, commands);
+            if self.stage != stage {
+                return;
+            }
+            if stage == WorkflowStage::Export {
+                self.ribbon.export_tool = Some(t);
+            }
         }
         if !matches!(t, Fit | Grid | ResetView | UV | Color | Matcap | Solid) {
             self.finish_operation(s, commands, false);

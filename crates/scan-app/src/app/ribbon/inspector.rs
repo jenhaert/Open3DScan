@@ -29,12 +29,13 @@ enum Intent {
 // A panel owns its values and validation. Only the inspector controls the session lifetime.
 macro_rules! panel {
     ($app:expr,$tool:expr,$method:ident($($arg:expr),*),$other:expr) => {
-        match $tool {
-            Selection|DeletePoints|DeleteMarkers|Outliers|Islands|Quality|Floor => $app.edit_panel.$method($($arg),*),
-            Coordinates|Base|Transform|Multi|Register|Merge => $app.align_panel.$method($($arg),*),
-            Generate|Smooth|Fill|Decimate|Reconstruct|Precision|Variants|Deviation|Features => $app.mesh_panel.$method($($arg),*),
-            Cylinder|Reports|Plane|Sphere|FitCylinder|Cone|Datum|Heatmap|Section|ImportCad => $app.metrology_panel.$method($($arg),*),
-            _ => $other,
+        match $tool.owner() {
+            Owner::Edit => $app.edit_panel.$method($($arg),*),
+            Owner::Align => $app.align_panel.$method($($arg),*),
+            Owner::Mesh => $app.mesh_panel.$method($($arg),*),
+            Owner::Metrology => $app.metrology_panel.$method($($arg),*),
+            Owner::Export => $app.export_panel.$method($($arg),*),
+            Owner::Shell | Owner::Special | Owner::Scan => $other,
         }
     };
 }
@@ -175,7 +176,13 @@ impl RaptorStudioApp {
         let mut intent = None;
         let floating = self.settings.saved.floating_tools;
         let mut contents = |ui: &mut Ui| {
-            ui.push_id((t, s.project_epoch, s.active_node), |ui| {
+            // A release over Apply must still refer to the step shown on pointer-down.
+            let step = if t == Balance {
+                crate::panels::edit::balance_timeline(s).map(|timeline| timeline.cursor)
+            } else {
+                None
+            };
+            ui.push_id((t, s.project_epoch, s.active_node, step), |ui| {
                 if !floating {
                     ui.separator();
                     ui.strong(title);
@@ -240,19 +247,7 @@ impl RaptorStudioApp {
                         }
                     });
                 ui.separator();
-                let specialized = matches!(
-                    t,
-                    Selection
-                        | Multi
-                        | Register
-                        | Merge
-                        | Precision
-                        | Variants
-                        | Features
-                        | Deviation
-                        | Cylinder
-                        | Reports
-                );
+                let specialized = t.interaction() == Interaction::Guided;
                 ui.horizontal_wrapped(|ui| {
                     if specialized {
                         if ui.button(self.settings.tr("Schließen", "Close")).clicked() {
