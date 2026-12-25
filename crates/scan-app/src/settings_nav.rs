@@ -35,10 +35,36 @@ impl Page {
         Self::System,
         Self::About,
     ];
+    pub fn caption(self, de: bool) -> &'static str {
+        let t = |a: &'static str, b: &'static str| if de { a } else { b };
+        match self {
+            Page::Look => t("Darstellung", "Appearance"),
+            Page::Language => t("Sprache", "Language"),
+            Page::Navigation => t("3D-Navigation", "3D navigation"),
+            Page::Hotkeys => "Hotkeys",
+            Page::Calibration => t("Kalibrierung", "Calibration"),
+            Page::Scanner => t("Scanner", "Scanners"),
+            Page::Hardware => "Hardware",
+            Page::Performance => t("Leistung", "Performance"),
+            Page::Gpu => t("Grafik & GPU", "Graphics & GPU"),
+            Page::System => t("Systeminfo", "System info"),
+            Page::About => t("Über Open3DScan", "About Open3DScan"),
+        }
+    }
+
+    pub fn group(self, de: bool) -> &'static str {
+        match self {
+            Self::Scanner | Self::Hardware | Self::Calibration | Self::Performance | Self::Gpu => "HARDWARE",
+            Self::System | Self::About => "INFORMATION",
+            _ if de => "OBERFLÄCHE",
+            _ => "INTERFACE",
+        }
+    }
+
     pub fn matches(self, query: &str) -> bool {
         let tags = match self {
             Self::Look => {
-                "design darstellung erscheinungsbild appearance theme kontrast contrast schriftgröße größe scale zoom kompakt compact oberfläche"
+                "design darstellung erscheinungsbild appearance theme kontrast contrast schriftgröße größe scale zoom kompakt compact oberfläche werkzeugdarstellung werkzeugfenster schwebend floating docked angedockt tool inspector"
             }
             Self::Language => "sprache language deutsch english englisch german international",
             Self::Navigation => {
@@ -53,7 +79,7 @@ impl Page {
                 "scanner scanners geräte devices tastenbelegung buttons profil profile belichtung exposure gain verstärkung tracking scanmodus usb raptor"
             }
             Self::Performance => {
-                "leistung performance vorschau preview hardware notebook workstation schieberegler slider profil profilwahl mesh raw voxel fps"
+                "leistung performance vorschau preview hardware notebook workstation schieberegler slider profil profilwahl mesh raw voxel fps aufnahme capture klassisch classic laser+ high-end"
             }
             Self::Gpu => {
                 "grafik & gpu graphics & gpu grafikprozessor amd intel nvidia cpu vulkan pipeline adapter berechnung compute 3d scan ansicht renderer kurztest benchmark"
@@ -63,7 +89,11 @@ impl Page {
             }
             Self::About => "über open3dscan about open3dscan mitwirkende credits contributors version buildnummer build number lizenz license git github",
         };
-        tags.contains(&query.trim().to_lowercase())
+        let query = query.trim().to_lowercase();
+        tags.contains(&query) || [true, false].into_iter().any(|de| {
+            self.caption(de).to_lowercase().contains(&query)
+                || self.group(de).to_lowercase().contains(&query)
+        })
     }
 }
 #[cfg(test)]
@@ -89,7 +119,20 @@ mod tests {
     }
 
     #[test]
+    fn capture_profiles_are_searchable_in_both_languages() {
+        for word in ["Laser+", "High-End", "Klassisch", "Classic", "Aufnahme", "Capture"] {
+            assert!(Page::Performance.matches(word), "{word}");
+        }
+    }
+
+    #[test]
     fn search_matches_every_visible_page_label() {
+        for page in Page::ALL {
+            for de in [true, false] {
+                assert!(page.matches(page.caption(de)));
+                assert!(!page.group(de).is_empty());
+            }
+        }
         assert!(
             Page::ALL
                 .iter()

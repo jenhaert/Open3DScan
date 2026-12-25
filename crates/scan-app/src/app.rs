@@ -10,7 +10,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use egui::{
-    Align2, Color32, CornerRadius, Frame, Key, Margin, Pos2, Rect, RichText, Sense, Stroke,
+    Align2, Color32, Frame, Key, Margin, Pos2, Rect, RichText, Sense, Stroke,
     StrokeKind, Vec2,
 };
 use scan_api::{
@@ -44,6 +44,21 @@ use crate::window_state::WindowState;
 #[cfg(test)]
 #[path = "app_variant_tests.rs"]
 mod app_variant_tests;
+pub(crate) mod ribbon;
+
+fn capture_active(s: &scan_api::AppStateSnapshot) -> bool {
+    s.recording_raw || matches!(s.device.session_state, ScanSessionState::Scanning | ScanSessionState::Paused)
+}
+
+/// The backend also accepts calibration and profile commands. Only scan transport
+/// belongs exclusively to Scan. Keep this final boundary independent of widgets.
+fn transport(cmd: &UiCommand) -> bool {
+    matches!(cmd, UiCommand::Capture(
+        CaptureCmd::StartScan | CaptureCmd::ContinueScan { .. } | CaptureCmd::PauseScan
+        | CaptureCmd::ToggleScan | CaptureCmd::StopScan | CaptureCmd::SeekScan { .. }
+        | CaptureCmd::ToggleRawRecording(_)
+    ))
+}
 
 struct Toast {
     level: LogLevel,
@@ -64,6 +79,8 @@ struct ProjectDialog {
 
 pub struct RaptorStudioApp {
     settings: crate::settings::Settings,
+    ribbon: ribbon::Ribbon,
+    brand: egui::TextureHandle,
     backend: Box<dyn ScannerBackend>,
     render_state: Option<egui_wgpu::RenderState>,
     stage: WorkflowStage,
@@ -75,6 +92,7 @@ pub struct RaptorStudioApp {
     scene_tree: SceneTreePanel,
     scan_panel: ScanPanel,
     wizard:crate::panels::calibration::CalibrationWizard,
+    calibration_release_pending: bool,
     edit_panel: EditPanel,
     align_panel: AlignPanel,
     mesh_panel: MeshPanel,
@@ -105,6 +123,8 @@ impl RaptorStudioApp {
         let now = Instant::now();
         Self {
             settings,
+            ribbon: ribbon::Ribbon::default(),
+            brand: crate::icons::brand_texture(&cc.egui_ctx),
             backend,
             render_state,
             stage: WorkflowStage::Scan,
@@ -116,6 +136,7 @@ impl RaptorStudioApp {
             scene_tree: SceneTreePanel::default(),
             scan_panel: ScanPanel::default(),
             wizard:Default::default(),
+            calibration_release_pending: false,
             edit_panel: EditPanel::default(),
             align_panel: AlignPanel::default(),
             mesh_panel: MeshPanel::default(),
@@ -172,6 +193,27 @@ impl RaptorStudioApp {
         }
     }
 
+    /// If the worker queue refuses the transition, do not switch workspaces.
+    fn set_idle_suspended(&mut self, suspended: bool) -> bool {
+        let cmd = CaptureCmd::SetIdleButtonsSuspended(suspended);
+        if let Err(message) = self.backend.send(UiCommand::Capture(cmd)) {
+            if suspended || !self.calibration_release_pending {
+                self.toasts.push(Toast { level: LogLevel::Error, message, created: Instant::now() });
+            }
+            return false;
+        }
+        // A new suspension supersedes any pending release from the old wizard.
+        self.calibration_release_pending = false;
+        true
+    }
+
+    fn open_calibration(&mut self, snap: &scan_api::AppStateSnapshot, commands: &mut Vec<UiCommand>) {
+        if capture_active(snap) || !crate::calibration_library::can_open(snap) { return; }
+        if self.stage == WorkflowStage::Scan && !self.set_idle_suspended(true) { return; }
+        self.finish_operation(snap, commands, false);
+        self.wizard.begin(snap);
+    }
+
     fn stage_enabled(stage: WorkflowStage, has_cloud: bool, has_mesh: bool, has_any: bool) -> bool {
         match stage {
             WorkflowStage::Scan => true,
@@ -179,7 +221,8 @@ impl RaptorStudioApp {
             WorkflowStage::Mesh => has_cloud || has_mesh,
             WorkflowStage::Align => has_cloud || has_mesh,
             WorkflowStage::Texture => has_mesh,
-            WorkflowStage::Metrology | WorkflowStage::Export => has_any,
+            WorkflowStage::Metrology => has_any,
+            WorkflowStage::Export => true,
         }
     }
 
@@ -202,10 +245,18 @@ impl RaptorStudioApp {
         snap: &scan_api::AppStateSnapshot,
         commands: &mut Vec<UiCommand>,
     ) {
-        if self.stage == next {
+        if self.stage == next || (next != WorkflowStage::Scan && capture_active(snap)) {
             return;
         }
+        let leaving_scan = self.stage == WorkflowStage::Scan;
+        if leaving_scan != (next == WorkflowStage::Scan) && !self.set_idle_suspended(leaving_scan) {
+            return;
+        }
+        self.finish_operation(snap, commands, false);
         self.stage = next;
+        if next == WorkflowStage::Scan {
+            self.select_scan_section(ribbon::catalog::Tool::CaptureMode);
+        }
         self.interaction.hole_tool.close();
         self.interaction.precision_overlay = None;
         self.interaction.feature_overlay = None;
@@ -278,11 +329,12 @@ impl RaptorStudioApp {
                     A::Open => open_project_dialog = Some(ProjectDialogMode::Open),
                     A::Fit => *fit_node = snap.active_node,
                     A::Reset => self.viewport.reset_camera(snap),
-                    A::Follow => self.viewport.follow_scan = !self.viewport.follow_scan,
+                    A::Follow if self.stage == WorkflowStage::Scan => self.viewport.follow_scan = !self.viewport.follow_scan,
                     A::Grid => self.viewport.show_grid = !self.viewport.show_grid,
                     A::Hud => self.show_camera_hud = !self.show_camera_hud,
                     A::Console => self.show_console = !self.show_console,
                     A::Cancel => {
+                        self.finish_operation(snap, commands, true);
                         if self.interaction.single_pick_mode != SinglePickMode::None {
                             self.interaction.cancel_single_pick();
                         }
@@ -295,7 +347,7 @@ impl RaptorStudioApp {
                     A::Delete | A::DeleteAlt
                         if self.stage != WorkflowStage::Scan && selected_points > 0 =>
                     {
-                        commands.push(UiCommand::Edit(EditCmd::DeleteSelectedPoints));
+                        self.viewport.request_delete = true;
                     }
                     A::Undo if snap.can_undo => commands.push(UiCommand::Scene(SceneCmd::Undo)),
                     A::Redo | A::RedoAlt if snap.can_redo => {
@@ -430,21 +482,25 @@ impl eframe::App for RaptorStudioApp {
                 ui.label(&snap.device.product_name);
                 if ui.button(self.settings.tr("Assistent schließen", "Close wizard")).clicked(){self.wizard.open=false;}
             });
-            self.wizard.show_window(ui.ctx(),&snap,&mut messages);
-            for command in messages {if let Err(error)=self.backend.send(command){eprintln!("CBR1: {error}");}}
-            if !self.wizard.open {self.scan_panel.calibrations.invalidate();}
+            let de = self.settings.saved.language == crate::preferences::Language::Deutsch;
+            self.wizard.show_window(ui.ctx(), &snap, &mut messages, de);
+            if !self.wizard.open {
+                self.calibration_release_pending =
+                    self.stage == WorkflowStage::Scan && !self.set_idle_suspended(false);
+                self.scan_panel.calibrations.invalidate();
+            }
+            for command in messages.into_iter().filter(|cmd| !transport(cmd)) {
+                if let Err(error) = self.backend.send(command) { eprintln!("CBR1: {error}"); }
+            }
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
             return;
         }
 
-        let has_cloud = snap
-            .scene
-            .iter()
-            .any(|n| n.kind == SceneNodeKind::PointCloud && n.vertex_count > 0);
-        let has_mesh = snap
-            .scene
-            .iter()
-            .any(|n| n.kind == SceneNodeKind::Mesh && n.triangle_count > 0);
+        // The wizard returns above; only retry when Scan owns the buttons again.
+        if self.calibration_release_pending && self.stage == WorkflowStage::Scan {
+            self.set_idle_suspended(false);
+        }
+
         let has_any = !snap.scene.is_empty();
 
         let active_cloud_id = snap.active_node.filter(|id| {
@@ -460,24 +516,28 @@ impl eframe::App for RaptorStudioApp {
         let mut commands = Vec::new();
         let mut fit_node = None;
 
-        let allow_settings = !matches!(snap.device.session_state, ScanSessionState::Scanning | ScanSessionState::Paused)
+        if capture_active(&snap) {
+            self.set_stage(WorkflowStage::Scan, &snap, &mut commands);
+        }
+        self.export_panel.poll_dialog(ui.ctx(), &snap, &mut commands);
+        self.sync_operation(&snap, &mut commands);
+        let allow_settings = !self.preset_modal() && !capture_active(&snap)
             && self.project_dialog.is_none();
         if !allow_settings { self.settings.open = false; }
         if allow_settings && !self.settings.open && ui.ctx().input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::Comma)) {
             self.settings.begin();
         }
-        if !self.settings.open {
+        if !self.settings.open && !self.preset_modal() && self.project_dialog.is_none() {
             self.handle_shortcuts(ui.ctx(), &snap, selected_points, &mut commands, &mut fit_node);
         }
 
-        // 1. Sleek Top Studio Header Bar
         let header_frame = Frame::new()
             .fill(PANEL_BG)
             .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-            .inner_margin(Margin::symmetric(12, 6));
+            .inner_margin(Margin::symmetric(12, 3));
         egui::Panel::top("studio_header")
             .frame(header_frame)
-            .exact_size(44.0)
+            .exact_size(36.0)
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     let narrow = ui.available_width() < 1130.;
@@ -485,49 +545,10 @@ impl eframe::App for RaptorStudioApp {
                     let tip = if allow_settings { gear } else { self.settings.tr("Zuerst Aufnahme beenden und Dialoge schließen", "Stop capture and close dialogs first") };
                     if icon_toggle_button(ui, Icon::Settings, "", self.settings.open, ACCENT_CYAN)
                         .on_hover_text(tip).clicked() && allow_settings { self.settings.begin(); }
-                    if !narrow {
-                    // Brand mark
-                    let (logo_rect, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
-                    paint_icon(ui.painter(), logo_rect, Icon::RaptorLogo, ACCENT_CYAN);
-                    ui.label(
-                        RichText::new("RAPTOR")
-                            .strong()
-                            .size(14.0)
-                            .color(TEXT_PRIMARY),
-                    );
-                    ui.label(RichText::new("STUDIO").size(10.5).color(TEXT_MUTED));
+                    ui.image((self.brand.id(), Vec2::splat(26.0)))
+                        .on_hover_text("Open3DScan");
+                    ui.label(RichText::new("Open3DScan").strong().size(14.0).color(TEXT_PRIMARY));
                     ui.add_space(10.0);
-
-                    }
-                    // Segmented icon workflow pipeline bar
-                    Frame::new()
-                        .fill(WELL_BG)
-                        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                        .corner_radius(CornerRadius::same(7))
-                        .inner_margin(Margin::same(2))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 2.0;
-                                for stage in WorkflowStage::ALL {
-                                    let enabled =
-                                        Self::stage_enabled(stage, has_cloud, has_mesh, has_any);
-                                    let active = self.stage == stage;
-                                    let resp = paint_stage_tab(ui, stage, active, enabled, if ui.ctx().content_rect().width() < 960. { "" } else { self.settings.stage(stage, false) });
-                                    if enabled && resp.clicked() {
-                                        self.set_stage(stage, &snap, &mut commands);
-                                    } else if !enabled {
-                                        resp.on_hover_text(Self::stage_disabled_reason(stage));
-                                    } else {
-                                        resp.on_hover_text(format!(
-                                            "{} (Shortcut: {})",
-                                            self.settings.stage(stage, true),
-                                            stage.step_number()
-                                        ));
-                                    }
-                                }
-                            });
-                        });
-
                     ui.add_space(6.0);
                     if icon_toggle_button(ui, Icon::FolderOpen, if narrow { "" } else { self.settings.tr("Öffnen", "Open") }, false, ACCENT_CYAN)
                         .on_hover_text("Open Project (.raptor-proj) (Ctrl+O)")
@@ -559,6 +580,7 @@ impl eframe::App for RaptorStudioApp {
                         }
                     });
 
+                    self.object_tabs(ui, &snap, &mut commands, narrow);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
 
@@ -605,47 +627,30 @@ impl eframe::App for RaptorStudioApp {
                             self.show_camera_hud = !self.show_camera_hud;
                         }
 
-                        ui.add_space(2.0);
-                        let (col, txt) = if snap.device.connected {
-                            (
-                                STATUS_GREEN,
-                                format!(
-                                    "{} · {:.0} fps",
-                                    snap.device.product_name, snap.device.fps
-                                ),
-                            )
-                        } else {
-                            (STATUS_RED, "Scanner Offline".into())
-                        };
-                        if !narrow { status_pill(ui, &txt, col); }
+                        if self.stage == WorkflowStage::Scan && !narrow {
+                            ui.add_space(2.0);
+                            let (col, txt) = if snap.device.connected {
+                                (
+                                    STATUS_GREEN,
+                                    format!(
+                                        "{} · {:.0} fps",
+                                        snap.device.product_name, snap.device.fps
+                                    ),
+                                )
+                            } else {
+                                (STATUS_RED, "Scanner Offline".into())
+                            };
+                            status_pill(ui, &txt, col);
+                        }
                     });
                 });
             });
 
-        if self.stage == WorkflowStage::Edit {
-            egui::Panel::top("studio_edit_ribbon")
-                .default_size(68.0)
-                .frame(Frame::new().fill(PANEL_BG).inner_margin(Margin::symmetric(12, 6)))
-                .resizable(false)
-                .show(ui, |ui| {
-                    ui.push_id((snap.project_epoch, snap.active_node), |ui| {
-                        self.edit_panel.ui_ribbon(ui, &snap, &self.mesh_panel, &mut commands);
-                    });
-                });
-        }
-
+        self.workspace_ribbon(ui, &snap, &mut commands, &mut fit_node);
         if self.stage == WorkflowStage::Mesh {
             let mesh = crate::hole_tool::HoleTool::target(&snap)
                 .and_then(|node| self.backend.mesh_buffer(node.id));
             self.interaction.hole_tool.sync(ui.ctx(), &snap, mesh);
-            let ribbon_frame = Frame::new()
-                .fill(PANEL_BG)
-                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                .inner_margin(Margin::symmetric(12, 6));
-            egui::Panel::top("studio_mesh_ribbon")
-                .frame(ribbon_frame)
-                .resizable(false)
-                .show(ui, |ui| self.mesh_panel.ui_ribbon(ui, &snap, mesh, &mut self.interaction.hole_tool, &mut commands));
         }
 
         // 2. Always-Visible Slim Bottom Status Strip
@@ -712,7 +717,8 @@ impl eframe::App for RaptorStudioApp {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
                             RichText::new(
-                                "MMB Orbit · RMB Pan · Scroll Zoom · F Fit · C Detach Cam",
+                                if self.stage == WorkflowStage::Scan { "MMB Orbit · RMB Pan · Scroll Zoom · F Fit · C Detach Cam" }
+                                else { "MMB Orbit · RMB Pan · Scroll Zoom · F Fit" },
                             )
                             .size(10.5)
                             .color(TEXT_DISABLED),
@@ -770,6 +776,7 @@ impl eframe::App for RaptorStudioApp {
             .min_size(268.0)
             .max_size(420.0)
             .show(ui, |ui| {
+                let section = self.scan_section();
                 let mut pctx = PanelCtx {
                     snap: &snap,
                     commands: &mut commands,
@@ -778,53 +785,28 @@ impl eframe::App for RaptorStudioApp {
                     interaction: &mut self.interaction,
                 };
 
-                // Anchored Scene Outliner at top
-                self.scene_tree.ui(ui, &mut pctx);
-
-                ui.add_space(8.0);
-                // Stage header strip separating Outliner from Contextual Inspector
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    let (ir, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-                    paint_icon(ui.painter(), ir, self.stage.icon(), ACCENT_CYAN);
-                    ui.label(
-                        RichText::new(self.settings.stage(self.stage, true))
-                            .strong()
-                            .size(12.5)
-                            .color(TEXT_PRIMARY),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(format!("STEP {}/7", self.stage.step_number()))
-                                .monospace()
-                                .size(10.0)
-                                .color(TEXT_MUTED),
-                        );
-                    });
-                });
-                ui.add_space(4.0);
-
-                // Dedicated scroll area for the active workflow inspector
-                egui::ScrollArea::vertical()
-                    .id_salt("left_inspector_scroll")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        match self.stage {
-                            WorkflowStage::Scan => self.scan_panel.ui(ui, &mut pctx),
-                            WorkflowStage::Edit => self.edit_panel.ui(ui, &mut pctx),
-                            WorkflowStage::Align => self.align_panel.ui(ui, &mut pctx),
-                            WorkflowStage::Mesh => self.mesh_panel.ui(ui, &mut pctx),
-                            WorkflowStage::Texture => self.texture_panel.ui(ui, &mut pctx),
-                            WorkflowStage::Metrology => {
-                                self.metrology_panel.ui(ui, &mut pctx);
-                                ui.add_space(8.0);
-                                self.mesh_panel.ui_measurement(ui, &mut pctx);
-                            }
-                            WorkflowStage::Export => self.export_panel.ui(ui, &mut pctx),
-                        }
-                        ui.add_space(8.0);
-                    });
+                let de = self.settings.saved.language == crate::preferences::Language::Deutsch;
+                if self.stage == WorkflowStage::Scan {
+                    if !capture_active(&snap) {
+                        ui.collapsing(self.settings.tr("Szenenobjekte", "Scene objects"), |ui| self.scene_tree.ui(ui, &mut pctx, de));
+                    }
+                    let mut profile = self.settings.saved.capture;
+                    self.scan_panel.ui(ui, &mut pctx, section, de, &mut profile);
+                    if profile != self.settings.saved.capture && allow_settings && !self.settings.open
+                        && let Err(error) = self.settings.save_capture(profile)
+                    {
+                        let label = self.settings.tr("Aufnahmeprofil nicht gespeichert", "Capture profile not saved");
+                        self.toasts.push(Toast { level: LogLevel::Error, message: format!("{label}: {error}"), created: Instant::now() });
+                    }
+                } else {
+                    self.scene_tree.ui(ui, &mut pctx, de);
+                    self.inspector_ui(ui, &snap, &mut commands, &mut fit_node, selected_points);
+                }
             });
+
+        if self.scene_tree.take_export_request(&snap) {
+            self.execute_tool(ribbon::catalog::Tool::ExportObject, &snap, &mut commands, &mut fit_node);
+        }
 
         // 5. Acquisition and inspection have separate panel widths and scroll positions.
         if self.show_camera_hud {
@@ -871,6 +853,9 @@ impl eframe::App for RaptorStudioApp {
                 )
             });
 
+        if std::mem::take(&mut self.viewport.request_delete) && selected_points > 0 {
+            self.execute_tool(ribbon::catalog::Tool::DeletePoints, &snap, &mut commands, &mut fit_node);
+        }
         self.ui_project_dialog(ui.ctx(), &mut commands);
         if std::mem::take(&mut self.scan_panel.request_settings) && allow_settings {
             self.settings.begin_scanners();
@@ -880,7 +865,7 @@ impl eframe::App for RaptorStudioApp {
             self.scan_panel.calibrations.invalidate();
         }
         if std::mem::take(&mut self.settings.launch_calibration) {
-            self.wizard.begin(&snap);
+            self.open_calibration(&snap, &mut commands);
             ui.ctx().request_repaint();
         }
 
@@ -889,6 +874,9 @@ impl eframe::App for RaptorStudioApp {
         }
 
         for cmd in commands {
+            if transport(&cmd) && (self.stage != WorkflowStage::Scan || self.wizard.open) {
+                continue;
+            }
             let show = match &cmd {
                 UiCommand::Scene(SceneCmd::ShowArchivedVariant(request)) => Some(*request),
                 _ => None,
@@ -938,7 +926,9 @@ impl eframe::App for RaptorStudioApp {
         if self.smoke_frames_remaining.is_none() {
             self.window_state.save();
         }
-        let _ = self.backend.send(UiCommand::Capture(CaptureCmd::StopScan));
+        if self.stage == WorkflowStage::Scan {
+            let _ = self.backend.send(UiCommand::Capture(CaptureCmd::StopScan));
+        }
     }
 }
 

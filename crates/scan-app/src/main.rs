@@ -132,12 +132,8 @@ fn main() -> eframe::Result {
     let viewport = saved_window.apply_to_viewport(
         egui::ViewportBuilder::default()
             .with_title(format!("Open3DScan {} — Capture RC1", launch::APP_VERSION))
-            .with_icon(
-                eframe::icon_data::from_png_bytes(include_bytes!(
-                    "../../../assets/branding/app-icon-256.png"
-                ))
-                .expect("bundled Open3DScan app icon must be valid PNG"),
-            )
+            .with_app_id("Open3DScan")
+            .with_icon(icons::app_icon())
             .with_min_inner_size([960.0, 620.0]),
     );
 
@@ -169,6 +165,8 @@ fn startup_notice(title: &str, message: String) -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(title)
+            .with_app_id("Open3DScan")
+            .with_icon(icons::app_icon())
             .with_inner_size([500.0, 200.0])
             .with_resizable(false),
         ..Default::default()

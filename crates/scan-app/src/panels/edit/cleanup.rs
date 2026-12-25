@@ -1,252 +1,166 @@
-//! Noise & Island Cleanup tool: Statistical Outlier Filter, Isolated Components,
-//! and Low-Quality Point removal with optional Live Preview highlighting.
-
-use std::time::Instant;
-
-use egui::RichText;
-use scan_api::{EditCmd, SceneNodeId, UiCommand};
-
-use crate::panels::PanelCtx;
-use crate::theme::{STATUS_RED, TEXT_MUTED};
-use crate::ui_kit::{
-    card, format_count, labeled_slider, secondary_button, section_title, segmented_pills,
+//! One cleanup threshold at a time. Preview highlights use the cloud selection buffer.
+use super::{EditCmd, PanelCtx, SceneNodeId, Tool, UiCommand, tr};
+use crate::ui_kit::{fields, format_count};
+use std::{
+    ops::RangeInclusive,
+    time::{Duration, Instant},
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CleanupPreviewMode {
-    Outliers,
-    Islands,
-    Quality,
-    All,
+pub(super) const STD: RangeInclusive<f64> = 0.5..=5.0;
+pub(super) const DENSITY: RangeInclusive<u8> = 3..=12;
+pub(super) const ISLAND: RangeInclusive<f64> = 0.01..=0.50;
+pub(super) const QUALITY: RangeInclusive<f64> = 0.05..=0.95;
+
+struct Preview {
+    epoch: u64,
+    target: SceneNodeId,
+    filter: Tool,
+    threshold: f64,
+    sent: Instant,
 }
 
-pub struct CleanupTool {
-    outlier_std_ratio: f32,
-    isolated_min_ratio: f32,
-    min_quality: f32,
-    live_preview: bool,
-    preview_mode: CleanupPreviewMode,
-    preview_dirty: bool,
-    last_preview_sent: Option<Instant>,
-    last_target: Option<SceneNodeId>,
+pub(super) struct CleanupTool {
+    pub(super) density_cap: u8,
+    pub(super) std_ratio: f64,
+    pub(super) min_ratio: f64,
+    pub(super) min_quality: f64,
+    preview: Option<Preview>,
 }
-
 impl Default for CleanupTool {
     fn default() -> Self {
         Self {
-            outlier_std_ratio: 2.0,
-            isolated_min_ratio: 0.05,
+            density_cap: 3,
+            std_ratio: 2.,
+            min_ratio: 0.05,
             min_quality: 0.20,
-            live_preview: false,
-            preview_mode: CleanupPreviewMode::Outliers,
-            preview_dirty: false,
-            last_preview_sent: None,
-            last_target: None,
+            preview: None,
         }
     }
 }
 
+fn percent(v: f64) -> String {
+    format!("{:.0}%", v * 100.)
+}
+
 impl CleanupTool {
-    pub(super) fn outlier_action(
-        &mut self,
-        ui: &mut egui::Ui,
-        snap: &scan_api::AppStateSnapshot,
-        commands: &mut Vec<UiCommand>,
-    ) {
-        let target = super::action_target(snap, scan_api::SceneNodeKind::PointCloud);
-        if let Some(target) = super::action_button(
-            ui,
-            "Ausreißer entfernen",
-            target,
-            format!("Grenze {:.2} σ", self.outlier_std_ratio),
-        ) {
-            commands.push(UiCommand::Edit(EditCmd::RemoveOutliers {
-                target,
-                std_ratio: self.outlier_std_ratio,
+    pub(super) fn cancel(&mut self, ctx: &mut PanelCtx<'_>) {
+        if let Some(p) = self.preview.take()
+            && p.epoch == ctx.snap.project_epoch
+            && ctx.snap.scene.iter().any(|n| n.id == p.target)
+        {
+            ctx.commands.push(UiCommand::Edit(EditCmd::ClearSelection {
+                target: p.target,
             }));
-            if self.live_preview {
-                self.preview_dirty = true;
-            }
         }
     }
 
-    fn emit_preview(&mut self, target: SceneNodeId, commands: &mut Vec<UiCommand>) {
-        let (std_ratio, min_island_ratio, min_quality) = match self.preview_mode {
-            CleanupPreviewMode::Outliers => (Some(self.outlier_std_ratio), None, None),
-            CleanupPreviewMode::Islands => (None, Some(self.isolated_min_ratio), None),
-            CleanupPreviewMode::Quality => (None, None, Some(self.min_quality)),
-            CleanupPreviewMode::All => (
-                Some(self.outlier_std_ratio),
-                Some(self.isolated_min_ratio),
-                Some(self.min_quality),
-            ),
-        };
-        commands.push(UiCommand::Edit(EditCmd::PreviewCleanup {
-            target,
-            std_ratio,
-            min_island_ratio,
-            min_quality,
-        }));
-        self.preview_dirty = false;
-        self.last_preview_sent = Some(Instant::now());
-    }
-
-    pub fn ui(
+    pub(super) fn ui(
         &mut self,
         ui: &mut egui::Ui,
         ctx: &mut PanelCtx<'_>,
-        target_id: Option<SceneNodeId>,
+        target: SceneNodeId,
+        tool: Tool,
+        de: bool,
     ) {
-        if self.last_target != target_id {
-            self.last_target = target_id;
-            if self.live_preview {
-                self.preview_dirty = true;
+        let threshold = match tool {
+            Tool::Balance => {
+                let Some(t) = super::balance_timeline(ctx.snap) else {
+                    ui.weak(tr(de, "Keine Messzeitleiste verfügbar.", "No scan timeline available."));
+                    return;
+                };
+                ui.small(format!("{} {} / {} · {:.3} mm", tr(de, "Messstand", "Scan step"),
+                    t.cursor, t.frames, t.voxel_mm));
+                fields::slider(ui, tr(de, "Max. Messschritte je Stelle", "Max. steps per location"),
+                    &mut self.density_cap, DENSITY, |n| n.to_string());
+                ui.small(tr(de,
+                    "Niedrigere Werte begrenzen Wiederholungen stärker. Laser+ zählt jede Linie separat.",
+                    "Lower values limit repeated measurements more strongly. Laser+ counts each line separately."));
+                ui.label(tr(de,
+                    "Erstellt eine Kopie mit Zuschnitt, Bereinigung und Ausrichtung. Quelle und Messverlauf bleiben erhalten.",
+                    "Creates a copy with the current crop, cleanup and alignment. The source and timeline are preserved."));
+                return; // Replay only on confirmation, never as a selection preview.
+            }
+            Tool::Outliers => {
+                fields::slider(
+                    ui,
+                    tr(de, "Ausreißergrenze", "Outlier threshold"),
+                    &mut self.std_ratio,
+                    STD,
+                    |v| format!("{v:.2} σ"),
+                );
+                self.std_ratio
+            }
+            Tool::Islands => {
+                fields::slider(
+                    ui,
+                    tr(de, "Mindestanteil pro Insel", "Minimum island ratio"),
+                    &mut self.min_ratio,
+                    ISLAND,
+                    percent,
+                );
+                self.min_ratio
+            }
+            Tool::Quality => {
+                fields::slider(
+                    ui,
+                    tr(de, "Mindestqualität", "Minimum scan quality"),
+                    &mut self.min_quality,
+                    QUALITY,
+                    percent,
+                );
+                self.min_quality
+            }
+            _ => return,
+        };
+        let epoch = ctx.snap.project_epoch;
+        if self
+            .preview
+            .as_ref()
+            .is_some_and(|p| p.target != target || p.epoch != epoch || p.filter != tool)
+        {
+            self.cancel(ctx);
+        }
+        let mut live = self.preview.is_some();
+        if !live && ctx.selected_points > 0 {
+            ui.small(tr(
+                de,
+                "Für die Vorschau zuerst die Punktauswahl aufheben.",
+                "Clear the point selection first to enable preview.",
+            ));
+            return;
+        }
+        fields::toggle(ui, &mut live, tr(de, "Vorschau im Modell", "Live preview"));
+        if !live {
+            self.cancel(ctx);
+            return;
+        }
+        ui.small(format!(
+            "{}: {}",
+            tr(de, "Zu entfernende Punkte", "Points to remove"),
+            format_count(ctx.selected_points)
+        ));
+        if let Some(p) = &self.preview {
+            if p.threshold == threshold {
+                return;
+            }
+            let wait = Duration::from_millis(120).saturating_sub(p.sent.elapsed());
+            if !wait.is_zero() {
+                ui.ctx().request_repaint_after(wait);
+                return;
             }
         }
-
-        card(ui, |ui| {
-            ui.horizontal(|ui| {
-                section_title(ui, "Noise & Island Cleanup");
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .checkbox(&mut self.live_preview, "Live Preview")
-                        .on_hover_text(
-                            "Highlight points that would be deleted in red inside the 3D viewport",
-                        )
-                        .changed()
-                    {
-                        if let Some(target) = target_id {
-                            if self.live_preview {
-                                self.emit_preview(target, ctx.commands);
-                            } else {
-                                ctx.commands
-                                    .push(UiCommand::Edit(EditCmd::ClearSelection { target }));
-                            }
-                        }
-                    }
-                });
-            });
-
-            if self.live_preview {
-                ui.add_space(3.0);
-                let modes = [
-                    (CleanupPreviewMode::Outliers, "Outliers"),
-                    (CleanupPreviewMode::Islands, "Islands"),
-                    (CleanupPreviewMode::Quality, "Quality"),
-                    (CleanupPreviewMode::All, "All"),
-                ];
-                if let Some(m) = segmented_pills(ui, self.preview_mode, &modes) {
-                    self.preview_mode = m;
-                    self.preview_dirty = true;
-                }
-                ui.add_space(2.0);
-                if ctx.selected_points > 0 {
-                    ui.label(
-                        RichText::new(format!(
-                            "Preview: {} pts highlighted for removal",
-                            format_count(ctx.selected_points)
-                        ))
-                        .size(10.5)
-                        .color(STATUS_RED),
-                    );
-                } else {
-                    ui.label(
-                        RichText::new("Preview: 0 pts would be removed")
-                            .size(10.5)
-                            .color(TEXT_MUTED),
-                    );
-                }
-            }
-
-            ui.add_space(5.0);
-
-            if labeled_slider(
-                ui,
-                "Ausreißergrenze",
-                &mut self.outlier_std_ratio,
-                0.5..=5.0,
-                |v| format!("{v:.2} σ"),
-            ) && self.live_preview
-            {
-                if self.preview_mode != CleanupPreviewMode::All {
-                    self.preview_mode = CleanupPreviewMode::Outliers;
-                }
-                self.preview_dirty = true;
-            }
-            ui.small("Ausreißer oben in der Werkzeugleiste entfernen.");
-
-            ui.add_space(8.0);
-            if labeled_slider(
-                ui,
-                "Min Island Ratio",
-                &mut self.isolated_min_ratio,
-                0.01..=0.50,
-                |v| format!("{:.0}%", v * 100.0),
-            ) && self.live_preview
-            {
-                if self.preview_mode != CleanupPreviewMode::All {
-                    self.preview_mode = CleanupPreviewMode::Islands;
-                }
-                self.preview_dirty = true;
-            }
-            if secondary_button(ui, "Remove Isolated Islands", target_id.is_some()).clicked()
-                && let Some(target) = target_id
-            {
-                ctx.commands
-                    .push(UiCommand::Edit(EditCmd::RemoveIsolatedComponents {
-                        target,
-                        min_ratio: self.isolated_min_ratio,
-                    }));
-                if self.live_preview {
-                    self.preview_dirty = true;
-                }
-            }
-
-            ui.add_space(8.0);
-            if labeled_slider(
-                ui,
-                "Min Scan Quality",
-                &mut self.min_quality,
-                0.05..=0.95,
-                |v| format!("{:.0}%", v * 100.0),
-            ) && self.live_preview
-            {
-                if self.preview_mode != CleanupPreviewMode::All {
-                    self.preview_mode = CleanupPreviewMode::Quality;
-                }
-                self.preview_dirty = true;
-            }
-            if secondary_button(ui, "Remove Low-Quality Points", target_id.is_some())
-                .on_hover_text(
-                    "Remove points below the scan quality threshold (e.g. cyan low-coverage fringes or marker hole-fill plates)",
-                )
-                .clicked()
-                && let Some(target) = target_id
-            {
-                ctx.commands
-                    .push(UiCommand::Edit(EditCmd::RemoveLowQualityPoints {
-                        target,
-                        min_quality: self.min_quality,
-                    }));
-                if self.live_preview {
-                    self.preview_dirty = true;
-                }
-            }
-
-            if self.live_preview
-                && self.preview_dirty
-                && let Some(target) = target_id
-            {
-                let due = self
-                    .last_preview_sent
-                    .is_none_or(|t| t.elapsed().as_millis() >= 120);
-                if due {
-                    self.emit_preview(target, ctx.commands);
-                } else {
-                    ui.ctx()
-                        .request_repaint_after(std::time::Duration::from_millis(60));
-                }
-            }
+        ctx.commands.push(UiCommand::Edit(EditCmd::PreviewCleanup {
+            target,
+            std_ratio: (tool == Tool::Outliers).then_some(threshold as f32),
+            min_island_ratio: (tool == Tool::Islands).then_some(threshold as f32),
+            min_quality: (tool == Tool::Quality).then_some(threshold as f32),
+        }));
+        self.preview = Some(Preview {
+            epoch,
+            target,
+            filter: tool,
+            threshold,
+            sent: Instant::now(),
         });
     }
 }

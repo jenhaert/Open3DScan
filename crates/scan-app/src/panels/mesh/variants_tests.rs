@@ -1,5 +1,6 @@
 //! All data in these native rendererless UI tests is synthetic.
 use super::*;
+use crate::app::ribbon::catalog::Tool;
 use crate::panels::{PanelCtx, mesh::MeshPanel};
 use scan_api::*;
 
@@ -42,26 +43,56 @@ fn automatic_features_require_review_before_creation() {
     snap.active_node = Some(source);
     let mut panel = MeshPanel::default();
     let ctx = egui::Context::default();
-    click(&mut panel, &snap, &ctx, "Präzisionsmodus");
     let cmd = click(&mut panel, &snap, &ctx, "Features automatisch erkennen");
-    assert!(matches!(cmd.as_slice(), [UiCommand::Mesh(MeshCmd::DetectFeatures { source: SceneNodeId(11), project_epoch: 7 })]));
-    snap.feature_maps.push(std::sync::Arc::new(FeatureMap { source, hash: [1;32], labels: vec![1;100].into(), regions: vec![FeatureRegion {
-        shape: FeatureShape::Plane {point:[0.;3], normal:[0.,0.,1.]}, count: 100, rms_mm: 0.003,
-    }] }));
+    assert!(matches!(
+        cmd.as_slice(),
+        [UiCommand::Mesh(MeshCmd::DetectFeatures {
+            source: SceneNodeId(11),
+            project_epoch: 7
+        })]
+    ));
+    snap.feature_maps.push(std::sync::Arc::new(FeatureMap {
+        source,
+        hash: [1; 32],
+        labels: vec![1; 100].into(),
+        regions: vec![FeatureRegion {
+            shape: FeatureShape::Plane {
+                point: [0.; 3],
+                normal: [0., 0., 1.],
+            },
+            count: 100,
+            rms_mm: 0.003,
+        }],
+    }));
     assert!(frame(&mut panel, &snap, &ctx, vec![]).0.is_empty());
     let cmd = click(&mut panel, &snap, &ctx, "Feature-Netz erstellen");
-    assert!(matches!(cmd.as_slice(), [UiCommand::Mesh(MeshCmd::FeatureMesh { recipe, project_epoch: 7 })] if recipe.source == source));
-    click(&mut panel,&snap,&ctx,"Kleine Löcher");
-    let cmd = click(&mut panel,&snap,&ctx,"Feature-Netz erstellen");
-    assert!(matches!(cmd.as_slice(),[UiCommand::Mesh(MeshCmd::WithHoleLimit { max_perimeter_mm: 6.0, command })] if matches!(**command, MeshCmd::FeatureMesh {..})));
+    assert!(
+        matches!(cmd.as_slice(), [UiCommand::Mesh(MeshCmd::FeatureMesh { recipe, project_epoch: 7 })] if recipe.source == source)
+    );
+    click(&mut panel, &snap, &ctx, "Kleine Löcher");
+    let cmd = click(&mut panel, &snap, &ctx, "Feature-Netz erstellen");
+    assert!(
+        matches!(cmd.as_slice(),[UiCommand::Mesh(MeshCmd::WithHoleLimit { max_perimeter_mm: 6.0, command })] if matches!(**command, MeshCmd::FeatureMesh {..}))
+    );
 }
 
 #[test]
 fn repair_copy_available_on_archived_mesh() {
     let mut snap = fixture();
     snap.active_node = Some(SceneNodeId(11));
-    let cmd = click(&mut MeshPanel::default(),&snap,&egui::Context::default(),"Reparaturkopie erstellen");
-    assert!(matches!(cmd.as_slice(),[UiCommand::Mesh(MeshCmd::RepairCopy {target:SceneNodeId(11),project_epoch:7})]));
+    let cmd = click(
+        &mut MeshPanel::default(),
+        &snap,
+        &egui::Context::default(),
+        "Reparaturkopie erstellen",
+    );
+    assert!(matches!(
+        cmd.as_slice(),
+        [UiCommand::Mesh(MeshCmd::RepairCopy {
+            target: SceneNodeId(11),
+            project_epoch: 7
+        })]
+    ));
 }
 
 #[test]
@@ -71,7 +102,7 @@ fn precision_panel_selects_wall_before_meshing() {
     snap.active_node = Some(snap.scene[0].id);
     let mut panel = MeshPanel::default();
     let ctx = egui::Context::default();
-    assert!(click(&mut panel, &snap, &ctx, "Präzisionsmodus").is_empty());
+    panel.precision.open = true;
     let (_, labels) = frame(&mut panel, &snap, &ctx, vec![]);
     assert!(labels.iter().any(|(s, _)| s == "Wand anklicken"));
     assert!(click(&mut panel, &snap, &ctx, "Rekonstruieren (zielgerichtet)").is_empty());
@@ -166,18 +197,27 @@ fn measured_dialog_passes_selected_resolution_and_ignores_stale_project() {
     use crate::panels::file_dialog::DialogResult;
     use scan_api::ResolutionMode;
     let mut panel = MeshPanel::default();
-    let snap = AppStateSnapshot { project_epoch: 17, ..Default::default() };
-    let mode = ResolutionMode::Adaptive { min_mm: 0.2, max_mm: 0.5 };
+    let snap = AppStateSnapshot {
+        project_epoch: 17,
+        ..Default::default()
+    };
+    let mode = ResolutionMode::Adaptive {
+        min_mm: 0.2,
+        max_mm: 0.5,
+    };
     let egui = egui::Context::default();
     for epoch in [16, 17] {
         panel.measured_dialog.complete_for_test(DialogResult {
-            path: Some("scan.raptor-raw".into()), payload: (epoch, mode),
+            path: Some("scan.raptor-raw".into()),
+            payload: (epoch, mode),
         });
         let (cmds, _) = frame(&mut panel, &snap, &egui, vec![]);
         if epoch == 17 {
-            assert!(matches!(cmds.as_slice(), [UiCommand::Mesh(MeshCmd::ReconstructMeasured {
+            assert!(
+                matches!(cmds.as_slice(), [UiCommand::Mesh(MeshCmd::ReconstructMeasured {
                 raw, derived, mode: selected, project_epoch: 17,
-            })] if *selected == mode && raw.to_str() == Some("scan.raptor-raw") && derived.to_str() == Some("scan.raptor-derv")));
+            })] if *selected == mode && raw.to_str() == Some("scan.raptor-raw") && derived.to_str() == Some("scan.raptor-derv"))
+            );
         } else {
             assert!(cmds.is_empty());
         }
@@ -210,8 +250,33 @@ pub(crate) fn frame(
                 selected_points: 0,
                 interaction: &mut interaction,
             };
-            panel.ui_measurement(ui, &mut ctx);
-            panel.ui(ui, &mut ctx);
+            panel.sync_snapshot(snap);
+            let editor = if panel.precision.open {
+                Tool::Precision
+            } else {
+                Tool::Features
+            };
+            for tool in [
+                Tool::Variants,
+                Tool::Deviation,
+                editor,
+                Tool::Generate,
+                Tool::Reconstruct,
+                Tool::Smooth,
+            ] {
+                ui.push_id(tool, |ui| panel.operation_ui(ui, &mut ctx, tool, true));
+            }
+            // Stand in for the host footer to exercise the operation dispatch.
+            for (tool, label) in [
+                (Tool::Generate, "Rekonstruieren (zielgerichtet)"),
+                (Tool::Smooth, "Netz glätten"),
+                (Tool::Fill, "Löcher schließen"),
+                (Tool::Decimate, "Decimate Mesh"),
+            ] {
+                if ui.button(label).clicked() {
+                    panel.apply_operation(&mut ctx, tool);
+                }
+            }
         },
     );
     output.textures_delta.clear();
@@ -520,12 +585,6 @@ fn native_ordinary_actions_require_explicit_mesh_and_analysis_reference() {
     snap.scene.push(editable);
     let mut panel = MeshPanel::default();
     let ctx = egui::Context::default();
-    click(
-        &mut panel,
-        &snap,
-        &ctx,
-        "EXPERTENMODUS — TECHNISCHE EINSTELLUNGEN",
-    );
     for id in [None, Some(SceneNodeId(1)), Some(SceneNodeId(11))] {
         snap.active_node = id;
         for action in [

@@ -312,6 +312,7 @@ impl ScannerBackend for WorkerBackend {
         }
         let label = match &c {
             UiCommand::Capture(CaptureCmd::SeekScan { .. }) => Some("Messstand rekonstruieren"),
+            UiCommand::Capture(CaptureCmd::BalanceScan { .. }) => Some("Messdichte ausgleichen"),
             UiCommand::Capture(CaptureCmd::ContinueScan { .. }) => Some("Scan fortsetzen"),
             UiCommand::Mesh(_) => Some("Mesh processing"),
             UiCommand::Edit(_) => Some("Point cloud editing"),

@@ -39,7 +39,7 @@ fn denied_is_distinct_from_absent() {
     use std::{fs, os::unix::fs::PermissionsExt};
     let dir = std::env::temp_dir().join(format!("ods-permissions-{}",std::process::id()));
     fs::create_dir(&dir).unwrap();
-    fs::set_permissions(&dir,fs::Permissions::from_mode(0)).unwrap();
+    fs::set_permissions(&dir,fs::Permissions::from_mode(0o000)).unwrap();
     let status = access(&dir.join("video1"),true);
     fs::set_permissions(&dir,fs::Permissions::from_mode(0o700)).unwrap();
     fs::remove_dir(dir).unwrap();

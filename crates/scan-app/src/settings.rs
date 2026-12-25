@@ -65,7 +65,7 @@ impl Settings {
         let render=state.map(|s|s.adapter.get_info());
         let hardware=crate::performance_profile::Hardware::detect(render.as_ref());
         hardware.apply(p.performance);
-        scan_backend::set_classic_capture(p.classic_capture);
+        scan_backend::set_capture_profile(p.capture);
         let mut this = Self {
             saved: p.clone(),
             launch_calibration: false,
@@ -106,9 +106,21 @@ impl Settings {
         }
         this
     }
+    pub(crate) fn save_capture(&mut self, profile: scan_backend::CaptureProfile) -> Result<(), String> {
+        let mut next = self.saved.clone();
+        next.capture = profile;
+        next.save()?;
+        self.saved = next;
+        scan_backend::set_capture_profile(profile);
+        Ok(())
+    }
+
     pub fn begin_scanners(&mut self) {
+        self.begin_page(Page::Scanner);
+    }
+    pub(crate) fn begin_page(&mut self, page: Page) {
         self.begin();
-        self.page = Page::Scanner;
+        self.page = page;
     }
     pub fn begin(&mut self) {
         self.library.invalidate();
@@ -199,19 +211,7 @@ impl Settings {
             });
         });
         ui.separator();
-        let caption = |p| match p {
-            Page::Look => t("Darstellung", "Appearance"),
-            Page::Language => t("Sprache", "Language"),
-            Page::Navigation => t("3D-Navigation", "3D navigation"),
-            Page::Hotkeys => "Hotkeys",
-            Page::Calibration => t("Kalibrierung", "Calibration"),
-            Page::Scanner => t("Scanner", "Scanners"),
-            Page::Hardware => "Hardware",
-            Page::Performance => t("Leistung", "Performance"),
-            Page::Gpu => t("Grafik & GPU", "Graphics & GPU"),
-            Page::System => t("Systeminfo", "System info"),
-            Page::About => t("Über Open3DScan", "About Open3DScan"),
-        };
+        let caption = |p: Page| p.caption(de);
         ui.allocate_ui_with_layout(vec2(w,h),egui::Layout::left_to_right(egui::Align::Min),|ui|{
             ui.set_max_height(h);
             let side=(w*0.25).clamp(110.,180.);
@@ -222,14 +222,11 @@ impl Settings {
                     let mut group=None;
                     for p in Page::ALL.into_iter().filter(|p|p.matches(&self.query)) {
                         if !self.page.matches(&self.query){self.page=p;}
-                        let key = match p {
-                            Page::Scanner|Page::Hardware|Page::Calibration|Page::Performance|Page::Gpu => "HARDWARE",
-                            Page::System|Page::About => "INFORMATION",
-                            _ => t("OBERFLÄCHE","INTERFACE"),
-                        };
+                        let key = p.group(de);
                         if group!=Some(key){ui.add_space(12.);ui.small(key);group=Some(key);}
                         let active=p==self.page;
-                        if ui.add_sized([side-8.,29.],egui::Button::selectable(active,caption(p))).clicked(){self.page=p;}
+                        let entry = ui.add_sized([side-8.,29.], egui::Button::selectable(active, caption(p)));
+                        if entry.on_hover_text(caption(p)).clicked() { self.page=p; }
                     }
                 });
             });
@@ -247,6 +244,10 @@ impl Settings {
                         let mut pct=(self.draft.scale*100.).round() as i32;
                         if ui.add(egui::Slider::new(&mut pct,80..=150).step_by(5.).suffix(" %")).changed(){self.draft.scale=pct as f32/100.;}
                         ui.checkbox(&mut self.draft.compact,t("Kompakte Abstände","Compact spacing"));
+                        ui.add_space(12.);
+                        ui.label(t("Werkzeugdarstellung", "Tool inspector"));
+                        ui.radio_value(&mut self.draft.floating_tools, false, t("Links angedockt", "Docked on the left"));
+                        ui.radio_value(&mut self.draft.floating_tools, true, t("Schwebendes Werkzeugfenster", "Floating tool window"));
                         ui.add_space(10.);ui.weak(t("Die Darstellung ändert sich beim Übernehmen. Die Messfarben bleiben erhalten.","Applied on save. Measurement colors remain unchanged."));
                     },
                     Page::Language=>{
@@ -267,17 +268,7 @@ impl Settings {
                     Page::Hardware=>self.setup.show(ui,snap,commands,de),
                     Page::Performance=>{
                         ui.strong(t("Aufnahme ab nächster Sitzung", "Capture from next session"));
-                        ui.horizontal_wrapped(|ui| {
-                            ui.selectable_value(&mut self.draft.classic_capture, true, t("Klassisch", "Classic"));
-                            ui.selectable_value(&mut self.draft.classic_capture, false, "High-End");
-                        });
-                        if self.draft.classic_capture {
-                            ui.small(t("Live-Punktwolke ohne automatisches Archiv. Ohne manuelle RAW-Aufnahme ist keine Neuberechnung aus Einzelbildern möglich.",
-                                "Live point cloud without automatic archiving. Record RAW manually to enable reprocessing from individual frames."));
-                        } else {
-                            ui.small(t("Archiviert RAW und berechnete Frames schon in Bereitschaft. Benötigt schnellen Speicher und viel Platz.",
-                                "Archives RAW and derived frames from standby. Requires fast storage and ample disk space."));
-                        }
+                        capture_options(ui, &mut self.draft.capture, de);
                         ui.separator();
                         ui.strong(t("Vorschauleistung", "Preview performance"));
                         self.hardware.show(ui,&mut self.draft.performance,de);
@@ -297,7 +288,14 @@ impl Settings {
                     },
                     Page::About=>about::show(ui,de),
                     Page::System=>{
-                        ui.label(crate::launch::version());ui.separator();
+                        ui.label(crate::launch::version());
+                        if ui.button(t("Systembericht kopieren", "Copy system report"))
+                            .on_hover_text(t("Nur App-Version und Grafikgeräte", "App version and graphics devices only")).clicked() {
+                            let mut report = vec![crate::launch::version()];
+                            report.extend(self.devices.iter().map(|d| format!("{} · {}", d.name, d.driver)));
+                            ui.ctx().copy_text(report.join("\n"));
+                        }
+                        ui.separator();
                         ui.strong(t("Verfügbare Vulkan-Geräte","Available Vulkan devices"));
                         if self.devices.is_empty(){ui.label(t("Keine Hardware-GPU gefunden.","No hardware GPU detected."));}
                         for d in &self.devices {ui.add_space(6.);ui.label(&d.name);if let DeviceChoice::Adapter{vendor,device}=d.choice{ui.monospace(format!("{:04x}:{:04x} · {}",vendor,device,d.driver));}}
@@ -325,10 +323,11 @@ impl Settings {
                         self.draft.design = defaults.design;
                         self.draft.scale = defaults.scale;
                         self.draft.compact = defaults.compact;
+                        self.draft.floating_tools = defaults.floating_tools;
                     }
                     Page::Performance => {
                         self.draft.performance = defaults.performance;
-                        self.draft.classic_capture = defaults.classic_capture;
+                        self.draft.capture = defaults.capture;
                     }
                     Page::Gpu => {
                         self.draft.render = defaults.render;
@@ -371,7 +370,7 @@ impl Settings {
                             self.saved = self.draft.clone();
                             apply(ctx, &self.saved);
                             self.hardware.apply(self.saved.performance);
-                            scan_backend::set_classic_capture(self.saved.classic_capture);
+                            scan_backend::set_capture_profile(self.saved.capture);
                             self.error = None;
                             close = ok;
                         }
@@ -383,6 +382,26 @@ impl Settings {
         close
     }
 }
+pub(crate) fn capture_options(ui: &mut Ui, profile: &mut scan_backend::CaptureProfile, de: bool) {
+    use scan_backend::CaptureProfile;
+    let t = |a: &'static str, b: &'static str| if de { a } else { b };
+    ui.horizontal_wrapped(|ui| {
+        ui.selectable_value(profile, CaptureProfile::Classic, t("Klassisch", "Classic"));
+        ui.selectable_value(profile, CaptureProfile::LaserPlus, "Laser+");
+        ui.selectable_value(profile, CaptureProfile::HighEnd, "High-End");
+    });
+    if *profile == CaptureProfile::LaserPlus {
+        ui.small(t("Bei 7 Linien, Markern und festem Raster speichert das Projekt Linien-ID, Pose und verfügbaren Marker-RMS. Sonst wie Klassisch. Kein automatisches RAW-Archiv.",
+            "With 7 lines, markers and a fixed grid, the project stores line IDs, pose and available marker RMS. Otherwise Classic. No automatic RAW archive."));
+    } else if *profile == CaptureProfile::Classic {
+        ui.small(t("Live-Punktwolke ohne automatisches Archiv. Ohne manuelle RAW-Aufnahme ist keine Neuberechnung aus Einzelbildern möglich.",
+            "Live point cloud without automatic archiving. Record RAW manually to enable reprocessing from individual frames."));
+    } else {
+        ui.small(t("Archiviert RAW und berechnete Frames schon in Bereitschaft. Benötigt schnellen Speicher und viel Platz.",
+            "Archives RAW and derived frames from standby. Requires fast storage and ample disk space."));
+    }
+}
+
 fn adapter(
     ui: &mut Ui,
     id: &str,

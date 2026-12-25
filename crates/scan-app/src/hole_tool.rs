@@ -184,11 +184,32 @@ impl HoleTool {
         }))
     }
 
+    pub(crate) fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({"max_mm":self.max_mm,"curvature":self.curvature})
+    }
+
+    pub(crate) fn restore(&mut self, value: &serde_json::Value) -> bool {
+        let (Some(limit),Some(curvature))=(value["max_mm"].as_f64(),value["curvature"].as_f64()) else {return false};
+        if !(2.0..=2000.0).contains(&limit) || !(0.0..=1.0).contains(&curvature) {return false;}
+        self.max_mm=limit as f32;
+        self.curvature=curvature as f32;
+        self.selected=None;
+        self.preview=None;
+        true
+    }
+
+    pub(crate) fn apply(&mut self, mesh: &MeshBuffer, commands: &mut Vec<UiCommand>) -> bool {
+        let Some(command)=self.command(mesh) else {return false};
+        commands.push(command);
+        self.select(None,mesh);
+        true
+    }
+
     pub(crate) fn controls(
         &mut self,
         ui: &mut egui::Ui,
         mesh: Option<&MeshBuffer>,
-        commands: &mut Vec<UiCommand>,
+        de: bool,
     ) {
         if !self.active {
             return;
@@ -200,7 +221,7 @@ impl HoleTool {
                     egui::Slider::new(&mut self.max_mm, 2.0..=2000.0)
                         .logarithmic(true)
                         .suffix(" mm")
-                        .text("Max. Lochumfang"),
+                        .text(if de {"Max. Lochumfang"} else {"Max. perimeter"}),
                 )
                 .changed();
             let mut percent = self.curvature * 100.0;
@@ -208,7 +229,7 @@ impl HoleTool {
                 .add_enabled(
                     self.selected.is_some(),
                     egui::Slider::new(&mut percent, 0.0..=100.0)
-                        .text("Krümmung folgen")
+                        .text(if de {"Krümmung folgen"} else {"Follow curvature"})
                         .suffix(" %")
                         .integer(),
                 )
@@ -226,43 +247,28 @@ impl HoleTool {
                 } else if follow_changed {
                     self.select(self.selected, mesh);
                 }
-                let command = self.command(mesh);
-                if ui
-                    .add_enabled(command.is_some(), egui::Button::new("Füllung übernehmen"))
-                    .clicked()
-                    && let Some(command) = command
-                {
-                    commands.push(command);
-                    self.select(None, mesh);
-                }
-            }
-            if ui.button("Beenden").clicked() {
-                self.close();
             }
         });
+        let tr = |a,b| if de {a} else {b};
         let text = if let Some(rim) = self.rim() {
-            format!(
-                "Ausgewählt: {:.1} mm Umfang · gelbe Fläche ist nur Vorschau",
-                rim.perimeter_mm
-            )
+            let length=rim.perimeter_mm;
+            if de {format!("Ausgewählt: {length:.1} mm Umfang · gelbe Fläche ist nur Vorschau")}
+            else {format!("Selected: {length:.1} mm perimeter · yellow patch is a preview")}
         } else if let Some(rims) = &self.rims {
-            let count = rims
-                .iter()
-                .filter(|r| r.perimeter_mm <= f64::from(self.max_mm))
-                .count();
+            let count = rims.iter().filter(|r| r.perimeter_mm <= f64::from(self.max_mm)).count();
             if count == 0 {
-                "Keine geschlossenen Randkonturen bis zu diesem Umfang gefunden.".into()
+                tr("Keine geschlossenen Randkonturen bis zu diesem Umfang gefunden.","No closed boundaries within this perimeter.").into()
+            } else if de {
+                format!("{count} Lochränder · blaue Kontur im 3D-View anklicken (auch rückseitige Konturen sichtbar)")
             } else {
-                format!(
-                    "{count} Lochränder · blaue Kontur im 3D-View anklicken (auch rückseitige Konturen sichtbar)"
-                )
+                format!("{count} boundaries · pick a blue contour in 3D (including back-facing contours)")
             }
         } else if self.search_failed {
-            "Lochrandsuche fehlgeschlagen. Werkzeug bitte neu öffnen.".into()
+            tr("Lochrandsuche fehlgeschlagen. Werkzeug bitte neu öffnen.","Boundary search failed. Reopen this tool.").into()
         } else if self.key.is_some() {
-            "Lochränder werden gesucht …".into()
+            tr("Lochränder werden gesucht …","Searching for boundaries …").into()
         } else {
-            "Ein sichtbares, bearbeitbares Netz auswählen.".into()
+            tr("Ein sichtbares, bearbeitbares Netz auswählen.","Select a visible, editable mesh.").into()
         };
         ui.small(text);
         if let Some(Err(error)) = self.preview {
@@ -479,24 +485,11 @@ mod tests {
 
         let mut commands = Vec::new();
         let ribbon = egui::Context::default();
-        let mut out = ribbon.run_ui(input(vec![]), |ui| {
-            tool.controls(ui, Some(&mesh), &mut commands)
-        });
-        out.textures_delta.clear();
-        assert!(commands.is_empty());
-        let apply = out
-            .shapes
-            .iter()
-            .find_map(|s| match &s.shape {
-                Shape::Text(t) if t.galley.text() == "Füllung übernehmen" => {
-                    Some(t.visual_bounding_rect().center())
-                }
-                _ => None,
-            })
-            .unwrap();
-        ribbon.run_ui(press(apply), |ui| {
-            tool.controls(ui, Some(&mesh), &mut commands)
+        ribbon.run_ui(input(vec![]), |ui| {
+            tool.controls(ui, Some(&mesh), true);
         }).textures_delta.clear();
+        assert!(commands.is_empty());
+        assert!(tool.apply(&mesh, &mut commands));
         assert!(
             matches!(commands.as_slice(), [UiCommand::Mesh(MeshCmd::FillSelectedHole {
             target: SceneNodeId(5), project_epoch: 7, revision: 3, preview_center: None, rim, ..

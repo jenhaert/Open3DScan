@@ -10,7 +10,7 @@ fn blue_selection_replay() {
         .map(|s| s.parse::<i64>().expect("invalid SCAN_BLUE_START_US"));
     let run = |mask| {
         let mut b = LiveScannerBackend::offline();
-        b.ensure_capture_recording(true).unwrap();
+        b.ensure_capture_recording(crate::CaptureProfile::Classic).unwrap();
         let mode = ScanMode::BlueLaser7Line;
         b.state.device.scan_mode = mode;
         b.state.device.capabilities.apply_mode_distance_bounds(mode);
@@ -41,6 +41,7 @@ fn blue_selection_replay() {
             std::fs::File::open(std::env::var_os("SCAN_BLUE_RAW").unwrap()).unwrap(),
         )).unwrap();
         let mut sync = StereoSynchronizer::default();
+        let mut decode_us = [Vec::new(), Vec::new()];
         let mut times = Vec::new();
         let mut locked = 0;
         let mut segments = 0;
@@ -59,7 +60,9 @@ fn blue_selection_replay() {
                 _ => continue,
             }
             let (width, height) = (u32::from(rec.width), u32::from(rec.height));
+            let decode_start = Instant::now();
             let Ok(gray8) = scan_driver::rle::decode_mjpg_gray(&rec.payload, width as usize, height as usize) else { continue };
+            decode_us[usize::from(rec.kind == StreamKind::Ir2)].push(decode_start.elapsed().as_micros());
             let sequence = rec.sequence;
             let timestamp_us = rec.timestamp_us;
             let packet = if rec.kind == StreamKind::Ir1 {
@@ -78,6 +81,15 @@ fn blue_selection_replay() {
             if times.len() == 150 { break; }
         }
         assert_eq!(times.len(), 150);
+        // The two decoders run on separate capture threads, each with a full frame interval.
+        for (i, samples) in decode_us.iter_mut().enumerate() {
+            samples.sort_unstable();
+            let p95 = samples[(samples.len() * 95).div_ceil(100) - 1];
+            eprintln!("IR{} decode samples={} p95_us={p95}", i + 1, samples.len());
+            if let Ok(limit) = std::env::var("SCAN_DECODE_P95_US") {
+                assert!(p95 <= limit.parse::<u128>().unwrap(), "IR{} decode budget exceeded", i + 1);
+            }
+        }
         b.fusion.flush_final();
         assert!(b.recorder.is_none() && b.derived_archive.is_none());
         let voxels = b.fusion.voxel_count();

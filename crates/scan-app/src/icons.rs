@@ -1,12 +1,25 @@
 //! Crisp procedural vector icons painted directly via `egui::Painter`.
 //! Avoids missing system glyph issues and keeps iconography razor-sharp at any DPI.
 
-use egui::{Color32, Pos2, Rect, Stroke, StrokeKind, Vec2};
+use egui::{Color32, Pos2, Rect, Stroke, StrokeKind};
+
+pub fn app_icon() -> egui::IconData {
+    eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/branding/app-icon-light.png"))
+        .expect("bundled Open3DScan icon must be valid PNG")
+}
+
+pub fn brand_texture(ctx: &egui::Context) -> egui::TextureHandle {
+    let icon = app_icon();
+    let image = egui::ColorImage::from_rgba_unmultiplied(
+        [icon.width as usize, icon.height as usize],
+        &icon.rgba,
+    );
+    ctx.load_texture("Open3DScan", image, egui::TextureOptions::LINEAR)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Icon {
     // Brand & workflow
-    RaptorLogo,
     Scan,
     Edit,
     Align,
@@ -55,14 +68,6 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
     let pt = |x: f32, y: f32| Pos2::new(c.x + x * r, c.y + y * r);
 
     match icon {
-        Icon::RaptorLogo => {
-            // 3 diagonal laser beams + diamond sensor reticle
-            let inner = Rect::from_center_size(c, Vec2::splat(r * 1.7));
-            painter.rect_stroke(inner, 3.0, st, StrokeKind::Inside);
-            painter.line_segment([pt(-0.6, -0.55), pt(0.6, -0.55)], st);
-            painter.line_segment([pt(-0.75, 0.0), pt(0.75, 0.0)], st);
-            painter.line_segment([pt(-0.6, 0.55), pt(0.6, 0.55)], st);
-        }
         Icon::Scan => {
             // Corner brackets + horizontal laser scan line
             let k = 0.85;

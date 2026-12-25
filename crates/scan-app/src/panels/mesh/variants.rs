@@ -1,4 +1,5 @@
 //! Native, read-only archived result comparison. No source decoding lives here.
+use super::tr;
 use scan_api::{
     AppStateSnapshot, ArchivedVariantSelection, ArchivedVariantShow, ScanSessionState, SceneCmd,
     SceneNodeKind, UiCommand,
@@ -11,7 +12,13 @@ pub(super) struct SavedVariants {
     epoch: Option<u64>,
     pending: Option<(ArchivedVariantShow, Instant)>,
     next_request: u64,
-    error: Option<String>,
+    error: Option<ShowError>,
+}
+
+enum ShowError {
+    Removed,
+    Timeout,
+    Backend(String),
 }
 
 fn valid(snap: &AppStateSnapshot, selection: ArchivedVariantSelection) -> bool {
@@ -44,7 +51,8 @@ impl SavedVariants {
         }
         if let Some((request, since)) = self.pending {
             if !valid(snap, request.selection) || request.peer.is_some_and(|p| !valid(snap, p)) {
-                self.fail_pending("Ergebnis entfernt; Anzeige nicht bestätigt");
+                self.pending = None;
+                self.error = Some(ShowError::Removed);
             } else if snap.archived_variant_show == Some(request)
                 && snap.selected_archived_variant == Some(request.selection)
                 && snap.mesh_report_node == Some(request.selection.result_node)
@@ -56,14 +64,15 @@ impl SavedVariants {
             {
                 self.pending = None;
             } else if since.elapsed() >= Duration::from_secs(15) {
-                self.fail_pending("Keine Bestätigung (Zeitlimit / Verbindung). Gespeicherten Berichtseigentümer beachten; Anzeige erneut ausdrücklich anfordern.");
+                self.pending = None;
+                self.error = Some(ShowError::Timeout);
             }
         }
     }
 
     pub(super) fn fail_pending(&mut self, message: &str) {
         if self.pending.take().is_some() {
-            self.error = Some(message.into());
+            self.error = Some(ShowError::Backend(message.into()));
         }
     }
 
@@ -85,15 +94,20 @@ impl SavedVariants {
         ui: &mut egui::Ui,
         snap: &AppStateSnapshot,
         commands: &mut Vec<UiCommand>,
+        de: bool,
     ) {
         self.sync_snapshot(snap);
         super::card(ui, |ui| {
-            ui.heading("Gespeicherte Varianten");
+            ui.heading(tr(de, "Gespeicherte Varianten", "Saved variants"));
             if snap.archived_variants.is_empty() {
-                ui.label("In diesem Projekt sind noch keine Netzvarianten gespeichert.");
+                ui.label(tr(
+                    de,
+                    "In diesem Projekt sind noch keine Netzvarianten gespeichert.",
+                    "No mesh variants saved in this project yet.",
+                ));
                 return;
             }
-            ui.label("Zwei Netze wählen und mit „A anzeigen“ oder „B anzeigen“ in derselben Ansicht wechseln.");
+            ui.label(tr(de,"Zwei Netze wählen und mit „A anzeigen“ oder „B anzeigen“ in derselben Ansicht wechseln.","Choose two meshes and switch between them in the same view using Show A or Show B."));
             let gate = snap.active_job.is_some()
                 || snap.device.session_state == ScanSessionState::Scanning
                 || snap.scanner_pose.is_some_and(|p| p.attach_viewport);
@@ -104,10 +118,20 @@ impl SavedVariants {
                             self.slots[index]
                                 .and_then(|s| snap.scene.iter().find(|n| n.id == s.result_node))
                                 .map(|n| n.name.clone())
-                                .unwrap_or_else(|| format!("{label} wählen …")),
+                                .unwrap_or_else(|| {
+                                    if de {
+                                        format!("{label} wählen …")
+                                    } else {
+                                        format!("Choose {label} …")
+                                    }
+                                }),
                         )
                         .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut self.slots[index], None, "Keine Auswahl");
+                            ui.selectable_value(
+                                &mut self.slots[index],
+                                None,
+                                tr(de, "Keine Auswahl", "No selection"),
+                            );
                             for summary in &snap.archived_variants {
                                 let selection = ArchivedVariantSelection {
                                     project_epoch: snap.project_epoch,
@@ -133,12 +157,22 @@ impl SavedVariants {
             });
             let self_comparison = self.slots[0].is_some() && self.slots[0] == self.slots[1];
             if self_comparison {
-                ui.label("Selbstvergleich: bitte zwei verschiedene Ergebnisse wählen.");
+                ui.label(tr(
+                    de,
+                    "Selbstvergleich: bitte zwei verschiedene Ergebnisse wählen.",
+                    "Self-comparison: select two different results.",
+                ));
             }
             if gate {
-                ui.label("Anzeige gesperrt: Verarbeitung, Scanning oder angehängte Scanneransicht. Bereits geladene Berichte bleiben lesbar; Kamera manuell bedienbar.");
+                ui.label(tr(de,"Anzeige gesperrt: Verarbeitung, Scanning oder angehängte Scanneransicht. Bereits geladene Berichte bleiben lesbar; Kamera manuell bedienbar.","Display locked while processing, scanning or following the scanner. Loaded reports remain readable; camera controls are available."));
             }
-            for (index, label) in ["A anzeigen", "B anzeigen"].into_iter().enumerate() {
+            for (index, label) in [
+                tr(de, "A anzeigen", "Show A"),
+                tr(de, "B anzeigen", "Show B"),
+            ]
+            .into_iter()
+            .enumerate()
+            {
                 if ui
                     .add_enabled(
                         !gate
@@ -164,13 +198,24 @@ impl SavedVariants {
             }
             if let Some((request, _)) = self.pending {
                 ui.spinner();
-                ui.label(format!(
-                    "Anzeige wird bestätigt: Ergebnis {} · Iteration {}",
-                    request.selection.result_node.0, request.selection.iteration_id
-                ));
+                ui.label(if de {
+                    format!(
+                        "Anzeige wird bestätigt: Ergebnis {} · Iteration {}",
+                        request.selection.result_node.0, request.selection.iteration_id
+                    )
+                } else {
+                    format!(
+                        "Waiting for display confirmation: result {} · iteration {}",
+                        request.selection.result_node.0, request.selection.iteration_id
+                    )
+                });
             }
             if let Some(error) = &self.error {
-                ui.label(error);
+                ui.label(match error {
+                    ShowError::Removed=>tr(de,"Ergebnis entfernt; Anzeige nicht bestätigt","Result removed; display not confirmed"),
+                    ShowError::Timeout=>tr(de,"Keine Bestätigung (Zeitlimit / Verbindung). Gespeicherten Berichtseigentümer beachten; Anzeige erneut ausdrücklich anfordern.","No confirmation (timeout or lost connection). Check the saved report owner and request display again."),
+                    ShowError::Backend(message)=>message.as_str(),
+                });
             }
             if let [Some(a), Some(b)] = self.slots {
                 let input = |s: ArchivedVariantSelection| {
@@ -182,11 +227,11 @@ impl SavedVariants {
                         .map(|v| v.input_sha256)
                 };
                 if input(a) != input(b) {
-                    ui.label("Unterschiedliche Input-SHA: kein kontrollierter Vergleich identischer archivierter Eingaben.");
+                    ui.label(tr(de,"Unterschiedliche Input-SHA: kein kontrollierter Vergleich identischer archivierter Eingaben.","Different input hashes: archived inputs are not identical, so this is not a controlled comparison."));
                 } else {
-                    ui.label("Gleiche Input-SHA: identische archivierte Eingabe; keine Garantie für gemeinsame ausgewertete Abdeckung oder physische Genauigkeit.");
+                    ui.label(tr(de,"Gleiche Input-SHA: identische archivierte Eingabe; keine Garantie für gemeinsame ausgewertete Abdeckung oder physische Genauigkeit.","Matching input hashes: identical archived input does not guarantee shared coverage or physical accuracy."));
                 }
-                ui.label("Nur Sichtvergleich: keine gemeinsame Abdeckung berechnet, keine Mesh-zu-Mesh-Messung, keine automatische Wertung.");
+                ui.label(tr(de,"Nur Sichtvergleich: keine gemeinsame Abdeckung berechnet, keine Mesh-zu-Mesh-Messung, keine automatische Wertung.","Visual comparison only: no common coverage calculation, mesh-to-mesh measurement or automatic ranking."));
             }
             if let (Some(selection), Some(detail), Some(report)) = (
                 snap.selected_archived_variant,
@@ -197,24 +242,31 @@ impl SavedVariants {
                 && detail.result_node == selection.result_node
                 && detail.iteration_id == selection.iteration_id
             {
-                ui.label(format!(
-                    "Geladener Bericht: Ergebnis {} · Iteration {} (gespeichert, nur lesbar)",
-                    selection.result_node.0, selection.iteration_id
-                ));
-                ui.label("Policy: approximative Legacy-TSDF-Abweichung (missing-corner mean fill; Crop ignoriert), keine strenge Stützung oder absolute physische Genauigkeit.");
-                ui.label("Raw/Derived/Framepose/Kalibrierbindung: soweit nicht archiviert unbekannt. Literal gespeicherte Strings sind keine neu verifizierte physische Bindung. created_monotonic_us = monotone Mikrosekunden, kein Kalenderdatum.");
+                ui.label(if de {
+                    format!(
+                        "Geladener Bericht: Ergebnis {} · Iteration {} (gespeichert, nur lesbar)",
+                        selection.result_node.0, selection.iteration_id
+                    )
+                } else {
+                    format!(
+                        "Loaded report: result {} · iteration {} (saved, read-only)",
+                        selection.result_node.0, selection.iteration_id
+                    )
+                });
+                ui.label(tr(de,"Policy: approximative Legacy-TSDF-Abweichung (missing-corner mean fill; Crop ignoriert), keine strenge Stützung oder absolute physische Genauigkeit.","Policy: approximate legacy TSDF deviation (missing-corner mean fill; crop ignored), no strict support or absolute physical accuracy."));
+                ui.label(tr(de,"Raw/Derived/Framepose/Kalibrierbindung: soweit nicht archiviert unbekannt. Literal gespeicherte Strings sind keine neu verifizierte physische Bindung. created_monotonic_us = monotone Mikrosekunden, kein Kalenderdatum.","Raw/derived/frame pose/calibration links are unknown unless archived. Saved strings are not reverified physical links. created_monotonic_us = monotonic microseconds, not a calendar date."));
                 if report.deviation_observed_count == 0 {
-                    ui.label("Abweichung nicht verfügbar: 0 beobachtete Stichproben; numerische gespeicherte Platzhalter sind keine Messung.");
+                    ui.label(tr(de,"Abweichung nicht verfügbar: 0 beobachtete Stichproben; numerische gespeicherte Platzhalter sind keine Messung.","Deviation unavailable: 0 observed samples; saved numeric placeholders are not measurements."));
                 }
-                ui.label("Vollständige gespeicherte Metadaten: Wunsch-/Effektivrezepte, Repair-Defaults/-Versuche, Budget, Policy und Provenienz; None = nicht gespeichert / nicht angewendet, nicht heutige Defaults.");
+                ui.label(tr(de,"Vollständige gespeicherte Metadaten: Wunsch-/Effektivrezepte, Repair-Defaults/-Versuche, Budget, Policy und Provenienz; None = nicht gespeichert / nicht angewendet, nicht heutige Defaults.","Saved metadata: requested/effective recipes, repair defaults/attempts, budget, policy and provenance. None means not saved or not applied, not current defaults."));
                 ui.label(egui::RichText::new(format!("{detail:#?}")).monospace());
-                ui.label("Vollständiger tatsächlicher Bericht inkl. Safety-Diagnosen: invalid zählt ungültige Vertices; nicht endliche Diagnosen separat ungültig. Verworfene Versuche sind kein angewendetes Ergebnis.");
+                ui.label(tr(de,"Vollständiger tatsächlicher Bericht inkl. Safety-Diagnosen: invalid zählt ungültige Vertices; nicht endliche Diagnosen separat ungültig. Verworfene Versuche sind kein angewendetes Ergebnis.","Full report with safety diagnostics: invalid counts invalid vertices; non-finite diagnostics are separately invalid. Rejected attempts were not applied."));
                 for attempt in &report.safety_attempts {
                     let diagnostic = |value: f32| {
                         if value.is_finite() {
                             format!("{value}")
                         } else {
-                            "ungültig (nicht endlich)".into()
+                            tr(de, "ungültig (nicht endlich)", "invalid (non-finite)").into()
                         }
                     };
                     ui.label(format!(
@@ -222,9 +274,9 @@ impl SavedVariants {
                         attempt.stage,
                         attempt.attempt,
                         if attempt.accepted {
-                            "akzeptiert"
+                            tr(de, "akzeptiert", "accepted")
                         } else {
-                            "verworfen / nicht angewendet"
+                            tr(de, "verworfen / nicht angewendet", "rejected / not applied")
                         },
                         diagnostic(attempt.max_edge_mm),
                         diagnostic(attempt.max_aspect)
@@ -232,7 +284,11 @@ impl SavedVariants {
                 }
                 ui.label(egui::RichText::new(format!("{report:#?}")).monospace());
             } else {
-                ui.label("„A anzeigen“ oder „B anzeigen“ öffnet auch den gespeicherten Bericht.");
+                ui.label(tr(
+                    de,
+                    "„A anzeigen“ oder „B anzeigen“ öffnet auch den gespeicherten Bericht.",
+                    "Show A or Show B also opens the saved report.",
+                ));
             }
         });
     }

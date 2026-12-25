@@ -212,11 +212,16 @@ fn is_portable_archive(path: &std::path::Path) -> Result<bool, String> {
     Ok(&magic == scan_io::archive::ARCHIVE_MAGIC)
 }
 fn decode_scan(data: &[u8]) -> std::io::Result<(Vec<super::sources::TsdfSource>, Option<crate::timeline::Shared>)> {
-    if data.starts_with(crate::timeline::MAGIC) {
+    if data.starts_with(crate::timeline::MAGIC) || data.starts_with(crate::timeline::LASER_MAGIC) {
         let (source, timeline) = crate::timeline::unpack(data)?;
         let sources = super::sources::decode_sources(&source)?;
         if sources.len()!=1 || sources[0].volume.lock().unwrap().voxel_size_mm!=timeline.voxel {
             return Err(std::io::Error::other("Timeline has no matching TSDF"));
+        }
+        // TSDFRAW1 stores observations, not the extraction policy. The original
+        // surface must use the same support rule when transferring edits on replay.
+        if timeline.noise == scan_api::NoiseFilter::Adaptive {
+            sources[0].volume.lock().unwrap().set_metric_noise(true);
         }
         Ok((sources,Some(std::sync::Arc::new(std::sync::Mutex::new(timeline)))))
     } else {

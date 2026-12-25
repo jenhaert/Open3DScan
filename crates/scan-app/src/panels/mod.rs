@@ -19,7 +19,7 @@ use scan_api::{AppStateSnapshot, SceneNodeId, UiCommand};
 use crate::icons::Icon;
 use crate::interaction::ViewportInteraction;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WorkflowStage {
     Scan,
     Edit,
@@ -30,7 +30,23 @@ pub enum WorkflowStage {
     Export,
 }
 
+/// A workspace is a boundary for controls, not a document or a scene node.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Workspace {
+    Scan,
+    Studio,
+    Export,
+    Calibration,
+}
+
 impl WorkflowStage {
+    pub fn workspace(self) -> Workspace {
+        match self {
+            Self::Scan => Workspace::Scan,
+            Self::Export => Workspace::Export,
+            Self::Edit | Self::Align | Self::Mesh | Self::Texture | Self::Metrology => Workspace::Studio,
+        }
+    }
     pub const ALL: [Self; 7] = [
         Self::Scan,
         Self::Edit,
@@ -97,43 +113,4 @@ pub struct PanelCtx<'a> {
     pub fit_node: &'a mut Option<SceneNodeId>,
     pub selected_points: usize,
     pub interaction: &'a mut ViewportInteraction,
-}
-
-/// No provenance is inferred: choosing a cloud is an explicit scene selection.
-fn cloud_selector(ui: &mut egui::Ui, ctx: &mut PanelCtx<'_>, label: &str) {
-    let active = ctx.snap.active_node.and_then(|id| {
-        ctx.snap
-            .scene
-            .iter()
-            .find(|n| n.id == id && n.kind == scan_api::SceneNodeKind::PointCloud)
-    });
-    egui::ComboBox::from_id_salt(label)
-        .selected_text(
-            active
-                .map(|n| n.name.as_str())
-                .unwrap_or("Punktwolke wählen …"),
-        )
-        .show_ui(ui, |ui| {
-            for cloud in ctx
-                .snap
-                .scene
-                .iter()
-                .filter(|n| n.kind == scan_api::SceneNodeKind::PointCloud)
-            {
-                let name = format!(
-                    "{}{}",
-                    cloud.name,
-                    if cloud.visible { "" } else { " (ausgeblendet)" }
-                );
-                if ui
-                    .selectable_label(Some(cloud.id) == ctx.snap.active_node, name)
-                    .clicked()
-                {
-                    ctx.commands
-                        .push(UiCommand::Scene(scan_api::SceneCmd::SelectNode(Some(
-                            cloud.id,
-                        ))));
-                }
-            }
-        });
 }

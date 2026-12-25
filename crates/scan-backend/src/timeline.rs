@@ -10,12 +10,43 @@ use std::{
 
 #[cfg(test)]
 mod tests;
+mod balance;
 
 pub(crate) type Shared = Arc<Mutex<Timeline>>;
 pub(crate) struct Stamp {
     pub log: Shared,
     pub timestamp: i64,
     pub markers: Vec<MarkerHole>,
+    pub laser: Option<Box<LaserDetail>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct LaserDetail {
+    /// Optical to fusion space: three rotation columns, then translation in mm.
+    pub pose: [f64; 12],
+    /// Current marker fit only; not a per-point uncertainty.
+    pub marker_rms_mm: Option<f64>,
+    pub ids: Vec<u8>,
+}
+
+impl LaserDetail {
+    pub(crate) fn valid(&self, n: usize) -> bool {
+        self.ids.len() == n && self.ids.iter().all(|&id| id < 7)
+            && self.pose.iter().all(|v| v.is_finite() && v.abs() <= 1e6)
+            && self.marker_rms_mm.is_none_or(|v| (0.0..=1e6).contains(&v))
+    }
+
+    fn summary(&self) -> scan_api::LaserSummary {
+        let mut counts = [0; 7];
+        for &id in &self.ids {
+            counts[id as usize] += 1;
+        }
+        scan_api::LaserSummary {
+            counts,
+            marker_rms_mm: self.marker_rms_mm,
+            camera_mm: [self.pose[9], self.pose[10], self.pose[11]],
+        }
+    }
 }
 
 pub(crate) struct Frame {
@@ -26,6 +57,7 @@ pub(crate) struct Frame {
     rays: Vec<[f64; 3]>,
     colors: Option<Vec<[u8; 3]>>,
     pub markers: Vec<MarkerHole>,
+    laser: Option<Box<LaserDetail>>,
 }
 
 #[derive(Clone)]
@@ -53,6 +85,7 @@ impl Timeline {
             preview: Default::default(),
         }
     }
+    #[allow(clippy::too_many_arguments)]
     pub fn push(
         &mut self,
         timestamp: i64,
@@ -61,6 +94,7 @@ impl Timeline {
         rays: Vec<[f64; 3]>,
         colors: Option<Vec<[u8; 3]>>,
         markers: Vec<MarkerHole>,
+        laser: Option<Box<LaserDetail>>,
     ) {
         self.preview.take();
         self.frames.push(Arc::new(Frame {
@@ -71,6 +105,7 @@ impl Timeline {
             rays,
             colors,
             markers,
+            laser,
         }));
         self.cursor = self.frames.len();
     }
@@ -84,6 +119,7 @@ impl Timeline {
                         .map(|f| scan_api::ScanStep {
                             parent: f.parent,
                             timestamp_us: f.timestamp,
+                            laser: f.laser.as_deref().map(LaserDetail::summary),
                             sample: f
                                 .points
                                 .iter()
@@ -104,19 +140,23 @@ impl Timeline {
             self.noise.thresholds()
         }
     }
-    pub fn rebuild(&self, mut cursor: usize) -> Result<TsdfVolume, String> {
+    fn path(&self, mut cursor: usize) -> Result<Vec<(usize, &Frame)>, String> {
         if cursor == 0 || cursor > self.frames.len() {
             return Err("Unbekannter Messstand".into());
         }
         let mut path = Vec::new();
         while cursor > 0 {
             let f = &self.frames[cursor - 1];
-            path.push(f);
+            path.push((cursor, f.as_ref()));
             cursor = f.parent;
         }
+        path.reverse();
+        Ok(path)
+    }
+    pub fn rebuild(&self, cursor: usize) -> Result<TsdfVolume, String> {
         let mut v = TsdfVolume::new(self.voxel);
         v.set_metric_noise(self.noise == NoiseFilter::Adaptive);
-        for f in path.into_iter().rev() {
+        for (_, f) in self.path(cursor)? {
             if f.prune {
                 v.prune_noise_voxels(self.thresholds().0, 180);
             }
@@ -135,6 +175,7 @@ impl Timeline {
 }
 
 pub(crate) const MAGIC: &[u8; 8] = b"SCNTIME1";
+pub(crate) const LASER_MAGIC: &[u8; 8] = b"SCNTIME2";
 fn bad() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "Invalid scan timeline")
 }
@@ -146,9 +187,11 @@ pub(crate) fn pack(source: &[u8], t: &Timeline) -> io::Result<Vec<u8>> {
     if source.len() as u64 > MAX_SOURCE || t.frames.len() > MAX_FRAMES {
         return Err(bad());
     }
+    let extended = t.frames.iter().any(|f| f.laser.is_some());
+    let magic = if extended { LASER_MAGIC } else { MAGIC };
     let mut z = io::BufWriter::with_capacity(
         128 * 1024,
-        ZlibEncoder::new(MAGIC.to_vec(), Compression::fast()),
+        ZlibEncoder::new(magic.to_vec(), Compression::fast()),
     );
     z.write_all(&t.binding)?;
     z.write_all(&t.geometry)?;
@@ -181,6 +224,16 @@ pub(crate) fn pack(source: &[u8], t: &Timeline) -> io::Result<Vec<u8>> {
         if let Some(colors) = &f.colors {
             z.write_all(colors.as_flattened())?;
         }
+        if extended {
+            z.write_all(&[u8::from(f.laser.is_some())])?;
+            if let Some(d) = &f.laser {
+                if !d.valid(f.points.len()) { return Err(bad()); }
+                for v in d.pose { z.write_all(&v.to_le_bytes())?; }
+                z.write_all(&[u8::from(d.marker_rms_mm.is_some())])?;
+                if let Some(v) = d.marker_rms_mm { z.write_all(&v.to_le_bytes())?; }
+                z.write_all(&d.ids)?;
+            }
+        }
         for m in &f.markers {
             for v in m
                 .center_mm
@@ -195,7 +248,7 @@ pub(crate) fn pack(source: &[u8], t: &Timeline) -> io::Result<Vec<u8>> {
     z.write_all(&(source.len() as u64).to_le_bytes())?;
     z.write_all(source)?;
     let mut out = z.into_inner().map_err(|e| e.into_error())?.finish()?;
-    out.extend_from_slice(b"ENDTIME1");
+    out.extend_from_slice(if extended { b"ENDTIME2" } else { b"ENDTIME1" });
     Ok(out)
 }
 
@@ -223,9 +276,10 @@ fn flag(r: &mut impl Read) -> io::Result<bool> {
 }
 
 pub(crate) fn unpack(data: &[u8]) -> io::Result<(Vec<u8>, Timeline)> {
+    let extended = data.starts_with(LASER_MAGIC);
     let payload = data
-        .strip_prefix(MAGIC)
-        .and_then(|b| b.strip_suffix(b"ENDTIME1"))
+        .strip_prefix(if extended { LASER_MAGIC } else { MAGIC })
+        .and_then(|b| b.strip_suffix(if extended { b"ENDTIME2" } else { b"ENDTIME1" }))
         .ok_or_else(bad)?;
     let mut r = io::BufReader::new(ZlibDecoder::new(payload).take(MAX_SOURCE * 2));
     let binding = bytes(&mut r)?;
@@ -275,6 +329,16 @@ pub(crate) fn unpack(data: &[u8]) -> io::Result<(Vec<u8>, Timeline)> {
         } else {
             None
         };
+        let laser = if extended && flag(&mut r)? {
+            let mut pose = [0.; 12];
+            for v in &mut pose { *v = scalar(&mut r)?; }
+            let marker_rms_mm = if flag(&mut r)? { Some(scalar(&mut r)?) } else { None };
+            let mut ids = vec![0; n];
+            r.read_exact(&mut ids)?;
+            let d = LaserDetail { pose, marker_rms_mm, ids };
+            if !d.valid(n) { return Err(bad()); }
+            Some(Box::new(d))
+        } else { None };
         let mut markers = Vec::new();
         for _ in 0..m {
             let center_mm = xyz(&mut r)?;
@@ -289,7 +353,7 @@ pub(crate) fn unpack(data: &[u8]) -> io::Result<(Vec<u8>, Timeline)> {
                 inner_diameter_mm,
             });
         }
-        t.push(timestamp, prune, points, rays, colors, markers);
+        t.push(timestamp, prune, points, rays, colors, markers, laser);
     }
     t.cursor = cursor;
     let len = u64::from_le_bytes(bytes(&mut r)?);

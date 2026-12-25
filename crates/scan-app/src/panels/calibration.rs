@@ -41,7 +41,6 @@ pub struct CalibrationWizard {
     refine_stereo: bool,
     retake_slot: Option<usize>,
     target: Option<scan_api::ScannerId>,
-    idle_buttons_suspended: bool,
 }
 
 impl Default for CalibrationWizard {
@@ -68,7 +67,6 @@ impl Default for CalibrationWizard {
             refine_stereo: false,
             retake_slot: None,
             target:None,
-            idle_buttons_suspended: false,
         }
     }
 }
@@ -105,27 +103,18 @@ impl CalibrationWizard {
         if crate::calibration_library::can_open(s){self.target=s.device.active_scanner_id.clone();self.open=true;}
     }
     /// Render the CBR1 Calibration Wizard in its own dedicated OS window when `self.open` is true.
-    pub fn show_window(&mut self, egui_ctx: &egui::Context, state:&scan_api::AppStateSnapshot,commands:&mut Vec<UiCommand>) {
+    pub fn show_window(&mut self, egui_ctx: &egui::Context, state: &scan_api::AppStateSnapshot,
+        commands: &mut Vec<UiCommand>, de: bool) {
+        let tr = |de_text: &'static str, en_text: &'static str| if de { de_text } else { en_text };
         if self.open && (self.target!=state.device.active_scanner_id || !crate::calibration_library::can_open(state)) { self.open=false; }
         if !self.open {
             if let Some(mut w) = self.worker.take() {
                 w.stop();
             }
-            if self.idle_buttons_suspended {
-                self.idle_buttons_suspended = false;
-                commands
-                    .push(UiCommand::Capture(CaptureCmd::SetIdleButtonsSuspended(false)));
-            }
             return;
         }
 
-        // Isolate the main scanner backend's physical Start button polling while calibrating so
-        // pressing Start on the Raptor never launches a background scan.
-        if !self.idle_buttons_suspended {
-            self.idle_buttons_suspended = true;
-            commands
-                .push(UiCommand::Capture(CaptureCmd::SetIdleButtonsSuspended(true)));
-        }
+        // The workspace host owns the physical Start interlock, including on return to Studio.
 
         let mut open = self.open;
         let is_idle = !matches!(
@@ -142,7 +131,8 @@ impl CalibrationWizard {
 
         let vp_id = egui::ViewportId::from_hash_of("cbr1_calibration_window");
         let vp_builder = egui::ViewportBuilder::default()
-            .with_title("CBR1 Calibration & Factory Health Check")
+            .with_title(tr("CBR1 · Kalibrierung und Prüfung", "CBR1 · Calibration and checks"))
+            .with_app_id("Open3DScan")
             .with_inner_size([980.0, 680.0])
             .with_min_inner_size([760.0, 520.0]);
 
@@ -153,6 +143,24 @@ impl CalibrationWizard {
             if self.worker.is_some() {
                 vp_ctx.request_repaint_after(Duration::from_millis(33));
             }
+            // Progress is informational. Never let a tab bypass board/device validation.
+            let phase = match snap.as_ref() {
+                Some(s) if s.solve_report.is_some() => 3,
+                Some(s) if s.capture_complete || s.solving => 2,
+                Some(_) => 1,
+                None => 0,
+            };
+            egui::Panel::top("calibration.progress").show(vp_ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong(tr("Kalibrierung", "Calibration"));
+                    ui.separator();
+                    for (i, label) in [tr("Prüfplatte", "Board"), tr("Positionen", "Poses"),
+                        tr("Berechnung", "Solve"), tr("Ergebnis", "Result")].iter().enumerate() {
+                        let color = if phase == i { ACCENT_CYAN } else { TEXT_SECONDARY };
+                        ui.colored_label(color, format!("{} · {label}", i + 1));
+                    }
+                });
+            });
             egui::CentralPanel::default().show(vp_ctx, |ui| {
                 if let Some(s) = &snap && s.capture_complete {
                     if !open { return; }
@@ -187,10 +195,10 @@ impl CalibrationWizard {
                             STATUS_GREEN,
                         );
                     } else {
-                        status_pill(ui, "CBR1 QR Required", STATUS_YELLOW);
+                        status_pill(ui, tr("CBR1-QR erforderlich", "CBR1 QR required"), STATUS_YELLOW);
                     }
                     if ui
-                        .add_enabled(self.worker.is_none(), egui::Button::new(if self.qr_editor_open { "Hide QR" } else { "Edit QR" }).small())
+                        .add_enabled(self.worker.is_none(), egui::Button::new(if self.qr_editor_open { tr("QR ausblenden", "Hide QR") } else { tr("QR bearbeiten", "Edit QR") }).small())
                         .clicked()
                     {
                         self.qr_editor_open = !self.qr_editor_open;
@@ -198,7 +206,7 @@ impl CalibrationWizard {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
                             RichText::new(
-                                "Flash Read-Only · Saved locally to ~/.config/open3dscan/calibrations/",
+                                tr("Flash nur lesen · Kalibrierung lokal speichern", "Flash read-only · Save calibration locally"),
                             )
                             .size(10.5)
                             .color(TEXT_MUTED),
@@ -210,7 +218,7 @@ impl CalibrationWizard {
                     ui.add_space(4.0);
                     card(ui, |ui| {
                         ui.label(
-                            RichText::new("Paste the 81-token CBR1 QR payload from the back of your glass plate:")
+                            RichText::new(tr("CBR1-QR-Daten (81 Werte) von der Rückseite der Glasplatte einfügen:", "Paste the 81-token CBR1 QR payload from the back of your glass plate:"))
                                 .size(11.0)
                                 .color(TEXT_SECONDARY),
                         );
@@ -246,26 +254,26 @@ impl CalibrationWizard {
                 ui.horizontal_wrapped(|ui| {
                     if self.worker.is_none() {
                         let can_start = open && self.parsed_board.is_some() && is_idle;
-                        if ui.add_enabled(can_start,egui::Button::new("Neue Kalibrierung · Laser starten")).clicked() {
+                        if ui.add_enabled(can_start,egui::Button::new(tr("Neue Kalibrierung · Laser starten", "New calibration · Start laser"))).clicked() {
                             if let Some(ref board) = self.parsed_board {
                                 let worker = CalibrationWorker::start(board.clone(),self.target.clone().expect("bound wizard"));
                                 worker.send(CalibrationWorkerCmd::SetRefineStereo(self.refine_stereo));
                                 self.worker = Some(worker);
                             }
                         }
-                        if ui.add_enabled(can_start,egui::Button::new("Letzten RAW-Satz prüfen")).clicked()
+                        if ui.add_enabled(can_start,egui::Button::new(tr("Letzten RAW-Satz prüfen", "Review last RAW set"))).clicked()
                             && let (Some(board),Some(id))=(&self.parsed_board,&self.target) {
                             self.worker=Some(CalibrationWorker::review_latest(board.clone(),id.clone()));
                         }
                         if !is_idle {
                             ui.label(
-                                RichText::new("Disarm scanner in Scan panel first.")
+                                RichText::new(tr("Scanner zuerst im Scanmodus stoppen.", "Disarm scanner in Scan mode first."))
                                     .size(11.0)
                                     .color(STATUS_YELLOW),
                             );
                         }
                     } else {
-                        let stop_label = if snap.as_ref().is_some_and(|s|s.review_only) { "Zurück" } else { "Kamera stoppen" };
+                        let stop_label = if snap.as_ref().is_some_and(|s|s.review_only) { tr("Zurück", "Back") } else { tr("Kamera stoppen", "Stop camera") };
                         if ui.button(stop_label).clicked() {
                             if let Some(mut w) = self.worker.take() {
                                 w.stop();
@@ -279,9 +287,10 @@ impl CalibrationWizard {
 
                 if let Some(s) = &snap && let Some(dir) = &s.raw_directory {
                     let count = s.captured_slots.iter().flatten().count();
-                    ui.small(format!("RAW · {count}/9 Positionen gespeichert · {}", dir.display()));
+                    ui.small(format!("RAW · {count}/{} · {}", s.captured_slots.len(), dir.display()));
                 } else {
-                    ui.small("RAW: Jede akzeptierte Position wird mit beiden IR-Originalbildern lokal gespeichert. Reset behält die Dateien.");
+                    ui.small(tr("RAW: Beide IR-Originale werden lokal gespeichert. Reset behält die Dateien.",
+                        "RAW: Both IR originals are saved locally. Reset keeps the files."));
                 }
                 if let Some(ref s) = snap
                     && let Some(ref err) = s.last_error
@@ -309,15 +318,8 @@ impl CalibrationWizard {
             });
         });
 
-        if !open {
-            if let Some(mut w) = self.worker.take() {
-                w.stop();
-            }
-            if self.idle_buttons_suspended {
-                self.idle_buttons_suspended = false;
-                commands
-                    .push(UiCommand::Capture(CaptureCmd::SetIdleButtonsSuspended(false)));
-            }
+        if !open && let Some(mut w) = self.worker.take() {
+            w.stop();
         }
         self.open = open;
 
