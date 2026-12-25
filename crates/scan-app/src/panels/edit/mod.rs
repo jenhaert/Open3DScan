@@ -183,6 +183,22 @@ impl EditPanel {
         }
     }
 
+    pub(crate) fn keep_selection(&mut self) {
+        self.cleanup.release();
+    }
+
+    pub(crate) fn select_matches(
+        &mut self,
+        tool: Tool,
+        snap: &scan_api::AppStateSnapshot,
+        commands: &mut Vec<UiCommand>,
+    ) {
+        if let Ok(node) = action_target(snap, SceneNodeKind::PointCloud) {
+            self.cleanup
+                .select_matches(tool, node.id, snap.project_epoch, commands);
+        }
+    }
+
     pub(crate) fn apply_operation(&mut self, ctx: &mut PanelCtx<'_>, tool: Tool) -> bool {
         let Ok(node) = action_target(ctx.snap, SceneNodeKind::PointCloud) else {
             return false;
@@ -227,7 +243,13 @@ impl EditPanel {
             }
             _ => return false,
         };
-        self.cancel_operation(tool, ctx);
+        if matches!(tool, Tool::Outliers | Tool::Quality | Tool::Islands) {
+            // The worker accepts one edit at a time. Never queue ClearSelection
+            // ahead of a filter: deleting the matches also removes their mask.
+            self.cleanup.release();
+        } else {
+            self.cancel_operation(tool, ctx);
+        }
         ctx.commands.push(UiCommand::Edit(command));
         true
     }

@@ -103,6 +103,13 @@ fn rendering_is_non_destructive_and_apply_uses_only_current_filter() {
                     assert!(output.shapes.iter().any(|s| matches!(&s.shape,egui::epaint::Shape::Text(t) if t.galley.text()==label)));
                 }
                 panel.cancel_operation(tool, ctx);
+                if matches!(tool, Tool::Quality | Tool::Islands | Tool::Outliers) {
+                    assert!(matches!(
+                        ctx.commands.as_slice(),
+                        [UiCommand::Edit(EditCmd::ClearSelection { .. })]
+                    ));
+                    ctx.commands.clear();
+                }
             }
         }
         assert!(ctx.commands.is_empty());
@@ -157,11 +164,72 @@ fn manual_floor_never_falls_back_to_auto() {
     });
 }
 #[test]
+fn changing_filter_waits_for_previous_mask_to_clear() {
+    with_cloud(|ctx| {
+        let mut panel = EditPanel::default();
+        let gui = egui::Context::default();
+        let show = |panel: &mut EditPanel, ctx: &mut PanelCtx<'_>, tool| {
+            let mut out = gui.run_ui(Default::default(), |ui| {
+                panel.operation_ui(ui, ctx, tool, false)
+            });
+            out.textures_delta.clear();
+        };
+        show(&mut panel, ctx, Tool::Outliers);
+        ctx.commands.clear();
+        panel.cancel_operation(Tool::Outliers, ctx);
+        show(&mut panel, ctx, Tool::Quality);
+        assert!(matches!(
+            ctx.commands.as_slice(),
+            [UiCommand::Edit(EditCmd::ClearSelection { .. })]
+        ));
+        ctx.commands.clear();
+        show(&mut panel, ctx, Tool::Quality);
+        assert!(matches!(
+            ctx.commands.as_slice(),
+            [UiCommand::Edit(EditCmd::PreviewCleanup {
+                min_quality: Some(_),
+                ..
+            })]
+        ));
+    });
+}
+
+#[test]
+fn confirmed_filter_sends_one_edit_without_clearing_first() {
+    with_cloud(|ctx| {
+        let mut panel = EditPanel::default();
+        let gui = egui::Context::default();
+        for tool in [Tool::Outliers, Tool::Quality, Tool::Islands] {
+            let mut out = gui.run_ui(Default::default(), |ui| {
+                panel.operation_ui(ui, ctx, tool, false)
+            });
+            out.textures_delta.clear();
+            assert!(matches!(
+                ctx.commands.as_slice(),
+                [UiCommand::Edit(EditCmd::PreviewCleanup { .. })]
+            ));
+            ctx.commands.clear();
+            assert!(panel.apply_operation(ctx, tool));
+            panel.cancel_operation(tool, ctx);
+            assert!(matches!(
+                ctx.commands.as_slice(),
+                [UiCommand::Edit(
+                    EditCmd::RemoveOutliers { .. }
+                        | EditCmd::RemoveLowQualityPoints { .. }
+                        | EditCmd::RemoveIsolatedComponents { .. }
+                )]
+            ));
+            ctx.commands.clear();
+        }
+    });
+}
+
+#[test]
 fn cleanup_preview_is_transient_and_scoped_to_its_target() {
     with_cloud(|ctx| {
         let mut panel = EditPanel::default();
         let gui = egui::Context::default();
-        let mut frame = |events| {
+        let mut frame = |events, ctx: &mut PanelCtx<'_>| {
             let mut out = gui.run_ui(
                 egui::RawInput {
                     events,
@@ -180,33 +248,38 @@ fn cleanup_preview_is_transient_and_scoped_to_its_target() {
                 })
                 .unwrap()
         };
-        let pos = frame(vec![]);
+        let pos = frame(vec![], ctx);
+        assert!(matches!(
+            ctx.commands.as_slice(),
+            [UiCommand::Edit(EditCmd::PreviewCleanup {
+                target: scan_api::SceneNodeId(5),
+                std_ratio: None,
+                min_island_ratio: None,
+                min_quality: Some(0.2)
+            })]
+        ));
+        ctx.commands.clear(); // The first frame has been dispatched.
         for pressed in [true, false] {
-            frame(vec![
-                egui::Event::PointerMoved(pos),
-                egui::Event::PointerButton {
-                    pos,
-                    button: egui::PointerButton::Primary,
-                    pressed,
-                    modifiers: Default::default(),
-                },
-            ]);
+            frame(
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    },
+                ],
+                ctx,
+            );
         }
         panel.cancel_operation(Tool::Quality, ctx);
         panel.cancel_operation(Tool::Quality, ctx);
         assert!(matches!(
             ctx.commands.as_slice(),
-            [
-                UiCommand::Edit(EditCmd::PreviewCleanup {
-                    target: scan_api::SceneNodeId(5),
-                    std_ratio: None,
-                    min_island_ratio: None,
-                    min_quality: Some(0.2)
-                }),
-                UiCommand::Edit(EditCmd::ClearSelection {
-                    target: scan_api::SceneNodeId(5)
-                })
-            ]
+            [UiCommand::Edit(EditCmd::ClearSelection {
+                target: scan_api::SceneNodeId(5)
+            })]
         ));
     });
 }

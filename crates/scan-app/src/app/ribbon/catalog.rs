@@ -126,6 +126,25 @@ pub(crate) const SCAN_PARAMETERS: &[Tool] = &[
     ScanProfiles,
 ];
 pub(super) struct Group(pub Text, pub &'static [Tool], pub &'static [Tool]);
+impl Group {
+    pub(super) fn contents(&self, pins: &[Tool]) -> (Vec<Tool>, Vec<Tool>) {
+        let Group(_, primary, extra) = self;
+        let items = primary
+            .iter()
+            .flat_map(|&t| std::iter::once(t).chain(t.variants().iter().copied()))
+            .chain(extra.iter().copied())
+            .collect::<Vec<_>>();
+        // Promote variants and overflow entries without changing the footer menu.
+        let mut tiles = primary.to_vec();
+        for &pin in pins {
+            if items.contains(&pin) && !tiles.contains(&pin) {
+                tiles.push(pin);
+            }
+        }
+        (tiles, items)
+    }
+}
+
 // Primary tiles, followed by catalog-only entries. Variants belong to their parent.
 pub(super) fn groups(stage: WorkflowStage) -> &'static [Group] {
     match stage {

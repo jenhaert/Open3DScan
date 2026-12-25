@@ -259,7 +259,7 @@ impl RaptorStudioApp {
         action: &mut Option<Tool>,
     ) {
         // Independent scroll regions keep favorites reachable even with many pins or a narrow window.
-        let pins = self.ribbon.pins.visible(self.stage.workspace());
+        let pins = self.ribbon.pins.trailing(self.stage.workspace());
         let width = (pins.len().max(1) as f32 * TILE + 14.).min(strip.width() * 0.43);
         let split = strip.right() - width;
         let cursor = s
@@ -318,16 +318,13 @@ impl RaptorStudioApp {
             WorkflowStage::Export => Some(self.ribbon.export_tool.unwrap_or(Tool::ExportObject)),
             _ => None,
         };
-        for Group(title, tiles, extra) in groups(self.stage) {
-            if section.is_some_and(|id| !tiles.contains(&id)) {
+        let pins = self.ribbon.pins.visible(self.stage.workspace());
+        for group in groups(self.stage) {
+            if section.is_some_and(|id| !group.1.contains(&id)) {
                 continue;
             }
-            let items = tiles
-                .iter()
-                .flat_map(|&t| std::iter::once(t).chain(t.variants().iter().copied()))
-                .chain(extra.iter().copied())
-                .collect::<Vec<_>>();
-            self.group(ui, s, self.text(*title), tiles, &items, action);
+            let (tiles, items) = group.contents(&pins);
+            self.group(ui, s, self.text(group.0), &tiles, &items, action);
         }
         if self.stage == WorkflowStage::Edit {
             ui.add_space(12.);

@@ -25,6 +25,7 @@ pub(super) struct CleanupTool {
     pub(super) min_ratio: f64,
     pub(super) min_quality: f64,
     preview: Option<Preview>,
+    preview_enabled: bool,
 }
 impl Default for CleanupTool {
     fn default() -> Self {
@@ -34,6 +35,7 @@ impl Default for CleanupTool {
             min_ratio: 0.05,
             min_quality: 0.20,
             preview: None,
+            preview_enabled: true,
         }
     }
 }
@@ -43,11 +45,57 @@ fn percent(v: f64) -> String {
 }
 
 impl CleanupTool {
+    pub(super) fn release(&mut self) {
+        self.preview = None;
+        self.preview_enabled = true;
+    }
+
+    pub(super) fn select_matches(
+        &mut self,
+        tool: Tool,
+        target: SceneNodeId,
+        epoch: u64,
+        commands: &mut Vec<UiCommand>,
+    ) {
+        let threshold = match tool {
+            Tool::Outliers => self.std_ratio,
+            Tool::Quality => self.min_quality,
+            Tool::Islands => self.min_ratio,
+            _ => return,
+        };
+        // Flush a pending slider change, even if the user disabled preview.
+        if !self.preview.as_ref().is_some_and(|p| {
+            p.target == target && p.epoch == epoch && p.filter == tool && p.threshold == threshold
+        }) {
+            commands.push(Self::preview_command(target, tool, threshold));
+        }
+        self.release();
+    }
+
+    fn preview_command(target: SceneNodeId, tool: Tool, threshold: f64) -> UiCommand {
+        UiCommand::Edit(EditCmd::PreviewCleanup {
+            target,
+            std_ratio: (tool == Tool::Outliers).then_some(threshold as f32),
+            min_island_ratio: (tool == Tool::Islands).then_some(threshold as f32),
+            min_quality: (tool == Tool::Quality).then_some(threshold as f32),
+        })
+    }
+
     pub(super) fn cancel(&mut self, ctx: &mut PanelCtx<'_>) {
+        self.preview_enabled = true;
+        self.clear_preview(ctx);
+    }
+
+    fn clear_preview(&mut self, ctx: &mut PanelCtx<'_>) {
         if let Some(p) = self.preview.take()
             && p.epoch == ctx.snap.project_epoch
             && ctx.snap.scene.iter().any(|n| n.id == p.target)
         {
+            // Cancel can coincide with a throttled refresh. Only the clear
+            // should reach the worker, including when an older mask is visible.
+            ctx.commands.retain(|cmd| {
+                !matches!(cmd, UiCommand::Edit(EditCmd::PreviewCleanup { target, .. }) if *target == p.target)
+            });
             ctx.commands.push(UiCommand::Edit(EditCmd::ClearSelection {
                 target: p.target,
             }));
@@ -120,23 +168,26 @@ impl CleanupTool {
         {
             self.cancel(ctx);
         }
-        let mut live = self.preview.is_some();
-        if !live && ctx.selected_points > 0 {
+        if self.preview.is_none() && ctx.selected_points > 0 {
             ui.small(tr(
                 de,
-                "Für die Vorschau zuerst die Punktauswahl aufheben.",
-                "Clear the point selection first to enable preview.",
+                "Bestehende Auswahl bleibt erhalten. Für die Vorschau zuerst die Auswahl aufheben.",
+                "Existing selection preserved. Clear it to enable preview.",
             ));
             return;
         }
-        fields::toggle(ui, &mut live, tr(de, "Vorschau im Modell", "Live preview"));
-        if !live {
-            self.cancel(ctx);
+        fields::toggle(
+            ui,
+            &mut self.preview_enabled,
+            tr(de, "Vorschau im Modell", "Live preview"),
+        );
+        if !self.preview_enabled {
+            self.clear_preview(ctx);
             return;
         }
         ui.small(format!(
             "{}: {}",
-            tr(de, "Zu entfernende Punkte", "Points to remove"),
+            tr(de, "Markierte Treffer", "Highlighted matches"),
             format_count(ctx.selected_points)
         ));
         if let Some(p) = &self.preview {
@@ -149,12 +200,17 @@ impl CleanupTool {
                 return;
             }
         }
-        ctx.commands.push(UiCommand::Edit(EditCmd::PreviewCleanup {
-            target,
-            std_ratio: (tool == Tool::Outliers).then_some(threshold as f32),
-            min_island_ratio: (tool == Tool::Islands).then_some(threshold as f32),
-            min_quality: (tool == Tool::Quality).then_some(threshold as f32),
-        }));
+        // A previous tool may already have queued a mask clear this frame.
+        if ctx
+            .commands
+            .iter()
+            .any(|cmd| matches!(cmd, UiCommand::Edit(_)))
+        {
+            ui.ctx().request_repaint();
+            return;
+        }
+        ctx.commands
+            .push(Self::preview_command(target, tool, threshold));
         self.preview = Some(Preview {
             epoch,
             target,

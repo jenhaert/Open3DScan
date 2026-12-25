@@ -24,7 +24,7 @@ impl ViewportWidget {
         selected_count: usize,
     ) {
         let toolbar_anchor = Pos2::new(rect.center().x, rect.bottom() - 14.0);
-        egui::Area::new(egui::Id::unique("floating_viewport_controls"))
+        egui::Area::new(egui::Id::unique("floating_viewport_controls").with((snap.project_epoch, active_cloud_id)))
             .order(egui::Order::Middle)
             .pivot(egui::Align2::CENTER_BOTTOM)
             .fixed_pos(toolbar_anchor)
@@ -163,7 +163,8 @@ impl ViewportWidget {
                                         selected_count > 0,
                                         egui::Button::new(
                                             RichText::new(format!(
-                                                "Delete ({})",
+                                                "{} ({})…",
+                                                if self.german { "Löschen" } else { "Delete" },
                                                 format_count(selected_count)
                                             ))
                                             .size(11.5)
@@ -175,6 +176,7 @@ impl ViewportWidget {
                                             }),
                                         ),
                                     )
+                                    .on_hover_text(if self.german { "Ausgewählte Punkte löschen – im Werkzeug bestätigen" } else { "Delete selected points – confirm in the inspector" })
                                     .clicked()
                                 {
                                     self.request_delete = true;

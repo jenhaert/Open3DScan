@@ -14,7 +14,7 @@ The rules below apply to all workspaces in [the application shell](../../crates/
 | --- | --- | --- |
 | 1 · Application | Settings, Open3DScan identity, open/save, scene-object tabs and global controls. | Changing category must not change the active object or move the global controls. |
 | 2 · Workspace | One workspace anchor spans both lower rows. To its right, one selected category on the left; global tool search on the far right. | Category changes replace workflow groups, not search or the anchor. |
-| 3 · Operation | Core tools first, then secondary groups. Favorites occupy a separate region on the right. | Pinning may resize the regions, but hovering must not. Never wrap the action strip into a second row. |
+| 3 · Operation | Core tools first, then secondary groups. Pinned commands appear in their own workflow group. Only utilities without a group use the right-hand favorites area. | Pinning may resize the regions, but hovering must not. Never wrap the action strip into a second row. |
 
 ### Geometry and overflow
 
@@ -61,7 +61,7 @@ Scan and Export are reachable without an object. Exporting an object still requi
 | Upper submenu | Show the item name and **Zu Favoriten hinzufügen / Add to favorites** or **Aus Favoriten entfernen / Remove from favorites**. Optional shortcut metadata belongs here. | A second confirmation for a reversible pin change. |
 | Lower submenu | After a divider: **Favoriten bearbeiten / Edit favorites** and **Auf Standard zurücksetzen / Reset to defaults**. | Resetting user presets, object history or application settings. |
 
-Show a star in each pinned row. Update the star, toggle wording and visible strip immediately. Unpinning removes only a reference. Re-pinning appends the same ID. Batch editing supports adding, removing and reordering. The global default order is `Fit`, `Grid`, `Undo`. **Empty is valid:** removing the last pin and restarting must not reload the defaults. Reset is explicit.
+Pinning a footer command or variant promotes it to a tile in its group, after its standard tiles. Never duplicate a primary tile, remove the catalog entry or repeat a grouped tool in the right-hand strip. Show a star in each pinned row. Update the star, toggle wording and visible strip immediately. Unpinning removes only a reference. Re-pinning appends the same ID. Batch editing supports adding, removing and reordering. The global default order is `Fit`, `Grid`, `Undo`. **Empty is valid:** removing the last pin and restarting must not reload the defaults. Reset is explicit.
 
 ## 4. Inspector and operation lifecycle
 
@@ -97,6 +97,8 @@ Live settings: Changes may take effect immediately; never imply that Cancel can 
 | Invalid target or parameters | Show a localized reason near the operation. Do not dispatch. Keep correctable input available. |
 
 An object change clears old marker selections. On exit, release temporary grid, split alignment, transform, hole, feature and precision overlays and point-picking modes. Include the history cursor in gesture identity where undo/redo can invalidate a pending click. Do not let a modal’s Enter, Delete or Escape also trigger a scene shortcut.
+
+**Point filters:** Outliers, islands and quality open with a temporary preview unless a manual selection already exists. **Treffer auswählen / Select matches** transfers matches into the selection without editing geometry. **Treffer löschen / Delete matches** runs the filter once. **Cancel** clears the temporary mask. Opening the viewport delete confirmation must preserve the selection until **Auswahl löschen / Delete selection**. Never enqueue a selection clear before a destructive command in the same frame.
 
 **Example:** Open Smooth, change the strength, press Apply, change it again, press Cancel. The first edit remains in scene history. Reopening must not execute a second edit. Changing the object between mouse-down and mouse-up must never smooth the new object.
 
