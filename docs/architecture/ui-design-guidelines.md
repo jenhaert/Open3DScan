@@ -77,7 +77,11 @@ Show a star in each pinned row. Update the star, toggle wording and visible stri
 
 ### Click contract
 
-**Exception: live controls.** Scan sections configure an existing device. Changes may take effect immediately; never imply that Cancel can undo transmitted settings. Selecting a section alone must not start capture.
+**Exception: live controls.** Scannen / Scan shows all parameter cards expanded in a single vertical list. Ribbon tiles, search and pins jump to a card once, never filter the list or lock scrolling. Keep the global marker map in that list, not behind a disclosure in Diagnostics. Diagnostics alone has a separate tab. Put the capture profile first. Share its choices with Performance preferences but save a direct Scan selection immediately, only while idle. Keep Laser+ timeline data in Diagnostics.
+
+![Scan in mock mode: profile selection, marker map and separate diagnostics shown side by side](images/scan-parameters.png)
+
+Live settings: Changes may take effect immediately; never imply that Cancel can undo transmitted settings. Selecting a section alone must not start capture.
 
 1. **Direct actions** change view, shading or selection immediately. Examples: fit, grid, reset camera, rectangle, lasso, brush, clear and invert. Undo and redo are explicit history commands, not inspector confirmations.
 2. **Parameterized operations** open the inspector. Capture `(project_epoch, active_node)` and a baseline. Restore that tool’s parameter draft, not another tool’s shared panel fields. Show presets only for reusable settings. Scroll the body independently so the confirmation controls remain reachable.

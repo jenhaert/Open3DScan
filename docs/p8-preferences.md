@@ -21,7 +21,9 @@
 
 Konfiguration: `${XDG_CONFIG_HOME:-$HOME/.config}/creality-raptor-reverse/preferences.conf`. Zum Rücksetzen bei Startproblemen die Datei bei geschlossener App umbenennen. P7-Korrekturen siehe p7-log.md.
 
-## Leistung → Aufnahme ab nächster Sitzung
+## Scan → Scannen → Aufnahmeprofil
+
+Klassisch, Laser+ und High-End stehen direkt über der Scannerwahl. Ein Klick speichert die Auswahl sofort, startet aber keinen Scan. Während der Aufnahme, einer Pause oder einer laufenden RAW-Aufzeichnung ist der Wechsel gesperrt. Unter **Einstellungen → Leistung** ist dieselbe Auswahl weiterhin über **Übernehmen** verfügbar. Scanvorlagen und Aufnahmeprofil sind getrennt.
 
 Die Auswahl gilt ab dem nächsten Scharfschalten, unabhängig vom Vorschau-Regler. Sie ändert weder Tracking noch Fusionsgewichte.
 

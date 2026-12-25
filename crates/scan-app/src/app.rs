@@ -254,6 +254,9 @@ impl RaptorStudioApp {
         }
         self.finish_operation(snap, commands, false);
         self.stage = next;
+        if next == WorkflowStage::Scan {
+            self.select_scan_section(ribbon::catalog::Tool::CaptureMode);
+        }
         self.interaction.hole_tool.close();
         self.interaction.precision_overlay = None;
         self.interaction.feature_overlay = None;
@@ -787,7 +790,14 @@ impl eframe::App for RaptorStudioApp {
                     if !capture_active(&snap) {
                         ui.collapsing(self.settings.tr("Szenenobjekte", "Scene objects"), |ui| self.scene_tree.ui(ui, &mut pctx, de));
                     }
-                    self.scan_panel.ui(ui, &mut pctx, section, de);
+                    let mut profile = self.settings.saved.capture;
+                    self.scan_panel.ui(ui, &mut pctx, section, de, &mut profile);
+                    if profile != self.settings.saved.capture && allow_settings && !self.settings.open
+                        && let Err(error) = self.settings.save_capture(profile)
+                    {
+                        let label = self.settings.tr("Aufnahmeprofil nicht gespeichert", "Capture profile not saved");
+                        self.toasts.push(Toast { level: LogLevel::Error, message: format!("{label}: {error}"), created: Instant::now() });
+                    }
                 } else {
                     self.scene_tree.ui(ui, &mut pctx, de);
                     self.inspector_ui(ui, &snap, &mut commands, &mut fit_node, selected_points);

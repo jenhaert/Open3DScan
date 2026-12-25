@@ -36,7 +36,7 @@ impl RaptorStudioApp {
         match t {
             Grid | ResetView | Coordinates | Multi | Register | Merge | ImportCad | Reports
             | Variants | Deviation | Features | Precision => None,
-            Device | CaptureSetup | Exposure | Fusion | ScanProfiles | ScanDiagnostics
+            CaptureMode | Device | CaptureSetup | Exposure | Fusion | MarkerMap | ScanProfiles | ScanDiagnostics
             | ExportProject | Portable | Preferences | Diagnostics => None,
             ExportObject => (!selected).then(|| tr("Objekt wählen", "Select an object")),
             CalibrationWizard => (!crate::calibration_library::can_open(s)).then(|| {
@@ -109,7 +109,7 @@ impl RaptorStudioApp {
             return;
         }
         if t.interaction() == Interaction::Live {
-            self.ribbon.scan_tool = Some(t);
+            self.select_scan_section(t);
             return;
         }
         if t.interaction() == Interaction::Wizard {

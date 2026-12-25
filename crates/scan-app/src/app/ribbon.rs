@@ -63,7 +63,12 @@ impl RaptorStudioApp {
         });
     }
     pub(super) fn scan_section(&self) -> Tool {
-        self.ribbon.scan_tool.unwrap_or(Tool::Device)
+        self.ribbon.scan_tool.unwrap_or(Tool::CaptureMode)
+    }
+
+    pub(super) fn select_scan_section(&mut self, tool: Tool) {
+        self.ribbon.scan_tool = Some(tool);
+        self.scan_panel.jump_to = Some(tool);
     }
 
     pub(super) fn workspace_ribbon(
@@ -199,7 +204,7 @@ impl RaptorStudioApp {
                                     .clicked()
                                 {
                                     if workspace == Workspace::Scan {
-                                        self.ribbon.scan_tool = Some(tiles[0]);
+                                        self.select_scan_section(tiles[0]);
                                     } else if !tiles.contains(&section) {
                                         self.finish_operation(s, commands, false);
                                         self.ribbon.export_tool = Some(tiles[0]);
