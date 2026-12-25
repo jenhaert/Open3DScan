@@ -5,6 +5,73 @@ const CLOUD: &str = "Ausreißer entfernen";
 const MESH: &str = "Ganzes Netz glätten";
 
 #[test]
+fn density_balance_requires_timeline_and_explicit_confirmation() {
+    use ribbon::catalog::Tool;
+    use serde_json::json;
+    let mut snap = fixture();
+    snap.archived_variants.clear();
+    let node = snap.scene[0].id;
+    snap.active_node = Some(node);
+    snap.scene[0].kind = SceneNodeKind::PointCloud;
+    let ctx = egui::Context::default();
+    let state = Arc::new(Mutex::new(snap.clone()));
+    let control = Arc::new(Mutex::new(Control::default()));
+    let mut app = RaptorStudioApp::new(
+        &eframe::CreationContext::_new_kittest(ctx.clone()),
+        Box::new(SnapshotBackend(state.clone(), control.clone())),
+        WindowState::default(), None,
+    );
+    app.stage = WorkflowStage::Edit;
+    let label = "Messdichte ausgleichen";
+    press(&mut app, &ctx, label);
+    assert!(app.inspected_tool().is_none());
+    state.lock().unwrap().timelines.push(ScanTimeline {
+        node, cursor: 9, frames: 10, voxel_mm: 0.5, noise: NoiseFilter::Classic,
+        steps: Arc::new(vec![ScanStep { parent: 0, timestamp_us: 0, sample: vec![], laser: None }; 10]),
+    });
+    press(&mut app, &ctx, label);
+    assert_eq!(app.inspected_tool(), Some(Tool::Balance));
+    assert!(app_frame(&mut app, &ctx).contains("Neue Vorlage"));
+    assert_eq!(app.edit_panel.parameters(Tool::Balance), json!({"cap":3}));
+    assert!(app.edit_panel.restore(Tool::Balance, &json!({"cap":8})));
+    press(&mut app, &ctx, "Abbrechen");
+    assert_eq!(app.edit_panel.parameters(Tool::Balance), json!({"cap":3}));
+    app.settings.saved.language = crate::preferences::Language::English;
+    app.settings.saved.floating_tools = true;
+    press(&mut app, &ctx, "Balance density");
+    app_frame(&mut app, &ctx);
+    assert!(app_frame(&mut app, &ctx).contains("New preset"));
+    assert!(app.edit_panel.restore(Tool::Balance, &json!({"cap":6})));
+    for bad in [json!({"cap":2}), json!({"cap":13}), json!({"cap":6.5}), json!({"cap":3,"cursor":1})] {
+        assert!(!app.edit_panel.restore(Tool::Balance, &bad));
+    }
+    assert!(control.lock().unwrap().edits.is_empty());
+    let pos = app_frame_events(&mut app, &ctx, vec![])
+        .into_iter().find(|(t, _)| t == "Apply").unwrap().1;
+    for pressed in [true, false] {
+        if !pressed {
+            state.lock().unwrap().timelines[0].cursor = 10;
+        }
+        app_frame_events(&mut app, &ctx, vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos, pressed, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+    }
+    assert!(control.lock().unwrap().edits.is_empty(), "scan step changed during click");
+    state.lock().unwrap().timelines[0].cursor = 9;
+    press(&mut app, &ctx, "Apply");
+    assert!(matches!(control.lock().unwrap().edits.as_slice(),
+        [UiCommand::Capture(CaptureCmd::BalanceScan { node: id, epoch, cursor: 9, cap: 6 })]
+            if *id == node && *epoch == snap.project_epoch));
+    state.lock().unwrap().active_node = Some(snap.scene[1].id);
+    app_frame(&mut app, &ctx);
+    assert!(app.inspected_tool().is_none());
+    assert_eq!(app.missing(Tool::Balance, &state.lock().unwrap()).as_deref(), Some("Select a point cloud."));
+}
+
+#[test]
 fn edit_reasons_and_exact_commands() {
     let mut snap = fixture();
     for id in [21, 22] {

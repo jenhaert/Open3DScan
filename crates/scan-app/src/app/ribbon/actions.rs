@@ -29,7 +29,8 @@ impl RaptorStudioApp {
 
     pub(crate) fn missing_for_apply(&self, t: Tool, s: &AppStateSnapshot) -> Option<String> {
         let tr = |de, en| self.settings.tr(de, en).to_owned();
-        let target = |kind| crate::panels::edit::action_target(s, kind);
+        let de = self.settings.saved.language == crate::preferences::Language::Deutsch;
+        let target = |kind| crate::panels::edit::localized_target(s, kind, de);
         let selected = s.scene.iter().any(|n| Some(n.id) == s.active_node);
         let mesh = || crate::hole_tool::HoleTool::target(s);
         match t {
@@ -68,6 +69,11 @@ impl RaptorStudioApp {
             Generate if self.mesh_panel.precision_open() => {
                 Some(tr("Präzisionsdialog schließen", "Close precision dialog"))
             }
+            Balance => target(SceneNodeKind::PointCloud).err().or_else(|| {
+                crate::panels::edit::balance_timeline(s).is_none().then(|| {
+                    tr("Punktwolke mit Messzeitleiste wählen", "Select a cloud with a scan timeline")
+                })
+            }),
             BoxPick | Lasso | Brush | Clear | Invert | Generate | Outliers | Reconstruct
             | Selection | DeletePoints | DeleteMarkers | Islands | Quality | Floor => {
                 target(SceneNodeKind::PointCloud).err()

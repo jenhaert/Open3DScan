@@ -411,6 +411,10 @@ impl ScanPanel {
             dev.color_mapping,
         );
         if self.last_profile_mode.as_ref() != Some(&current) {
+            // An unconfirmed resolution belongs to one device, not the next USB session.
+            if self.last_profile_mode.as_ref().is_some_and(|last| last.0 != current.0) {
+                self.live_resolution_draft = None;
+            }
             self.primary_mode = if matches!(
                 dev.scan_mode,
                 ScanMode::NirStructuredLight | ScanMode::NirBinned
@@ -435,7 +439,7 @@ impl ScanPanel {
         if tool != Tool::ScanDiagnostics || locked(dev) {
             self.timeline_draft = None;
         }
-        self.transport(ui, ctx, de);
+        ui.push_id(("scan_transport", &dev.active_scanner_id), |ui| self.transport(ui, ctx, de));
         ui.add_space(6.);
         egui::ScrollArea::vertical()
             .id_salt(("scan_section", tool))
@@ -545,6 +549,14 @@ impl ScanPanel {
             }
 
             if scanning || armed {
+                if ctx.snap.laser_plus {
+                    if dev.scan_mode == ScanMode::BlueLaser7Line && dev.tracking_mode == TrackingMode::Marker
+                        && matches!(dev.live_resolution, scan_api::ResolutionMode::Fixed { .. }) {
+                        ui.small(tr(de, "Laser+ · Nach dem Scan Projekt speichern", "Laser+ · Save the project after scanning"));
+                    } else {
+                        ui.colored_label(STATUS_YELLOW, tr(de, "Laser+ inaktiv · 7 Linien, Marker und festes Raster nötig", "Laser+ inactive · Requires 7 lines, markers and a fixed grid"));
+                    }
+                }
                 if ctx.snap.recording_raw {
                     ui.small(tr(de, "RAW · Aufnahme läuft", "RAW · Recording"));
                 } else {
@@ -559,10 +571,13 @@ impl ScanPanel {
                     STATUS_YELLOW,
                     tr(
                         de,
-                        "Live Fusion: Einstellung noch nicht übernommen",
-                        "Live fusion: unapplied settings",
+                        "Unter Fusion die Auflösung übernehmen oder den Entwurf verwerfen.",
+                        "Apply the resolution in Fusion or discard the draft.",
                     ),
                 );
+            }
+            if pending && ui.small_button(tr(de, "Entwurf verwerfen", "Discard draft")).clicked() {
+                self.live_resolution_draft = None;
             }
             if dev.session_state == ScanSessionState::Scanning
                 && let scan_api::ResolutionMode::Adaptive { max_mm, .. } = dev.live_resolution
@@ -1623,6 +1638,24 @@ impl ScanPanel {
                         egui::Slider::new(&mut frame, 1..=t.frames).text(tr(de, "Schritt", "Step")),
                     );
                     let step = &t.steps[frame - 1];
+                    if let Some(detail) = step.laser {
+                        let count: u64 = detail.counts.iter().map(|&n| u64::from(n)).sum();
+                        egui::CollapsingHeader::new(format!("Laser+ · {count} {}", tr(de, "Punkte", "points")))
+                            .id_salt(("laser_step", epoch, node.0)).show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    for (i, n) in detail.counts.iter().enumerate() {
+                                        ui.monospace(format!("L{}: {n}", i + 1));
+                                    }
+                                });
+                                let [x, y, z] = detail.camera_mm;
+                                ui.small(format!("{}: {x:.2} / {y:.2} / {z:.2} mm", tr(de, "Kamera", "Camera")));
+                                if let Some(rms) = detail.marker_rms_mm {
+                                    ui.small(format!("{}: {rms:.3} mm", tr(de, "Marker-RMS", "Marker RMS")));
+                                } else {
+                                    ui.small(tr(de, "Marker-RMS nicht verfügbar", "Marker RMS unavailable"));
+                                }
+                            });
+                    }
                     if step.parent > 0 {
                         let dt = step
                             .timestamp_us
@@ -1858,6 +1891,36 @@ mod profile_sync_tests {
             assert!(labels.contains(&title), "{tool:?}: {labels:?}");
             assert_eq!(labels.contains(&"SCAN MODE"), tool == Tool::CaptureSetup);
         }
+    }
+
+    #[test]
+    fn reconnect_does_not_block_arm_with_a_stale_fusion_draft() {
+        let mut panel = ScanPanel::default();
+        let mut snap = scan_api::AppStateSnapshot::default();
+        let ctx = egui::Context::default();
+        let render = |panel: &mut ScanPanel, snap: &scan_api::AppStateSnapshot| {
+            let mut commands = vec![];
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                panel.ui(ui, &mut PanelCtx {
+                    snap, commands: &mut commands, fit_node: &mut None,
+                    selected_points: 0, interaction: &mut Default::default(),
+                }, Tool::Device, true);
+            });
+            output.textures_delta.clear();
+            assert!(commands.is_empty());
+        };
+        snap.device.connected = true;
+        snap.device.session_state = ScanSessionState::Ready;
+        snap.device.active_scanner_id = Some(scan_api::ScannerId("first".into()));
+        render(&mut panel, &snap);
+        panel.live_resolution_draft = Some((scan_api::ResolutionMode::Adaptive {
+            min_mm: 0.1, max_mm: 0.2,
+        }, true));
+        render(&mut panel, &snap);
+        assert!(panel.live_resolution_draft.is_some());
+        snap.device.active_scanner_id = Some(scan_api::ScannerId("second".into()));
+        render(&mut panel, &snap);
+        assert!(panel.live_resolution_draft.is_none(), "old device blocks new scanner");
     }
 
     #[test]

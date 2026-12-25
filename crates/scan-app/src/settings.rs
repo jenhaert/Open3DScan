@@ -65,7 +65,7 @@ impl Settings {
         let render=state.map(|s|s.adapter.get_info());
         let hardware=crate::performance_profile::Hardware::detect(render.as_ref());
         hardware.apply(p.performance);
-        scan_backend::set_classic_capture(p.classic_capture);
+        scan_backend::set_capture_profile(p.capture);
         let mut this = Self {
             saved: p.clone(),
             launch_calibration: false,
@@ -258,12 +258,17 @@ impl Settings {
                     },
                     Page::Hardware=>self.setup.show(ui,snap,commands,de),
                     Page::Performance=>{
+                        use scan_backend::CaptureProfile;
                         ui.strong(t("Aufnahme ab nächster Sitzung", "Capture from next session"));
                         ui.horizontal_wrapped(|ui| {
-                            ui.selectable_value(&mut self.draft.classic_capture, true, t("Klassisch", "Classic"));
-                            ui.selectable_value(&mut self.draft.classic_capture, false, "High-End");
+                            ui.selectable_value(&mut self.draft.capture, CaptureProfile::Classic, t("Klassisch", "Classic"));
+                            ui.selectable_value(&mut self.draft.capture, CaptureProfile::LaserPlus, "Laser+");
+                            ui.selectable_value(&mut self.draft.capture, CaptureProfile::HighEnd, "High-End");
                         });
-                        if self.draft.classic_capture {
+                        if self.draft.capture == CaptureProfile::LaserPlus {
+                            ui.small(t("Bei 7 Linien, Markern und festem Raster speichert das Projekt Linien-ID, Pose und verfügbaren Marker-RMS. Sonst wie Klassisch. Kein automatisches RAW-Archiv.",
+                                "With 7 lines, markers and a fixed grid, the project stores line IDs, pose and available marker RMS. Otherwise Classic. No automatic RAW archive."));
+                        } else if self.draft.capture == CaptureProfile::Classic {
                             ui.small(t("Live-Punktwolke ohne automatisches Archiv. Ohne manuelle RAW-Aufnahme ist keine Neuberechnung aus Einzelbildern möglich.",
                                 "Live point cloud without automatic archiving. Record RAW manually to enable reprocessing from individual frames."));
                         } else {
@@ -328,7 +333,7 @@ impl Settings {
                     }
                     Page::Performance => {
                         self.draft.performance = defaults.performance;
-                        self.draft.classic_capture = defaults.classic_capture;
+                        self.draft.capture = defaults.capture;
                     }
                     Page::Gpu => {
                         self.draft.render = defaults.render;
@@ -371,7 +376,7 @@ impl Settings {
                             self.saved = self.draft.clone();
                             apply(ctx, &self.saved);
                             self.hardware.apply(self.saved.performance);
-                            scan_backend::set_classic_capture(self.saved.classic_capture);
+                            scan_backend::set_capture_profile(self.saved.capture);
                             self.error = None;
                             close = ok;
                         }

@@ -834,7 +834,7 @@ fn process_integrate_job(
     // A job refused for capacity, a full queue or a TSDF error is not an edit step.
     if let Some(stamp) = job.timeline {
         stamp.log.lock().unwrap().push(stamp.timestamp, prune, job.points, job.normals,
-            job.colors, stamp.markers);
+            job.colors, stamp.markers, stamp.laser);
     }
     if let Ok(mut guard) = inbox.lock() {
         guard.fusion_elapsed.push(elapsed);

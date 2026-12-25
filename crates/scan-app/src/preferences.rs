@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::controls::Controls;
+use scan_backend::CaptureProfile;
 use scan_compute::gpu::DeviceChoice;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -33,7 +34,7 @@ pub struct Preferences {
     pub compact: bool,
     pub floating_tools: bool,
     pub performance: u8,
-    pub classic_capture: bool,
+    pub capture: CaptureProfile,
     pub controls: Controls,
 }
 
@@ -48,7 +49,7 @@ impl Default for Preferences {
             compact: false,
             floating_tools: false,
             performance: 0,
-            classic_capture: false,
+            capture: CaptureProfile::HighEnd,
             controls: Controls::default(),
         }
     }
@@ -94,7 +95,11 @@ impl Preferences {
                 }
                 ("floating_tools", "true") => prefs.floating_tools = true,
                 ("compact", v) => prefs.compact = v == "true",
-                ("capture", v) => prefs.classic_capture = v == "classic",
+                ("capture", v) => prefs.capture = match v {
+                    "classic" => CaptureProfile::Classic,
+                    "laser-plus" => CaptureProfile::LaserPlus,
+                    _ => CaptureProfile::HighEnd,
+                },
                 _ => {}
             }
         }
@@ -129,7 +134,11 @@ impl Preferences {
             prefs.compact,
             prefs.floating_tools,
             prefs.performance,
-            if prefs.classic_capture { "classic" } else { "high-end" },
+            match prefs.capture {
+                CaptureProfile::Classic => "classic",
+                CaptureProfile::LaserPlus => "laser-plus",
+                CaptureProfile::HighEnd => "high-end",
+            },
             prefs.controls.serialize(),
         )
     }
@@ -221,12 +230,21 @@ mod tests {
     }
 
     #[test]
+    fn laser_plus_round_trip_preserves_inspector_and_preview() {
+        let prefs = Preferences::parse("performance=3\ncapture=laser-plus\nfloating_tools=true\n");
+        assert_eq!(prefs.capture, scan_backend::CaptureProfile::LaserPlus);
+        assert!(prefs.floating_tools);
+        assert_eq!(prefs.performance, 3);
+        assert_eq!(Preferences::parse(&prefs.serialize()), prefs);
+    }
+
+    #[test]
     fn classic_capture_is_opt_in_and_independent_of_preview() {
         for value in ["performance=1", "capture=unknown", "capture=high-end"] {
-            assert!(!Preferences::parse(value).classic_capture);
+            assert_eq!(Preferences::parse(value).capture, CaptureProfile::HighEnd);
         }
         let prefs = Preferences::parse("performance=5\ncapture=classic\n");
-        assert!(prefs.classic_capture);
+        assert_eq!(prefs.capture, CaptureProfile::Classic);
         assert_eq!(prefs.performance, 5);
         assert_eq!(Preferences::parse(&prefs.serialize()), prefs);
     }
@@ -267,7 +285,7 @@ mod tests {
             compact: true,
             floating_tools: true,
             performance: 4,
-            classic_capture: true,
+            capture: CaptureProfile::Classic,
             controls: Controls::parse("navigation=right,middle,-2\nhotkey.open=Ctrl+P"),
         };
         prefs.save_to(&path).unwrap();

@@ -58,6 +58,7 @@ tools! {
  DeletePoints Edit Operation Trash "Punkte löschen" "Delete points" "Ausgewählte Punkte entfernen" "Remove selected points";
  DeleteMarkers Edit Operation Trash "Marker löschen" "Delete markers" "Ausgewählte Marker entfernen" "Remove selected markers";
  Outliers Edit Operation LaserLines "Ausreißer entfernen" "Remove outliers" "Statistische Ausreißer mit der eingestellten Grenze entfernen" "Remove outliers using the inspector threshold";
+ Balance Edit Operation Grid "Messdichte ausgleichen" "Balance density" "Wiederholungen bei Stillstand begrenzen und eine separate Punktwolke erstellen" "Limit repeated measurements at standstill and create a separate point cloud";
  Floor Edit Interactive Align "Boden entfernen" "Remove floor" "Bodenebene bestimmen und entfernen" "Detect and remove the floor plane";
  Islands Edit Operation Grid "Inseln" "Islands" "Isolierte Bereiche nach Größe filtern" "Filter isolated components by size";
  Quality Edit Operation Eye "Qualitätsfilter" "Quality filter" "Messpunkte nach Qualität filtern" "Filter points by scan quality";
@@ -124,7 +125,7 @@ pub(super) fn groups(stage: WorkflowStage) -> &'static [Group] {
             ),
             Group(
                 ("Bereinigen", "Cleanup"),
-                &[Outliers, Floor],
+                &[Outliers, Balance, Floor],
                 &[Islands, Quality],
             ),
             Group(("Oberfläche", "Surface"), &[Smooth], &[]),
