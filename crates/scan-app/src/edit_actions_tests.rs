@@ -1,7 +1,7 @@
 use super::*;
 use scan_io::project::{ProjectNode, ProjectNodeKind, RaptorProject};
 
-const CLOUD: &str = "Ausreißer entfernen";
+const CLOUD: &str = "Ausreißer (defekt)";
 const MESH: &str = "Ganzes Netz glätten";
 
 #[test]

@@ -95,6 +95,10 @@ fn rendering_is_non_destructive_and_apply_uses_only_current_filter() {
                 });
                 output.textures_delta.clear();
                 if tool == Tool::Outliers {
+                    let warning = if de { "Endpunkte" } else { "endpoints" };
+                    assert!(output.shapes.iter().any(|s| matches!(
+                        &s.shape, egui::epaint::Shape::Text(t) if t.galley.text().contains(warning)
+                    )));
                     let label = if de {
                         "Ausreißergrenze"
                     } else {

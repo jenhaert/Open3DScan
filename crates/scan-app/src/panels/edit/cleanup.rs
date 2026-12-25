@@ -129,6 +129,8 @@ impl CleanupTool {
                 return; // Replay only on confirmation, never as a selection preview.
             }
             Tool::Outliers => {
+                let (de_tip, en_tip) = tool.item().tip;
+                ui.colored_label(crate::theme::STATUS_YELLOW, tr(de, de_tip, en_tip));
                 fields::slider(
                     ui,
                     tr(de, "Ausreißergrenze", "Outlier threshold"),
