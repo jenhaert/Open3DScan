@@ -91,6 +91,7 @@ impl LiveScannerBackend {
     }
 
     pub(super) fn seal_history(&mut self, id: SceneNodeId) {
+        self.store.retain_original(&mut self.state, id, true);
         if let (Some(t), Some(cloud)) = (self.store.timelines.get(&id), self.store.clouds.get(&id))
         {
             t.lock().unwrap().geometry = geometry(cloud);
@@ -267,6 +268,9 @@ impl LiveScannerBackend {
     pub(super) fn balance_scan(
         &mut self, id: SceneNodeId, epoch: u64, cursor: usize, cap: u8,
     ) -> Result<(), String> {
+        if self.store.clouds.get(&id).is_some_and(|c| c.selected.contains(&true)) {
+            return Err("Auswahl aufheben – der Dichteausgleich benötigt die ganze Messzeitleiste".into());
+        }
         let t = self.replay_log(id, epoch)?;
         if self.state.active_node != Some(id) || t.cursor != cursor
             || matches!(self.state.device.session_state, ScanSessionState::Scanning | ScanSessionState::Paused)
@@ -279,7 +283,7 @@ impl LiveScannerBackend {
         if current.positions.is_empty() {
             return Err("Keine verbleibenden Punkte für den Dichteausgleich".into());
         }
-        let sources = self.store.sources_for(id);
+        let sources = self.store.shared_sources(id);
         let [source] = sources.as_slice() else {
             return Err("Fusionsquelle für den Messverlauf fehlt".into());
         };
@@ -344,6 +348,7 @@ impl LiveScannerBackend {
         }
         self.store.clouds.insert(result, cloud.clone());
         crate::ops::update_node_cloud_stats(&mut self.state, result, &cloud);
+        self.store.retain_original(&mut self.state, result, false);
         self.state.active_node = Some(result);
         self.state.markers = cloud.markers.clone();
         self.state.device.detected_markers = cloud.markers.len();

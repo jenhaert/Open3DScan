@@ -441,7 +441,7 @@ pub fn handle_mesh_cmd(
             };
             let topology_api = topology.unwrap_or(scan_api::MeshOutputTopology::Triangles);
 
-            let sources = store.sources_for(source);
+            let sources = store.shared_sources(source);
             // Freeze the exact retained source bytes before extraction.  This is
             // intentionally not a later save-time view of mutable scene state.
             let frozen_sources = if sources.is_empty() {
@@ -864,7 +864,7 @@ pub fn handle_mesh_cmd(
             reference,
         } => {
             store.require_editable_result(mesh_id)?;
-            let sources = store.sources_for(reference);
+            let sources = store.shared_sources(reference);
             let Some(mesh_arc) = store.meshes.get_mut(&mesh_id) else {
                 return Err("Target node is not a mesh".into());
             };

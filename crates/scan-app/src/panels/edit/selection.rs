@@ -35,6 +35,21 @@ pub(super) fn ui_selection_card(
         }
     });
     ui.separator();
+    if secondary_button(ui, tr(de, "Auswahl als Teilwolke", "Extract selection as subcloud"),
+        ctx.selected_points >= 3 && ctx.snap.active_cloud_revision.is_some()).clicked()
+        && let Some(revision) = ctx.snap.active_cloud_revision
+    {
+        ctx.commands.push(UiCommand::Project(scan_api::ProjectCmd::ExtractSelection {
+            node: target, epoch: ctx.snap.project_epoch, revision,
+        }));
+    }
+    ui.small(tr(de,
+        "Ab drei Punkten: erstellt eine eigenständige aktive Wolke für alle Werkzeuge, auch Netz und Prüfen. Die Quelle wird ausgeblendet.",
+        "Requires three points. Creates an independent active cloud for all tools, including meshing and inspection. Hides the source."));
+    if ctx.snap.active_cloud_revision.is_none() {
+        ui.small(tr(de, "Wolkenrevision fehlt – Teilwolke gesperrt.", "Cloud revision unavailable – extraction blocked."));
+    }
+    ui.separator();
     let state = &mut ctx.interaction;
     let count = state.selected_markers.len();
     ui.strong(format!(

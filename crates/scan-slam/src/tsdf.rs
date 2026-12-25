@@ -10,6 +10,10 @@ mod live_adaptive_tests;
 mod composite;
 mod persistence;
 mod metric_noise;
+mod subset;
+#[cfg(test)]
+#[path = "tsdf/subset_tests.rs"]
+mod subset_tests;
 
 /// Recommended CPU worker count for background TSDF extraction.
 /// Caps at half of available logical threads (approx. physical cores on SMT CPUs
@@ -248,7 +252,7 @@ impl Default for FusionWeighting {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct Voxel {
     sdf: f32,
     weight: f32,

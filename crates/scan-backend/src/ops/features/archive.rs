@@ -34,7 +34,7 @@ pub(in crate::ops) fn encode(s: &AppStateSnapshot, legacy: Vec<u8>) -> Result<Ve
     Ok(out)
 }
 
-pub(in crate::ops) fn decode<'a>(data: &'a [u8], nodes: &[ProjectNode]) -> Result<(Data,&'a [u8]),String> {
+pub(in crate::ops) fn decode<'a>(data: &'a [u8], nodes: &[ProjectNode], aliases: &std::collections::HashMap<SceneNodeId, Arc<scan_api::PointCloudBuffer>>) -> Result<(Data,&'a [u8]),String> {
     let err = "Ungültige Feature-Zuordnung";
     let Some(rest) = data.strip_prefix(MAGIC) else { return Ok((Data::default(),data)); };
     let (len, rest) = rest.split_first_chunk().ok_or(err)?;
@@ -44,9 +44,10 @@ pub(in crate::ops) fn decode<'a>(data: &'a [u8], nodes: &[ProjectNode]) -> Resul
     for (id,hash,models) in maps {
         let source = SceneNodeId(id);
         let cloud = nodes.iter().find(|n| n.id == id && matches!(n.kind, ProjectNodeKind::PointCloud)).ok_or(err)?;
+        let (positions, normals) = aliases.get(&source).map_or((&cloud.positions, &cloud.normals), |c| (&c.positions, &c.normals));
         if !(1..=64).contains(&models.len()) || output.0.iter().any(|m| m.source == source)
-            || geometry_hash(&cloud.positions,&cloud.normals) != hash { return Err(err.into()); }
-        let (labels, tail) = bytes.split_at_checked(cloud.positions.len()).ok_or(err)?;
+            || geometry_hash(positions,normals) != hash { return Err(err.into()); }
+        let (labels, tail) = bytes.split_at_checked(positions.len()).ok_or(err)?;
         bytes = tail;
         let mut counts = vec![0; models.len()+1];
         for &l in labels { *counts.get_mut(l as usize).ok_or(err)? += 1; }

@@ -357,6 +357,47 @@ fn retained_plane() -> ProjectNode {
 }
 
 #[test]
+fn roi_filter_buttons_only_select_or_delete_matches_inside_manual_selection() {
+    use ribbon::catalog::Tool;
+    let path = std::env::temp_dir().join(format!("roi-buttons-{}.raptor-proj", std::process::id()));
+    let mut cloud = node(1, true);
+    let original = cloud.positions.clone();
+    let mut quality = vec![1.; original.len()];
+    quality[..4].fill(0.1); // Index 0 matches, but lies outside the selection.
+    cloud.quality = Some(quality);
+    RaptorProject { active_node_id: Some(1), nodes: vec![cloud] }
+        .save(std::fs::File::create_new(&path).unwrap()).unwrap();
+    let mut backend = scan_backend::MockScannerBackend::new();
+    backend.send(UiCommand::Project(ProjectCmd::OpenProject(path.clone()))).unwrap();
+    std::fs::remove_file(path).unwrap();
+    let ctx = egui::Context::default();
+    let mut app = RaptorStudioApp::new(
+        &eframe::CreationContext::_new_kittest(ctx.clone()), Box::new(backend),
+        WindowState::default(), None,
+    );
+    app.stage = WorkflowStage::Edit;
+    let id = SceneNodeId(1);
+    for action in ["Abbrechen", "Treffer auswählen", "Treffer löschen"] {
+        app.backend.send(UiCommand::Edit(EditCmd::SelectPoints {
+            target: id, indices: vec![1, 2, 3, 4], additive: false, deselect: false,
+        })).unwrap();
+        app.execute_tool(Tool::Quality, &app.backend.snapshot(), &mut vec![], &mut None);
+        app_frame(&mut app, &ctx);
+        press(&mut app, &ctx, action);
+        assert!(app.inspected_tool().is_none());
+        let result = app.backend.point_cloud_buffer(id).unwrap();
+        if action == "Treffer löschen" {
+            assert_eq!(result.positions, [&original[..1], &original[4..]].concat());
+        } else {
+            assert_eq!(result.positions, original);
+            let selected: Vec<_> = result.selected.iter().enumerate()
+                .filter_map(|(i, &v)| v.then_some(i)).collect();
+            assert_eq!(selected, if action == "Abbrechen" { vec![1, 2, 3, 4] } else { vec![1, 2, 3] });
+        }
+    }
+}
+
+#[test]
 fn quality_preview_can_be_kept_deleted_in_viewport_or_cancelled() {
     use ribbon::catalog::Tool;
     let path = std::env::temp_dir().join(format!(

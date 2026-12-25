@@ -45,40 +45,43 @@ fn percent(v: f64) -> String {
 }
 
 impl CleanupTool {
+    pub(super) fn has_preview(&self) -> bool {
+        self.preview.is_some()
+    }
+
     pub(super) fn release(&mut self) {
         self.preview = None;
         self.preview_enabled = true;
     }
 
-    pub(super) fn select_matches(
-        &mut self,
+    pub(super) fn pending_matches(
+        &self,
         tool: Tool,
         target: SceneNodeId,
         epoch: u64,
-        commands: &mut Vec<UiCommand>,
-    ) {
+    ) -> Option<EditCmd> {
         let threshold = match tool {
             Tool::Outliers => self.std_ratio,
             Tool::Quality => self.min_quality,
             Tool::Islands => self.min_ratio,
-            _ => return,
+            _ => return None,
         };
         // Flush a pending slider change, even if the user disabled preview.
-        if !self.preview.as_ref().is_some_and(|p| {
+        if self.preview.as_ref().is_some_and(|p| {
             p.target == target && p.epoch == epoch && p.filter == tool && p.threshold == threshold
         }) {
-            commands.push(Self::preview_command(target, tool, threshold));
+            return None;
         }
-        self.release();
+        Some(Self::preview_command(target, tool, threshold))
     }
 
-    fn preview_command(target: SceneNodeId, tool: Tool, threshold: f64) -> UiCommand {
-        UiCommand::Edit(EditCmd::PreviewCleanup {
+    fn preview_command(target: SceneNodeId, tool: Tool, threshold: f64) -> EditCmd {
+        EditCmd::PreviewCleanup {
             target,
             std_ratio: (tool == Tool::Outliers).then_some(threshold as f32),
             min_island_ratio: (tool == Tool::Islands).then_some(threshold as f32),
             min_quality: (tool == Tool::Quality).then_some(threshold as f32),
-        })
+        }
     }
 
     pub(super) fn cancel(&mut self, ctx: &mut PanelCtx<'_>) {
@@ -112,6 +115,12 @@ impl CleanupTool {
     ) {
         let threshold = match tool {
             Tool::Balance => {
+                ui.strong(tr(de, "Bereich: ganze Messzeitleiste", "Scope: entire scan timeline"));
+                if ctx.selected_points > 0 {
+                    ui.label(tr(de, "Mit Punktauswahl gesperrt. Auswahl aufheben, um die ganze Zeitleiste auszugleichen.",
+                        "Blocked with selected points. Clear the selection to balance the entire timeline."));
+                    return;
+                }
                 let Some(t) = super::balance_timeline(ctx.snap) else {
                     ui.weak(tr(de, "Keine Messzeitleiste verfügbar.", "No scan timeline available."));
                     return;
@@ -173,8 +182,8 @@ impl CleanupTool {
         if self.preview.is_none() && ctx.selected_points > 0 {
             ui.small(tr(
                 de,
-                "Bestehende Auswahl bleibt erhalten. Für die Vorschau zuerst die Auswahl aufheben.",
-                "Existing selection preserved. Clear it to enable preview.",
+                "Nur ausgewählte Punkte werden bearbeitet. Vorschau hier deaktiviert; für eine Vorschau die Auswahl als Teilwolke erstellen.",
+                "Only selected points will be edited. Preview is disabled here; extract the selection as a subcloud for preview.",
             ));
             return;
         }
@@ -212,7 +221,7 @@ impl CleanupTool {
             return;
         }
         ctx.commands
-            .push(Self::preview_command(target, tool, threshold));
+            .push(UiCommand::Edit(Self::preview_command(target, tool, threshold)));
         self.preview = Some(Preview {
             epoch,
             target,

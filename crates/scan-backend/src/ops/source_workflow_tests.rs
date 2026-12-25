@@ -845,6 +845,245 @@ fn goal(
 }
 
 #[test]
+fn selection_region_coincident_points_keep_only_selected_observations() {
+    let mut store = SceneStore::new();
+    let mut state = AppStateSnapshot::default();
+    let mut events = Vec::new();
+    let id = plane(&mut store, &mut state);
+    let mut bindings = store.sources_for(id);
+    let cloud = Arc::make_mut(store.clouds.get_mut(&id).unwrap());
+    cloud.positions[0] = cloud.positions[1];
+    bindings[0].owners[0] = cloud.positions[0];
+    let expected = bindings[0].support[1..4].to_vec();
+    store.merged_sources.insert(id, Arc::new(bindings));
+    state.active_node = Some(id);
+    handle_edit_cmd(
+        &mut store,
+        &mut state,
+        &mut events,
+        EditCmd::SelectPoints {
+            target: id,
+            indices: vec![1, 2, 3],
+            additive: false,
+            deselect: false,
+        },
+    )
+    .unwrap();
+    let rev = store.clouds[&id].revision;
+    store
+        .extract_selection(&mut state, &mut events, id, 0, rev)
+        .unwrap();
+    assert_eq!(
+        store.merged_sources[&state.active_node.unwrap()][0].support,
+        expected
+    );
+    store.undo(&mut state, &mut events);
+    handle_edit_cmd(
+        &mut store,
+        &mut state,
+        &mut events,
+        EditCmd::DeleteSelectedPoints,
+    )
+    .unwrap();
+    assert_eq!(
+        store.merged_sources[&id][0].owners,
+        store.clouds[&id].positions
+    );
+    assert!(!store.merged_sources[&id][0].support.contains(&expected[0]));
+}
+
+#[test]
+fn selection_region_features_measurement_and_mesh_after_reopen() {
+    let mut store = SceneStore::new();
+    let mut state = AppStateSnapshot::default();
+    let mut events = Vec::new();
+    let id = plane(&mut store, &mut state);
+    state.active_node = Some(id);
+    store.retain_original(&mut state, id, true);
+    let initial = store.clouds[&id].clone();
+    let indices: Vec<_> = initial
+        .positions
+        .iter()
+        .enumerate()
+        .filter_map(|(i, p)| (p[0] > 0.).then_some(i as u32))
+        .collect();
+    let count = indices.len();
+    handle_edit_cmd(
+        &mut store,
+        &mut state,
+        &mut events,
+        EditCmd::SelectPoints {
+            target: id,
+            indices,
+            additive: false,
+            deselect: false,
+        },
+    )
+    .unwrap();
+    let revision = store.clouds[&id].revision;
+    store
+        .extract_selection(&mut state, &mut events, id, 0, revision)
+        .unwrap();
+    let roi = state.active_node.unwrap();
+    store
+        .clone_original(&mut state, &mut events, roi, 0)
+        .unwrap();
+    let source = state.active_node.unwrap();
+    handle_mesh_cmd(
+        &mut store,
+        &mut state,
+        &mut events,
+        MeshCmd::DetectFeatures {
+            source,
+            project_epoch: 0,
+        },
+    )
+    .unwrap();
+    let path = std::env::temp_dir().join(format!("roi-feature-{}.raptor-proj", std::process::id()));
+    handle_project_cmd(
+        &mut store,
+        &mut state,
+        &mut events,
+        ProjectCmd::SaveProject(path.clone()),
+    )
+    .unwrap();
+    handle_project_cmd(
+        &mut store,
+        &mut state,
+        &mut events,
+        ProjectCmd::OpenProject(path.clone()),
+    )
+    .unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(state.feature_maps[0].labels.len(), count);
+    assert_eq!(state.feature_maps[0].source, source);
+    assert!(Arc::ptr_eq(&store.clouds[&roi], &store.clouds[&source]));
+    assert_eq!(store.merged_sources[&source][0].support.len(), count);
+    handle_metrology_cmd(
+        &mut store,
+        &mut state,
+        &mut events,
+        scan_api::MetrologyCmd::FitPrimitive {
+            target: source,
+            kind: scan_api::PrimitiveKind::Plane,
+        },
+    )
+    .unwrap();
+    let recipe = scan_api::FeatureRecipe::new(&state.feature_maps[0]);
+    let project_epoch = state.project_epoch;
+    handle_mesh_cmd(
+        &mut store,
+        &mut state,
+        &mut events,
+        MeshCmd::FeatureMesh {
+            recipe,
+            project_epoch,
+        },
+    )
+    .unwrap();
+    assert!(state.mesh_report.as_ref().unwrap().used_retained_volume);
+    let target = state.active_node.unwrap();
+    let archived = store.meshes[&target].clone();
+    assert!(archived.positions.iter().all(|p| p[0] > -2.));
+    handle_mesh_cmd(
+        &mut store,
+        &mut state,
+        &mut events,
+        MeshCmd::RepairCopy {
+            target,
+            project_epoch,
+        },
+    )
+    .unwrap();
+    let editable = state.active_node.unwrap();
+    handle_mesh_cmd(
+        &mut store,
+        &mut state,
+        &mut events,
+        MeshCmd::SmoothMesh {
+            target: editable,
+            iterations: 1,
+            lambda: 0.3,
+        },
+    )
+    .unwrap();
+    handle_mesh_cmd(
+        &mut store,
+        &mut state,
+        &mut events,
+        MeshCmd::AnalyzeDeviation {
+            mesh: editable,
+            reference: source,
+        },
+    )
+    .unwrap();
+    assert!(
+        store.meshes[&editable]
+            .deviation_mm
+            .as_ref()
+            .unwrap()
+            .iter()
+            .any(|d| d.is_finite())
+    );
+    assert!(Arc::ptr_eq(&archived, &store.meshes[&target]));
+    assert_eq!(store.clouds[&id].positions, initial.positions);
+}
+
+#[test]
+fn selection_regions_merge_retains_both_sides_of_one_scan() {
+    let mut store = SceneStore::new();
+    let mut state = AppStateSnapshot::default();
+    let mut events = Vec::new();
+    let id = plane(&mut store, &mut state);
+    store.retain_original(&mut state, id, true);
+    let mut parts = Vec::new();
+    for sign in [-1., 1.] {
+        state.active_node = Some(id);
+        state.scene[0].visible = true;
+        let indices = store.clouds[&id]
+            .positions
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| (p[0] * sign > 5.).then_some(i as u32))
+            .collect();
+        handle_edit_cmd(
+            &mut store,
+            &mut state,
+            &mut events,
+            EditCmd::SelectPoints {
+                target: id,
+                indices,
+                additive: false,
+                deselect: false,
+            },
+        )
+        .unwrap();
+        let revision = store.clouds[&id].revision;
+        store
+            .extract_selection(&mut state, &mut events, id, 0, revision)
+            .unwrap();
+        parts.push(state.active_node.unwrap());
+    }
+    handle_edit_cmd(
+        &mut store,
+        &mut state,
+        &mut events,
+        EditCmd::MergeScans {
+            sources: parts,
+            voxel_mm: 0.5,
+        },
+    )
+    .unwrap();
+    let joined = state.active_node.unwrap();
+    assert_eq!(store.merged_sources[&joined].len(), 1);
+    goal(&mut store, &mut state, joined).unwrap();
+    let mesh = &store.meshes[&state.active_node.unwrap()];
+    assert!(mesh.positions.iter().any(|p| p[0] < -7.));
+    assert!(mesh.positions.iter().any(|p| p[0] > 7.));
+    assert!(!mesh.positions.iter().any(|p| p[0].abs() < 2.));
+}
+
+#[test]
 fn automatic_features_retained_source_and_undo() {
     let mut store = SceneStore::new();
     let mut state = AppStateSnapshot::default();

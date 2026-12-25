@@ -100,23 +100,32 @@ impl MultiScanTool {
             .snap
             .scene
             .iter()
-            .filter(|n| n.kind == SceneNodeKind::PointCloud)
+            .filter(|n| n.kind == SceneNodeKind::PointCloud && n.visible)
             .map(|n| (n.id, n.name.clone(), n.vertex_count))
             .collect();
 
-        // Prune deleted nodes from selection & split-screen references
+        // A hidden parent must not re-enter a local operation through “All”,
+        // a remembered checkbox or the initial split-screen pair.
+        if ctx.snap.scene.iter().any(|n| n.kind == SceneNodeKind::PointCloud && !n.visible) {
+            ui.small(tr(
+                "Nur sichtbare Punktwolken. Weitere Wolken im Szenenbaum einblenden.",
+                "Only visible point clouds. Show more clouds in the scene tree.",
+            ));
+        }
         self.selected_sources
             .retain(|id| clouds.iter().any(|(cid, _, _)| cid == id));
         if let Some(lid) = ctx.interaction.split_align.left_node
             && !clouds.iter().any(|(cid, _, _)| *cid == lid)
         {
             ctx.interaction.split_align.left_node = None;
+            ctx.interaction.split_align.active = false;
             ctx.interaction.split_align.clear_picks();
         }
         if let Some(rid) = ctx.interaction.split_align.right_node
             && !clouds.iter().any(|(cid, _, _)| *cid == rid)
         {
             ctx.interaction.split_align.right_node = None;
+            ctx.interaction.split_align.active = false;
             ctx.interaction.split_align.clear_picks();
         }
 
@@ -384,8 +393,8 @@ impl MultiScanTool {
             if clouds.is_empty() {
                 ui.label(
                     RichText::new(tr(
-                        "Keine Punktwolken vorhanden.",
-                        "No point clouds in scene.",
+                        "Keine sichtbaren Punktwolken.",
+                        "No visible point clouds.",
                     ))
                     .size(11.5)
                     .color(TEXT_MUTED),

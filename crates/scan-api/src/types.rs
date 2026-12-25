@@ -923,7 +923,7 @@ pub enum LogLevel {
 }
 
 /// Live reflective tracking marker observed by the scanner for 2D camera and 3D viewport overlays.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DetectedMarker {
     /// Normalized 2D image coordinates `[0..1, 0..1]` in the IR1 preview frame.
     pub image_uv: [f32; 2],
@@ -990,9 +990,30 @@ pub struct ScanTimeline {
     pub noise: NoiseFilter,
 }
 
+/// A read-only child of one working node, never an editable scene target.
+#[derive(Debug, Clone, Copy)]
+pub struct CloudOriginalInfo {
+    pub node: SceneNodeId,
+    pub points: usize,
+    /// False for older projects, compact copies and derived geometry.
+    pub from_scan: bool,
+}
+
+/// Sizes for one save dialog, excluding external capture files.
+#[derive(Debug, Clone, Copy)]
+pub struct ProjectSizes {
+    pub request: u64,
+    pub full_bytes: u64,
+    pub compact_bytes: u64,
+}
+
 /// Complete read-only UI state snapshot polled each frame by `egui`.
 #[derive(Debug, Clone, Default)]
 pub struct AppStateSnapshot {
+    /// Includes selection changes. Valid only for the active working cloud.
+    pub active_cloud_revision: Option<u64>,
+    pub project_sizes: Option<ProjectSizes>,
+    pub cloud_originals: Vec<CloudOriginalInfo>,
     pub timelines: Vec<ScanTimeline>,
     /// Local display only. Never used for saving, editing or further integration.
     pub timeline_preview: Option<(SceneNodeId, std::sync::Arc<PointCloudBuffer>)>,

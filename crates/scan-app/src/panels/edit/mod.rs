@@ -94,6 +94,28 @@ fn number(value: &Value, range: std::ops::RangeInclusive<f64>) -> Option<f64> {
 }
 
 impl EditPanel {
+    pub(crate) fn needs_subcloud(tool: Tool) -> bool {
+        use Tool::*;
+        matches!(tool, Generate | Reconstruct | Features | Precision | Deviation
+            | Coordinates | Transform | Base | Multi | Register | Merge
+            | Cylinder | FitCylinder | Plane | Sphere | Cone | Section | Datum | Heatmap)
+    }
+
+    pub(crate) fn scope_block_reason(&self, snap: &scan_api::AppStateSnapshot, tool: Tool, selected: usize, de: bool) -> Option<&'static str> {
+        if selected == 0 { return None; }
+        if Self::needs_subcloud(tool) {
+            return Some(tr(de, "Für diesen Bereich eine Teilwolke erstellen oder für das ganze Objekt die Auswahl aufheben.",
+                "Extract a subcloud for this region or clear the selection to use the whole object."));
+        }
+        if tool == Tool::Balance {
+            return Some(tr(de, "Auswahl aufheben: Balance bearbeitet die ganze Messzeitleiste.", "Clear selection: balancing processes the entire scan timeline."));
+        }
+        if matches!(tool, Tool::Outliers | Tool::Islands | Tool::Quality | Tool::Floor)
+            && !self.cleanup.has_preview() && snap.active_cloud_revision.is_none() {
+            return Some(tr(de, "Wolkenrevision fehlt – bitte warten.", "Cloud revision unavailable – please wait."));
+        }
+        None
+    }
     pub(crate) fn parameters(&self, tool: Tool) -> Value {
         match tool {
             Tool::Outliers => json!({"std_ratio": self.cleanup.std_ratio}),
@@ -170,6 +192,15 @@ impl EditPanel {
         self.sync_picks(ctx, target);
         ui.add(egui::Label::new(egui::RichText::new(&node.name).strong()).truncate());
         ui.add_space(6.);
+        if matches!(tool, Tool::Outliers | Tool::Islands | Tool::Quality | Tool::Floor) {
+            let local = ctx.selected_points > 0 && !self.cleanup.has_preview();
+            ui.strong(if local {
+                format!("{}: {}", tr(de, "Bereich: ausgewählte Punkte", "Scope: selected points"), ctx.selected_points)
+            } else { tr(de, "Bereich: ganze Punktwolke", "Scope: entire point cloud").into() });
+            if local && ctx.snap.active_cloud_revision.is_none() {
+                ui.label(tr(de, "Wolkenrevision fehlt – Anwenden gesperrt.", "Cloud revision unavailable – Apply blocked."));
+            }
+        }
         match tool {
             Tool::Balance | Tool::Outliers | Tool::Islands | Tool::Quality => {
                 self.cleanup.ui(ui, ctx, target, tool, de)
@@ -191,15 +222,34 @@ impl EditPanel {
         &mut self,
         tool: Tool,
         snap: &scan_api::AppStateSnapshot,
+        selected: usize,
         commands: &mut Vec<UiCommand>,
-    ) {
-        if let Ok(node) = action_target(snap, SceneNodeKind::PointCloud) {
-            self.cleanup
-                .select_matches(tool, node.id, snap.project_epoch, commands);
+    ) -> bool {
+        let Ok(node) = action_target(snap, SceneNodeKind::PointCloud) else { return false };
+        if let Some(cmd) = self.cleanup.pending_matches(tool, node.id, snap.project_epoch) {
+            let Some(cmd) = self.scoped_filter(snap, selected, cmd) else { return false };
+            commands.push(UiCommand::Edit(cmd));
         }
+        self.cleanup.release();
+        true
+    }
+
+    // Both buttons use the same domain. Preview highlights share the selection
+    // buffer but must not be used as input to a second, smaller filter.
+    fn scoped_filter(&self, snap: &scan_api::AppStateSnapshot, selected: usize, cmd: EditCmd) -> Option<EditCmd> {
+        if selected == 0 || self.cleanup.has_preview() {
+            return Some(cmd);
+        }
+        Some(EditCmd::OnSelection {
+            target: snap.active_node?,
+            epoch: snap.project_epoch,
+            revision: snap.active_cloud_revision?,
+            command: Box::new(cmd),
+        })
     }
 
     pub(crate) fn apply_operation(&mut self, ctx: &mut PanelCtx<'_>, tool: Tool) -> bool {
+        if self.scope_block_reason(ctx.snap, tool, ctx.selected_points, false).is_some() { return false; }
         let Ok(node) = action_target(ctx.snap, SceneNodeKind::PointCloud) else {
             return false;
         };
@@ -207,6 +257,7 @@ impl EditPanel {
         self.sync_picks(ctx, target);
         let command = match tool {
             Tool::Balance => {
+                if ctx.selected_points > 0 { return false; }
                 let Some(t) = balance_timeline(ctx.snap) else { return false };
                 ctx.commands.push(UiCommand::Capture(scan_api::CaptureCmd::BalanceScan {
                     node: target,
@@ -243,9 +294,15 @@ impl EditPanel {
             }
             _ => return false,
         };
+        let command = if matches!(tool, Tool::Outliers | Tool::Islands | Tool::Quality | Tool::Floor) {
+            let Some(cmd) = self.scoped_filter(ctx.snap, ctx.selected_points, command) else { return false };
+            cmd
+        } else { command };
         if matches!(tool, Tool::Outliers | Tool::Quality | Tool::Islands) {
             // The worker accepts one edit at a time. Never queue ClearSelection
             // ahead of a filter: deleting the matches also removes their mask.
+            ctx.commands.retain(|cmd| !matches!(cmd,
+                UiCommand::Edit(EditCmd::PreviewCleanup { target: id, .. }) if *id == target));
             self.cleanup.release();
         } else {
             self.cancel_operation(tool, ctx);

@@ -12,6 +12,39 @@ fn fixture_dir(label: &str) -> PathBuf {
 }
 
 #[test]
+fn original_cloud_derived_baseline_keeps_attributes_and_compact_omits_archives() {
+    let dir = fixture_dir("derived-baseline");
+    let full = dir.join("full.raptor-proj");
+    let compact = dir.join("compact.raptor-proj");
+    let (mut store, mut state, source, result) = crate::ops::source_workflow_tests::archive_fixture();
+    let cloud = Arc::make_mut(store.clouds.get_mut(&source).unwrap());
+    cloud.colors_rgba = vec![[20, 40, 60, 128]; cloud.positions.len()];
+    store.volumes[&source].lock().unwrap().set_metric_noise(true);
+    store.retain_original(&mut state, source, false);
+    state.capture_integrity_report = Some("capture report".into());
+    let mut run = |cmd| handle_project_cmd(&mut store, &mut state, &mut Vec::new(), cmd).unwrap();
+    run(ProjectCmd::EstimateProject { request: 1, epoch: 0 });
+    run(ProjectCmd::SaveCompactCopy { path: compact.clone(), epoch: 0 });
+    run(ProjectCmd::SaveProject(full.clone()));
+    let sizes = state.project_sizes.unwrap();
+    assert_eq!(sizes.full_bytes, full.metadata().unwrap().len());
+    assert_eq!(sizes.compact_bytes, compact.metadata().unwrap().len());
+    let (copy, metadata) = RaptorProject::load_with_metadata(File::open(compact).unwrap()).unwrap();
+    assert!(metadata.dependencies.is_empty() && metadata.integrity_report.is_none());
+    assert!(copy.nodes.iter().all(|n| n.iterations.is_empty() && n.reconstruction.is_empty()));
+    assert!(copy.nodes.iter().any(|n| n.id == result.0 && !n.indices.is_empty()));
+    handle_project_cmd(&mut store, &mut state, &mut Vec::new(), ProjectCmd::OpenProject(full)).unwrap();
+    assert!(!state.cloud_originals[0].from_scan);
+    assert!(!store.iterations[&result].is_empty());
+    let epoch = state.project_epoch;
+    handle_project_cmd(&mut store, &mut state, &mut Vec::new(), ProjectCmd::CloneOriginal { node: source, epoch }).unwrap();
+    let cloned = state.active_node.unwrap();
+    assert_eq!(store.clouds[&cloned].colors_rgba[0], [20, 40, 60, 128]);
+    assert!(store.sources_for(cloned)[0].volume.lock().unwrap().metric_noise_enabled());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn portable_save_relocate_import_open_replays_original_capture() {
     let dir = fixture_dir("relocate");
     let original = dir.join("original");

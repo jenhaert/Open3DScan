@@ -158,6 +158,7 @@ Use a response-bound tooltip, not an unconditional popup. In egui 0.38, follow `
 - **Working distance:** use `ScannerCapabilities::working_distance_mm` for both the histogram and readout. Below minimum is red, the inclusive optimal interval green, above maximum blue. For a 150–400 mm profile, both 150 and 400 are optimal. Show the median needle and units. Do not hard-code that device profile or fixed band widths.
 - **Notifications:** non-blocking stacked toasts at bottom right; keep at most five, expiring after 4.5 seconds. Use the console for persistent diagnostics. Do not interrupt a scan with a routine modal.
 - **Input:** respect configured navigation bindings. Distinguish orbit/pan/zoom from box, lasso, brush and operation-specific picking. A click consumed by a popup, inspector or HUD control must not also select in the scene. Clear temporary overlays without clearing committed geometry.
+- **Brush:** preview the stroke locally. On release, submit at most one selection edit covering the whole path, including the gaps between pointer samples. A click paints one disc. Hold Shift when starting a stroke to subtract. Discard the stroke if the target or project changes.
 - **Measurement:** use blue → cyan → green (zero) → yellow → red for signed deviation. State the actual reference and units. Do not describe the current Y=0 heatmap as a general CAD comparison.
 
 - **Backend lock**: `wgpu::Backends::VULKAN` only (no CUDA, DX12, Metal, or GLES).

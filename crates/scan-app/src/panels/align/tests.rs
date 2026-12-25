@@ -86,6 +86,33 @@ fn with_target(f: impl FnOnce(&mut PanelCtx<'_>)) {
 }
 
 #[test]
+fn roi_multi_drops_hidden_parent_from_pair_and_keeps_visible_region() {
+    with_target(|ctx| {
+        let mut snap = ctx.snap.clone();
+        let mut parent = snap.scene[0].clone();
+        parent.id = SceneNodeId(5);
+        parent.visible = false;
+        snap.scene.insert(0, parent);
+        let ctx = &mut PanelCtx {
+            snap: &snap, commands: ctx.commands, fit_node: ctx.fit_node,
+            selected_points: 0, interaction: ctx.interaction,
+        };
+        let mut panel = AlignPanel::default();
+        for tool in [Tool::Multi, Tool::Register, Tool::Merge] {
+            ctx.interaction.split_align.left_node = Some(SceneNodeId(5));
+            ctx.interaction.split_align.right_node = Some(SceneNodeId(8));
+            let mut output = egui::Context::default().run_ui(Default::default(), |ui| {
+                panel.operation_ui(ui, ctx, tool, true);
+            });
+            output.textures_delta.clear();
+            assert_eq!(ctx.interaction.split_align.left_node, None);
+            assert_eq!(ctx.interaction.split_align.right_node, Some(SceneNodeId(8)));
+            assert!(ctx.commands.is_empty());
+        }
+    });
+}
+
+#[test]
 fn transform_previews_without_edits_until_applied() {
     with_target(|ctx| {
         let mut panel = AlignPanel::default();

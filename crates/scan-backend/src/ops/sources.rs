@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use std::sync::Mutex;
 mod persistence;
 pub(crate) use persistence::{decode_sources, encode_sources, freeze_sources};
+pub(super) use persistence::{read_original_sources, write_original_sources};
 
 #[derive(Clone)]
 pub(crate) struct TsdfSource {
@@ -27,7 +28,7 @@ pub(crate) fn voxel_key(p: [f32; 3], voxel: f32) -> [i32; 3] {
 impl SceneStore {
     pub(crate) fn sources_for(&self, id: SceneNodeId) -> Vec<TsdfSource> {
         if let Some(sources) = self.merged_sources.get(&id) {
-            return sources.clone();
+            return sources.as_ref().clone();
         }
         let Some(volume) = self.volumes.get(&id) else {
             return Vec::new();
@@ -56,23 +57,56 @@ impl SceneStore {
         }]
     }
 
-    pub(crate) fn sync_source_support(&mut self) {
-        for (id, sources) in &mut self.merged_sources {
-            let Some(cloud) = self.clouds.get(id) else {
-                continue;
-            };
-            let kept: HashSet<_> = cloud.positions.iter().copied().map(point_key).collect();
-            for source in sources {
-                let mut i = 0;
-                source.support.retain(|_| {
-                    let keep = kept.contains(&point_key(source.owners[i]));
-                    i += 1;
-                    keep
-                });
-                source.owners.retain(|p| kept.contains(&point_key(*p)));
-            }
-        }
+    pub(crate) fn shared_sources(&self, id: SceneNodeId) -> Arc<Vec<TsdfSource>> {
+        self.merged_sources
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| Arc::new(self.sources_for(id)))
     }
+}
+
+/// A direct binding can distinguish coincident points by index. Merged scans
+/// instead map many observations to each voxel-averaged display point.
+pub(super) fn subset_bindings(
+    sources: &[TsdfSource],
+    before: &[[f32; 3]],
+    keep: &[usize],
+    positions: &[[f32; 3]],
+) -> Vec<TsdfSource> {
+    let direct = sources.len() == 1 && sources[0].owners == before;
+    let keys = (!direct).then(|| {
+        positions
+            .iter()
+            .copied()
+            .map(point_key)
+            .collect::<HashSet<_>>()
+    });
+    sources
+        .iter()
+        .map(|s| {
+            let (support, owners) = if let Some(keys) = &keys {
+                s.support
+                    .iter()
+                    .copied()
+                    .zip(s.owners.iter().copied())
+                    .filter(|(_, owner)| keys.contains(&point_key(*owner)))
+                    .unzip()
+            } else {
+                (
+                    keep.iter().map(|&i| s.support[i]).collect(),
+                    positions.to_vec(),
+                )
+            };
+            TsdfSource {
+                origin: s.origin,
+                volume: s.volume.clone(),
+                pose: s.pose,
+                support,
+                owners,
+                original: s.original,
+            }
+        })
+        .collect()
 }
 
 pub(crate) fn sample_sources(sources: &[TsdfSource], p: [f32; 3]) -> Option<f32> {

@@ -97,6 +97,8 @@ pub enum SceneCmd {
 /// Point cloud cleanup and multi-scan alignment commands.
 #[derive(Debug, Clone)]
 pub enum EditCmd {
+    /// Run one point filter on the explicit, revision-bound selection only.
+    OnSelection { target: SceneNodeId, epoch: u64, revision: u64, command: Box<EditCmd> },
     SelectPoints {
         target: SceneNodeId,
         indices: Vec<u32>,
@@ -324,6 +326,14 @@ pub enum ProjectCmd {
     NewProject,
     OpenProject(PathBuf),
     SaveProject(PathBuf),
+    /// Activate a new working node from the read-only source child of `node`.
+    CloneOriginal { node: SceneNodeId, epoch: u64 },
+    /// Materialize only the selected working points as a new independent region.
+    ExtractSelection { node: SceneNodeId, epoch: u64, revision: u64 },
+    /// Count serialized project bytes on the worker, without writing a file.
+    EstimateProject { request: u64, epoch: u64 },
+    /// Create a new standalone working-state copy without rebinding quick save.
+    SaveCompactCopy { path: PathBuf, epoch: u64 },
     ExportNode {
         target: SceneNodeId,
         format: ExportFormat,

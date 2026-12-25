@@ -450,6 +450,16 @@ pub(super) fn handle_align_cmd(
                 if let Some(previous) = unique.iter_mut().find(|s| {
                     s.origin == entry.origin && s.pose == entry.pose && s.original == entry.original
                 }) {
+                    // Spatial branches share lineage but not necessarily the same
+                    // voxels. Union the actual samples before uniting their masks.
+                    if !Arc::ptr_eq(&previous.volume, &entry.volume) {
+                        let joined = {
+                            let left = previous.volume.lock().map_err(|_| "Source unavailable")?;
+                            let right = entry.volume.lock().map_err(|_| "Source unavailable")?;
+                            left.union_subsets(&right)?
+                        };
+                        previous.volume = Arc::new(std::sync::Mutex::new(joined));
+                    }
                     let mut keys: std::collections::HashSet<_> = previous
                         .support
                         .iter()
@@ -467,7 +477,7 @@ pub(super) fn handle_align_cmd(
                 }
             }
             let merged_id = store.alloc_id();
-            store.merged_sources.insert(merged_id, unique);
+            store.merged_sources.insert(merged_id, Arc::new(unique));
             store.clouds.insert(
                 merged_id,
                 Arc::new(PointCloudBuffer {
@@ -500,6 +510,7 @@ pub(super) fn handle_align_cmd(
                 transform: identity_mat4(),
             });
             state.active_node = Some(merged_id);
+            store.retain_original(state, merged_id, false);
             state.device.total_points = state
                 .scene
                 .iter()

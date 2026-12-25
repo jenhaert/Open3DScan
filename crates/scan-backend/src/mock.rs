@@ -160,6 +160,7 @@ impl MockScannerBackend {
         self.state.active_node = Some(cloud_id);
         self.state.markers = demo_markers;
         self.state.device.detected_markers = self.state.markers.len();
+        self.store.retain_original(&mut self.state, cloud_id, true);
     }
 
     /// Drive the real AE controller from a synthetic scene-brightness signal so the
@@ -225,7 +226,9 @@ impl ScannerBackend for MockScannerBackend {
     }
 
     fn snapshot(&self) -> AppStateSnapshot {
-        self.state.clone()
+        let mut s = self.state.clone();
+        s.active_cloud_revision = s.active_node.and_then(|id| self.store.clouds.get(&id)).map(|c| c.revision);
+        s
     }
 
     fn send(&mut self, cmd: UiCommand) -> Result<(), String> {

@@ -10,6 +10,7 @@ mod metrology;
 mod precision;
 mod features;
 mod project;
+mod originals;
 #[cfg(test)]
 pub(crate) mod metrology_fit_tests;
 #[cfg(test)]
@@ -38,6 +39,7 @@ const MAX_UNDO_STEPS: usize = 32;
 
 fn edit_undo_label(cmd: &EditCmd) -> Option<&'static str> {
     match cmd {
+        EditCmd::OnSelection { command, .. } => edit_undo_label(command),
         EditCmd::SelectPoints { .. }
         | EditCmd::InvertSelection { .. }
         | EditCmd::ClearSelection { .. }
@@ -63,15 +65,31 @@ pub fn handle_edit_cmd(
     events: &mut Vec<BackendEvent>,
     cmd: EditCmd,
 ) -> Result<(), String> {
-    let protected = |id: &SceneNodeId| precision::protected(state, *id);
-    let blocked = match &cmd {
-        EditCmd::DeleteSelectedPoints => state.active_node.as_ref().is_some_and(protected),
+    let filtered = match &cmd {
+        EditCmd::OnSelection { target, epoch, revision, command } => {
+            if !matches!(command.as_ref(), EditCmd::AutoRemoveFloor { target: id, .. }
+                | EditCmd::RemoveFloorPlane { target: id, .. }
+                | EditCmd::RemoveOutliers { target: id, .. }
+                | EditCmd::RemoveIsolatedComponents { target: id, .. }
+                | EditCmd::PreviewCleanup { target: id, .. }
+                | EditCmd::RemoveLowQualityPoints { target: id, .. } if id == target) {
+                return Err("Unsupported or mismatched selection filter".into());
+            }
+            store.check_selection(state, *target, *epoch, *revision)?;
+            Some(*target)
+        }
+        EditCmd::DeleteSelectedPoints => state.active_node,
         EditCmd::AutoRemoveFloor { target, .. } | EditCmd::RemoveFloorPlane { target, .. }
         | EditCmd::RemoveOutliers { target, .. } | EditCmd::RemoveIsolatedComponents { target, .. }
-        | EditCmd::RemoveLowQualityPoints { target, .. } | EditCmd::AlignToCoordSystem { target, .. }
+        | EditCmd::RemoveLowQualityPoints { target, .. } => Some(*target),
+        _ => None,
+    };
+    let protected = |id: &SceneNodeId| precision::protected(state, *id);
+    let blocked = match &cmd {
+        EditCmd::AlignToCoordSystem { target, .. }
         | EditCmd::AlignPairByPoints { moving: target, .. } => protected(target),
         EditCmd::AlignScans { sources, .. } => sources.iter().skip(1).any(protected),
-        _ => false,
+        _ => filtered.as_ref().is_some_and(protected),
     };
     if blocked { return Err(precision::LOCKED.into()); }
     let before = edit_undo_label(&cmd).map(|label| store.capture_snapshot(state, label));
@@ -86,9 +104,6 @@ pub fn handle_edit_cmd(
         _ => edit::handle_point_edit_cmd(store, state, events, cmd),
     };
 
-    if res.is_ok() {
-        store.sync_source_support();
-    }
     if res.is_ok()
         && let Some(snap) = before
     {
@@ -105,11 +120,12 @@ pub fn handle_edit_cmd(
 
 #[derive(Clone)]
 pub(crate) struct SceneSnapshot {
+    originals: originals::Originals,
     timelines: HashMap<SceneNodeId, crate::timeline::Shared>,
     label: String,
     volumes: HashMap<SceneNodeId, Arc<std::sync::Mutex<scan_slam::TsdfVolume>>>,
     volume_poses: HashMap<SceneNodeId, Pose3>,
-    merged_sources: HashMap<SceneNodeId, Vec<sources::TsdfSource>>,
+    merged_sources: HashMap<SceneNodeId, Arc<Vec<sources::TsdfSource>>>,
     clouds: HashMap<SceneNodeId, Arc<PointCloudBuffer>>,
     meshes: HashMap<SceneNodeId, Arc<MeshBuffer>>,
     cross_sections: HashMap<SceneNodeId, Vec<[f64; 2]>>,
@@ -131,6 +147,7 @@ pub(crate) struct SceneSnapshot {
 /// Mutable scene store shared by both live and mock backends.
 #[derive(Default)]
 pub struct SceneStore {
+    originals: originals::Originals,
     pub(crate) timelines: HashMap<SceneNodeId, crate::timeline::Shared>,
     pub clouds: HashMap<SceneNodeId, Arc<PointCloudBuffer>>,
     pub meshes: HashMap<SceneNodeId, Arc<MeshBuffer>>,
@@ -144,7 +161,7 @@ pub struct SceneStore {
     pub volumes: HashMap<SceneNodeId, Arc<std::sync::Mutex<scan_slam::tsdf::TsdfVolume>>>,
     /// Original fusion coordinates to the baked cloud coordinate frame.
     pub volume_poses: HashMap<SceneNodeId, Pose3>,
-    pub(crate) merged_sources: HashMap<SceneNodeId, Vec<sources::TsdfSource>>,
+    pub(crate) merged_sources: HashMap<SceneNodeId, Arc<Vec<sources::TsdfSource>>>,
     /// Rich retained archives are result-owned; legacy scalar histories remain
     /// source-owned. Save/Open preserve both without inventing legacy details.
     pub(crate) iterations: HashMap<SceneNodeId, Vec<scan_io::project::ProjectIteration>>,
@@ -252,6 +269,8 @@ impl SceneStore {
         let before = self.capture_snapshot(state, "Delete Node");
         state.scene.retain(|n| n.id != id);
         self.clouds.remove(&id);
+        self.originals.remove(&id);
+        state.cloud_originals.retain(|entry| entry.node != id);
         self.meshes.remove(&id);
         self.cross_sections.remove(&id);
         self.volumes.remove(&id);
@@ -301,6 +320,7 @@ impl SceneStore {
         label: impl Into<String>,
     ) -> SceneSnapshot {
         SceneSnapshot {
+            originals: self.originals.clone(),
             timelines: self.timelines.clone(),
             label: label.into(),
             volumes: self.volumes.clone(),
@@ -352,6 +372,7 @@ impl SceneStore {
         events: &mut Vec<BackendEvent>,
     ) {
         self.clouds = snap.clouds;
+        self.originals = snap.originals;
         self.volumes = snap.volumes;
         self.volume_poses = snap.volume_poses;
         self.merged_sources = snap.merged_sources;
@@ -359,6 +380,7 @@ impl SceneStore {
         self.meshes = snap.meshes;
         self.cross_sections = snap.cross_sections;
         state.scene = snap.scene;
+        self.refresh_originals(state);
         state.active_node = snap.active_node;
         state.markers = snap.markers;
         self.iterations = snap.iterations;
@@ -470,6 +492,10 @@ pub fn push_log(
 }
 
 pub(crate) fn filter_cloud_by_indices(buf: &mut PointCloudBuffer, keep: &[usize]) {
+    *buf = cloud_subset(buf, keep);
+}
+
+pub(crate) fn cloud_subset(buf: &PointCloudBuffer, keep: &[usize]) -> PointCloudBuffer {
     let new_pos: Vec<[f32; 3]> = keep.iter().map(|&i| buf.positions[i]).collect();
     let new_nrm: Vec<[f32; 3]> = if buf.normals.len() == buf.positions.len() {
         keep.iter().map(|&i| buf.normals[i]).collect()
@@ -500,14 +526,12 @@ pub(crate) fn filter_cloud_by_indices(buf: &mut PointCloudBuffer, keep: &[usize]
     } else {
         Vec::new()
     };
-    buf.positions = new_pos;
-    buf.normals = new_nrm;
-    buf.colors_rgba = new_col;
-    buf.deviation_mm = new_dev;
-    buf.quality = new_qual;
-    buf.selected = new_sel;
-    buf.unchanged_prefix_len = 0;
-    buf.revision += 1;
+    PointCloudBuffer {
+        positions: new_pos, normals: new_nrm, colors_rgba: new_col,
+        deviation_mm: new_dev, quality: new_qual, selected: new_sel,
+        markers: buf.markers.clone(), point_spacing_mm: buf.point_spacing_mm,
+        unchanged_prefix_len: 0, revision: buf.revision + 1,
+    }
 }
 
 pub(crate) fn update_node_cloud_stats(
@@ -576,7 +600,7 @@ pub(crate) fn apply_pose_to_node(
     store.require_editable_result(target)?;
     if let Some(buf_arc) = store.clouds.get_mut(&target) {
         if let Some(sources) = store.merged_sources.get_mut(&target) {
-            for source in sources {
+            for source in Arc::make_mut(sources) {
                 source.pose = pose.compose(&source.pose);
                 for owner in &mut source.owners {
                     *owner = pose.transform_point(owner.map(f64::from)).map(|v| v as f32);

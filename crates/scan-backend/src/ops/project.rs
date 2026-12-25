@@ -211,6 +211,27 @@ fn is_portable_archive(path: &std::path::Path) -> Result<bool, String> {
         .map_err(|e| format!("Open failed: {e}"))?;
     Ok(&magic == scan_io::archive::ARCHIVE_MAGIC)
 }
+struct LoadedCloud {
+    sources: Arc<Vec<super::sources::TsdfSource>>,
+    history: Option<crate::timeline::Shared>,
+}
+
+fn decode_cloud(node: &ProjectNode, pool: &mut super::originals::PoolReader, revision: u64) -> std::io::Result<LoadedCloud> {
+    use super::originals::Original;
+    if let Some(sources) = pool.resolve(node)? {
+        return Ok(LoadedCloud { sources, history: None });
+    }
+    let (data, original) = Original::split(SceneNodeId(node.id), &node.reconstruction)?;
+    if original.is_some() && node.kind != ProjectNodeKind::PointCloud {
+        return Err(std::io::Error::other("Original has no point-cloud owner"));
+    }
+    let (sources, history) = decode_scan(data)?;
+    if let Some(bytes) = original {
+        pool.define(node, Original::decode(bytes, &sources, revision)?)?;
+    }
+    Ok(LoadedCloud { sources: Arc::new(sources), history })
+}
+
 fn decode_scan(data: &[u8]) -> std::io::Result<(Vec<super::sources::TsdfSource>, Option<crate::timeline::Shared>)> {
     if data.starts_with(crate::timeline::MAGIC) || data.starts_with(crate::timeline::LASER_MAGIC) {
         let (source, timeline) = crate::timeline::unpack(data)?;
@@ -263,8 +284,9 @@ fn import_portable_project(
                 return Err(format!("Missing or unsafe portable dependency: {dep}"));
             }
         }
+        let mut pool = super::originals::PoolReader::default();
         for node in &project.nodes {
-            decode_scan(&node.reconstruction)
+            decode_cloud(node, &mut pool, 1)
                 .map_err(|e| format!("Invalid archived reconstruction: {e}"))?;
         }
         Ok(path)
@@ -275,6 +297,37 @@ fn import_portable_project(
     result
 }
 
+// Count through the real writer, including variable-length replay and archive data.
+#[derive(Default)]
+struct ByteCount(u64);
+impl Write for ByteCount {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.checked_add(data.len() as u64)
+            .ok_or_else(|| std::io::Error::other("Project size overflow"))?;
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+}
+
+// RAPTPRJ1 v5: the counting writer already includes the empty arrays' lengths,
+// channel flags and point spacing. Add only the variable-size point data. This
+// keeps estimation independent of the number of copies of a large buffer.
+fn point_payload_bytes(cloud: &PointCloudBuffer) -> Result<u64, String> {
+    let len = |n: usize| u32::try_from(n).map(u64::from).map_err(|_| "Too many project points");
+    let channel = |values: &Option<Vec<f32>>| -> Result<u64, &str> {
+        match values { Some(v) => Ok(4 + 4 * len(v.len())?), None => Ok(0) }
+    };
+    Ok(12 * (len(cloud.positions.len())? + len(cloud.normals.len())?)
+        + 3 * len(cloud.colors_rgba.len())? + 29 * len(cloud.markers.len())?
+        + channel(&cloud.deviation_mm)? + channel(&cloud.quality)?)
+}
+
+fn serialized_size(project: &RaptorProject, metadata: &scan_io::project::ProjectCaptureMetadata) -> Result<u64, String> {
+    let mut counter = ByteCount::default();
+    project.save_with_metadata(&mut counter, metadata).map_err(|e| e.to_string())?;
+    Ok(counter.0)
+}
+
 pub fn handle_project_cmd(
     store: &mut SceneStore,
     state: &mut AppStateSnapshot,
@@ -282,12 +335,21 @@ pub fn handle_project_cmd(
     cmd: ProjectCmd,
 ) -> Result<(), String> {
     match cmd {
+        ProjectCmd::CloneOriginal { node, epoch } => {
+            store.clone_original(state, events, node, epoch)?;
+        }
+        ProjectCmd::ExtractSelection { node, epoch, revision } => {
+            store.extract_selection(state, events, node, epoch, revision)?;
+        }
         ProjectCmd::NewProject => {
             let epoch = state.project_epoch.checked_add(1).ok_or("Project generation exhausted")?;
             state.project_epoch = epoch;
             state.voxel_preview = None;
             store.capture_dependencies.clear();
             store.timelines.clear();
+            store.originals.clear();
+            state.cloud_originals.clear();
+            state.project_sizes = None;
             store.iterations.clear();
             store.iteration_base_path = None;
             store.clouds.clear();
@@ -317,9 +379,22 @@ pub fn handle_project_cmd(
             state.device.detected_markers = 0;
             push_log(state, events, LogLevel::Info, "Started new empty project");
         }
-        ProjectCmd::SaveProject(mut path) => {
-            if path.extension().is_none() {
-                path.set_extension("raptor-proj");
+        ProjectCmd::SaveProject(_) | ProjectCmd::SaveCompactCopy { .. } | ProjectCmd::EstimateProject { .. } => {
+            if let ProjectCmd::SaveCompactCopy { epoch, .. } | ProjectCmd::EstimateProject { epoch, .. } = &cmd
+                && *epoch != state.project_epoch
+            {
+                return Err("Project changed while saving".into());
+            }
+            let compact = matches!(cmd, ProjectCmd::SaveCompactCopy { .. });
+            if compact && state.scene.is_empty() {
+                return Err("A compact copy needs scene geometry".into());
+            }
+            let estimating = matches!(cmd, ProjectCmd::EstimateProject { .. });
+            let mut pool = super::originals::PoolWriter::new(store);
+            let mut reconstruction_bytes = ByteCount::default();
+            let (mut full_points, mut compact_points) = (0u64, 0u64);
+            if estimating {
+                state.project_sizes = None;
             }
             let mut proj = RaptorProject {
                 active_node_id: state.active_node.map(|id| id.0),
@@ -334,6 +409,23 @@ pub fn handle_project_cmd(
                     SceneNodeKind::CrossSection => ProjectNodeKind::CrossSection,
                 };
                 if let Some(cloud) = store.clouds.get(&node.id) {
+                    // While estimating, count and release one payload at a time.
+                    // The writer still counts the fixed u64 length prefix for
+                    // an empty reconstruction, so only add the payload bytes.
+                    let mut reconstruction = if compact { Vec::new() } else {
+                        pool.encode(store, node.id).map_err(|e| e.to_string())?
+                    };
+                    if estimating {
+                        reconstruction_bytes.write_all(&reconstruction).map_err(|e| e.to_string())?;
+                        reconstruction = Vec::new();
+                        let bytes = point_payload_bytes(cloud)?;
+                        compact_points = compact_points.checked_add(bytes).ok_or("Project size overflow")?;
+                        if !pool.aliases.contains(&node.id) {
+                            full_points = full_points.checked_add(bytes).ok_or("Project size overflow")?;
+                        }
+                    }
+                    let empty = PointCloudBuffer::default();
+                    let cloud = if estimating || pool.aliases.contains(&node.id) { &empty } else { cloud.as_ref() };
                     proj.nodes.push(ProjectNode {
                         id: node.id.0,
                         name: node.name.clone(),
@@ -363,11 +455,7 @@ pub fn handle_project_cmd(
                             .collect(),
                         deviation_mm: cloud.deviation_mm.clone(),
                         cross_section: Vec::new(),
-                        reconstruction: super::sources::encode_sources(&store.sources_for(node.id))
-                            .and_then(|data| match store.timelines.get(&node.id) {
-                                Some(log) if !data.is_empty() => crate::timeline::pack(&data, &log.lock().unwrap()),
-                                _ => Ok(data),
-                            }).map_err(|e| format!("Save reconstruction failed: {e}"))?,
+                        reconstruction,
                         quality: cloud.quality.clone(),
                         quads: Vec::new(),
                         iterations: store.iterations.get(&node.id).cloned().unwrap_or_default(),
@@ -431,14 +519,42 @@ pub fn handle_project_cmd(
                     validate_archived_result(node, iteration)?;
                 }
             }
+            let mut capture_metadata = if compact { Default::default() } else { metadata_for_save(store, state)? };
+            capture_metadata.cylinders = super::features::archive::encode(state, super::precision::encode(state)?)?;
+            absolutize_iteration_paths(&mut proj, store.iteration_base_path.as_deref().or(state.project_path.as_deref()));
+            if let ProjectCmd::EstimateProject { request, .. } = cmd {
+                // Compact files are standalone, even for an untouched branch.
+                let archives: Vec<_> = proj.nodes.iter_mut().map(|n| std::mem::take(&mut n.iterations)).collect();
+                let compact_metadata = scan_io::project::ProjectCaptureMetadata {
+                    cylinders: std::mem::take(&mut capture_metadata.cylinders), ..Default::default()
+                };
+                let compact_bytes = serialized_size(&proj, &compact_metadata)?
+                    .checked_add(compact_points).ok_or("Project size overflow")?;
+                capture_metadata.cylinders = compact_metadata.cylinders;
+                for (n, iterations) in proj.nodes.iter_mut().zip(archives) {
+                    n.iterations = iterations;
+                }
+                let full_bytes = serialized_size(&proj, &capture_metadata)?
+                    .checked_add(full_points).ok_or("Project size overflow")?
+                    .checked_add(reconstruction_bytes.0).ok_or("Project size overflow")?;
+                state.project_sizes = Some(scan_api::ProjectSizes { request, full_bytes, compact_bytes });
+                return Ok(());
+            }
+            if compact {
+                for node in &mut proj.nodes { node.iterations.clear(); }
+            }
+            let mut path = match cmd {
+                ProjectCmd::SaveProject(path) | ProjectCmd::SaveCompactCopy { path, .. } => path,
+                _ => unreachable!(),
+            };
+            if path.extension().is_none() {
+                path.set_extension("raptor-proj");
+            }
             if let Some(parent) = path.parent()
                 && !parent.as_os_str().is_empty()
             {
                 std::fs::create_dir_all(parent).map_err(|e| format!("Save failed: {e}"))?;
             }
-            let mut capture_metadata = metadata_for_save(store, state)?;
-            capture_metadata.cylinders = super::features::archive::encode(state, super::precision::encode(state)?)?;
-            absolutize_iteration_paths(&mut proj, store.iteration_base_path.as_deref().or(state.project_path.as_deref()));
             // Unique, exclusively-created sibling staging never follows or clobbers
             // a stale .tmp path (including a symlink) from another process.
             use std::sync::atomic::{AtomicU64, Ordering};
@@ -474,6 +590,15 @@ pub fn handle_project_cmd(
                 format!("Save failed: {e}")
             })?;
             drop(writer);
+            if compact {
+                // Atomic create-if-absent: aliases, symlinks and racing writers cannot
+                // overwrite the full project. Never fall back to a replacing rename.
+                let result = std::fs::hard_link(&tmp_path, &path);
+                let _ = std::fs::remove_file(&tmp_path);
+                result.map_err(|e| format!("Choose a new file for the compact copy: {e}"))?;
+                push_log(state, events, LogLevel::Info, format!("Saved compact copy to {}", path.display()));
+                return Ok(());
+            }
             std::fs::rename(&tmp_path, &path).map_err(|e| {
                 let _ = std::fs::remove_file(&tmp_path);
                 format!("Save failed: {e}")
@@ -515,9 +640,13 @@ pub fn handle_project_cmd(
                 .ok_or("Load failed: no remaining node ID capacity")?;
             // Validate every reconstruction payload before replacing the scene.
             let mut reconstruction = std::collections::HashMap::new();
+            let mut pool = super::originals::PoolReader::default();
+            let loaded_rev = store.clouds.values().map(|c| c.revision)
+                .chain(store.meshes.values().map(|m| m.revision))
+                .max().unwrap_or(0).checked_add(1).ok_or("Load failed: geometry revision capacity exhausted")?;
             let mut timelines = std::collections::HashMap::new();
             for node in &proj.nodes {
-                let (sources, history) = decode_scan(&node.reconstruction)
+                let LoadedCloud { sources, history } = decode_cloud(node, &mut pool, loaded_rev)
                     .map_err(|e| format!("Load reconstruction failed: {e}"))?;
                 if let Some(log) = history { timelines.insert(SceneNodeId(node.id),log); }
                 if !sources.is_empty() {
@@ -577,20 +706,13 @@ pub fn handle_project_cmd(
                     iterations.insert(SceneNodeId(node.id), loaded_iterations);
                 }
             }
-            let loaded_rev = store
-                .clouds
-                .values()
-                .map(|c| c.revision)
-                .chain(store.meshes.values().map(|m| m.revision))
-                .max()
-                .unwrap_or(0)
-                .checked_add(1).ok_or("Load failed: geometry revision capacity exhausted")?;
-            let (features, measurements) = super::features::archive::decode(&metadata.cylinders, &proj.nodes)?;
+            let (features, measurements) = super::features::archive::decode(&metadata.cylinders, &proj.nodes, &pool.aliases)?;
             (state.cylinder_measurements, state.precision_history) = super::precision::decode(measurements)?;
             (state.feature_maps, state.feature_meshes) = features;
             state.precision_preview = None;
             store.iteration_seq = store.iteration_seq.max(max_iter_id);
             state.project_epoch = epoch;
+            state.project_sizes = None;
             state.voxel_preview = None;
             store.clouds.clear();
             store.meshes.clear();
@@ -609,10 +731,15 @@ pub fn handle_project_cmd(
             state.scene.clear();
             for pn in proj.nodes {
                 let id = SceneNodeId(pn.id);
-                let bounds = compute_bounds(&pn.positions);
-                let vcount = pn.positions.len();
+                let positions = pool.aliases.get(&id).map_or(&pn.positions, |c| &c.positions);
+                let bounds = pool.alias_bounds(id).unwrap_or_else(|| compute_bounds(positions));
+                let vcount = positions.len();
                 let tcount = pn.indices.len();
                 let kind = match pn.kind {
+                    ProjectNodeKind::PointCloud if pool.aliases.contains_key(&id) => {
+                        store.clouds.insert(id, pool.aliases[&id].clone());
+                        SceneNodeKind::PointCloud
+                    }
                     ProjectNodeKind::PointCloud => {
                         let cols = pn
                             .colors
@@ -701,6 +828,8 @@ pub fn handle_project_cmd(
             }
             store.next_id = store.next_id.max(next_node);
             store.merged_sources = reconstruction;
+            // Legacy and compact files provide a baseline, never proof of a raw scan.
+            store.restore_originals(state, pool.originals);
             store.timelines = timelines;
             store.iterations = iterations;
             store.iteration_base_path = Some(path.clone());

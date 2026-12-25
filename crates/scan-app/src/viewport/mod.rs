@@ -6,6 +6,9 @@
 //! - [`single`]: Main single-canvas viewport
 //! - [`split`]: Side-by-side dual viewport for 2-scan marker / point-pair alignment
 
+mod brush;
+#[cfg(test)]
+mod brush_tests;
 mod overlays;
 mod pane;
 pub(crate) mod picking;
@@ -24,6 +27,7 @@ use crate::interaction::ViewportInteraction;
 use pane::ViewportPane;
 
 pub struct ViewportWidget {
+    selected_count_cache: Option<((u64, SceneNodeId, u64), usize)>,
     main_pane: ViewportPane,
     split_left_pane: ViewportPane,
     split_right_pane: ViewportPane,
@@ -40,11 +44,16 @@ pub struct ViewportWidget {
     drag_start: Option<Pos2>,
     drag_end: Option<Pos2>,
     lasso_points: Vec<Pos2>,
+    brush: Option<brush::Stroke>,
 }
+
+#[cfg(test)]
+mod selection_cache_tests;
 
 impl ViewportWidget {
     pub fn new(render_state: Option<&egui_wgpu::RenderState>) -> Self {
         Self {
+            selected_count_cache: None,
             main_pane: ViewportPane::new(render_state, 800, 600),
             split_left_pane: ViewportPane::new_lazy(),
             split_right_pane: ViewportPane::new_lazy(),
@@ -61,7 +70,21 @@ impl ViewportWidget {
             drag_start: None,
             drag_end: None,
             lasso_points: Vec::new(),
+            brush: None,
         }
+    }
+
+    /// Shared by the shell and viewport: count each revision only once.
+    pub(crate) fn selected_point_count(&mut self, epoch: u64, id: Option<SceneNodeId>, backend: &dyn ScannerBackend) -> usize {
+        let Some((id, buf)) = id.and_then(|id| backend.point_cloud_buffer(id).map(|buf| (id, buf))) else {
+            self.selected_count_cache = None;
+            return 0;
+        };
+        let key = (epoch, id, buf.revision);
+        if let Some((cached, count)) = self.selected_count_cache && cached == key { return count; }
+        let count = buf.selected.iter().take(buf.positions.len()).filter(|&&s| s).count();
+        self.selected_count_cache = Some((key, count));
+        count
     }
 
     pub fn fit_node(&mut self, snap: &AppStateSnapshot, id: SceneNodeId) {
@@ -97,6 +120,7 @@ impl ViewportWidget {
         interaction: &mut ViewportInteraction,
     ) -> Rect {
         if interaction.split_align.active {
+            self.clear_active_stroke();
             self.ui_split_align(ui, render_state, backend, snap, interaction)
         } else {
             self.ui_single(
@@ -116,5 +140,6 @@ impl ViewportWidget {
         self.drag_start = None;
         self.drag_end = None;
         self.lasso_points.clear();
+        self.brush = None;
     }
 }

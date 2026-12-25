@@ -42,10 +42,7 @@ impl ViewportWidget {
                 .iter()
                 .any(|n| n.id == *id && n.kind == SceneNodeKind::PointCloud)
         });
-        let selected_count = active_cloud_id
-            .and_then(|id| backend.point_cloud_buffer(id))
-            .map(|b| b.selected.iter().filter(|&&s| s).count())
-            .unwrap_or(0);
+        let selected_count = self.selected_point_count(snap.project_epoch, active_cloud_id, backend);
 
         let pick_mode = interaction.single_pick_mode;
         let hole_mode = interaction.hole_tool.active;
@@ -58,27 +55,22 @@ impl ViewportWidget {
         let user_moved_camera = self
             .main_pane
             .handle_camera_input(ui, &response, selection_active || hole_mode);
+        let brushing = selection_active && matches!(snap.selection_tool, SelectionTool::Brush { .. });
+        if !brushing || user_moved_camera {
+            self.brush = None;
+        }
         if user_moved_camera {
             self.clear_active_stroke();
+        } else if brushing {
+            self.update_brush(&response, snap, backend, active_cloud_id, shift_held, commands);
         } else if response.dragged_by(egui::PointerButton::Primary)
             && selection_active
             && let Some(pos) = response.interact_pointer_pos()
         {
-            let drag_started = response.drag_started_by(egui::PointerButton::Primary);
-            self.handle_selection_drag(
-                snap,
-                backend,
-                active_cloud_id,
-                rect,
-                aspect,
-                pos,
-                drag_started,
-                shift_held,
-                commands,
-            );
+            self.handle_selection_drag(snap, pos);
         }
 
-        if response.drag_stopped_by(egui::PointerButton::Primary) && selection_active {
+        if response.drag_stopped_by(egui::PointerButton::Primary) && selection_active && !brushing {
             self.commit_selection_stroke(
                 snap,
                 backend,
@@ -304,6 +296,9 @@ impl ViewportWidget {
         }
 
         if show_selection_tools {
+            if let Some(stroke) = &self.brush {
+                stroke.paint(&painter);
+            }
             paint_selection_stroke(
                 &painter,
                 snap.selection_tool,
@@ -311,7 +306,7 @@ impl ViewportWidget {
                 self.drag_end,
                 &self.lasso_points,
                 response.hover_pos(),
-                shift_held,
+                self.brush.as_ref().map_or(shift_held, |s| s.deselect),
             );
         }
 
@@ -341,19 +336,7 @@ impl ViewportWidget {
         rect
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn handle_selection_drag(
-        &mut self,
-        snap: &AppStateSnapshot,
-        backend: &dyn ScannerBackend,
-        active_cloud_id: Option<SceneNodeId>,
-        rect: Rect,
-        aspect: f32,
-        pos: egui::Pos2,
-        drag_started: bool,
-        deselect: bool,
-        commands: &mut Vec<UiCommand>,
-    ) {
+    fn handle_selection_drag(&mut self, snap: &AppStateSnapshot, pos: egui::Pos2) {
         match snap.selection_tool {
             SelectionTool::Box => {
                 if self.drag_start.is_none() {
@@ -370,31 +353,7 @@ impl ViewportWidget {
                     self.lasso_points.push(pos);
                 }
             }
-            SelectionTool::Brush { radius_px } => {
-                if let Some(target) = active_cloud_id
-                    && let Some(node) = snap.scene.iter().find(|n| n.id == target)
-                    && let Some(buf) = backend.point_cloud_buffer(target)
-                {
-                    let clear_first = drag_started && !deselect && !self.selection_additive;
-                    let hits = hit_test_points(
-                        &self.main_pane.camera,
-                        rect,
-                        aspect,
-                        node.transform,
-                        &buf.positions,
-                        |p| p.distance(pos) <= radius_px,
-                    );
-                    if !hits.is_empty() || clear_first {
-                        commands.push(UiCommand::Edit(EditCmd::SelectPoints {
-                            target,
-                            indices: hits,
-                            additive: !clear_first,
-                            deselect,
-                        }));
-                    }
-                }
-            }
-            SelectionTool::None => {}
+            SelectionTool::Brush { .. } | SelectionTool::None => {}
         }
     }
 

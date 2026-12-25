@@ -210,7 +210,7 @@ impl RaptorStudioApp {
             } else {
                 None
             };
-            ui.push_id((t, s.project_epoch, s.active_node, step), |ui| {
+            ui.push_id((t, s.project_epoch, s.active_node, step, s.active_cloud_revision), |ui| {
                 if !floating {
                     ui.separator();
                     ui.strong(title);
@@ -228,6 +228,19 @@ impl RaptorStudioApp {
                     .auto_shrink([false, false])
                     .max_height(height)
                     .show(ui, |ui| {
+                        // Guided tools dispatch from their body, bypassing Apply.
+                        // Never draw an active whole-node action over a point ROI.
+                        if crate::panels::edit::EditPanel::needs_subcloud(t)
+                            && let Some(reason) = self.edit_panel.scope_block_reason(s, t, selected_points, de)
+                        {
+                            self.interaction.cancel_single_pick();
+                            ui.strong(reason);
+                            let mut ctx = PanelCtx {
+                                snap: s, commands, fit_node, selected_points, interaction: &mut self.interaction,
+                            };
+                            self.edit_panel.operation_ui(ui, &mut ctx, Selection, de);
+                            return;
+                        }
                         let current = self.values(t);
                         if reusable(&current)
                             && let Some(data) =
@@ -283,7 +296,7 @@ impl RaptorStudioApp {
                     });
                 ui.separator();
                 if filter {
-                    ui.small(self.settings.tr("Auswählen ersetzt die Auswahl. Löschen entfernt die Filtertreffer aus der Punktwolke.", "Select replaces the selection. Delete removes matching points from the cloud."));
+                    ui.small(self.settings.tr("Nur im angezeigten Bereich: Treffer auswählen oder löschen.", "Select or delete matches only within the indicated scope."));
                 }
                 let specialized = t.interaction() == Interaction::Guided;
                 ui.horizontal_wrapped(|ui| {
@@ -298,6 +311,7 @@ impl RaptorStudioApp {
                     } else {
                         self.missing_for_apply(t, s)
                     };
+                    let reason = reason.or_else(|| self.edit_panel.scope_block_reason(s, t, selected_points, de).map(str::to_owned));
                     let ready = reason.is_none()
                         && (!filter || !commands.iter().any(|cmd| matches!(cmd, UiCommand::Edit(_))))
                         && s.active_job.is_none()
@@ -366,6 +380,7 @@ impl RaptorStudioApp {
             Some(Intent::Close) => self.finish_operation(s, commands, false),
             Some(Intent::SelectMatches | Intent::Apply | Intent::Ok) => {
                 if self.missing_for_apply(t, s).is_some()
+                    || self.edit_panel.scope_block_reason(s, t, selected_points, de).is_some()
                     || commands
                         .iter()
                         .any(|c| matches!(c, UiCommand::Scene(SceneCmd::SelectNode(_))))
@@ -373,8 +388,9 @@ impl RaptorStudioApp {
                     return;
                 }
                 if matches!(intent, Some(Intent::SelectMatches)) {
-                    self.edit_panel.select_matches(t, s, commands);
-                    self.finish_operation(s, commands, false);
+                    if self.edit_panel.select_matches(t, s, selected_points, commands) {
+                        self.finish_operation(s, commands, false);
+                    }
                     return;
                 }
                 let mut ctx = PanelCtx {

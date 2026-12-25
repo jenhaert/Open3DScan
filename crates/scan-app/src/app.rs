@@ -46,7 +46,7 @@ use crate::window_state::WindowState;
 mod app_variant_tests;
 pub(crate) mod ribbon;
 
-fn capture_active(s: &scan_api::AppStateSnapshot) -> bool {
+pub(crate) fn capture_active(s: &scan_api::AppStateSnapshot) -> bool {
     s.recording_raw || matches!(s.device.session_state, ScanSessionState::Scanning | ScanSessionState::Paused)
 }
 
@@ -75,6 +75,19 @@ enum ProjectDialogMode {
 struct ProjectDialog {
     mode: ProjectDialogMode,
     path: String,
+    epoch: u64,
+    request: u64,
+    compact: bool,
+    suggested_full_path: String,
+    suggested_compact_path: String,
+    path_edited: bool,
+}
+
+fn project_size_label(bytes: u64) -> String {
+    for (unit, divisor) in [("GiB", 1_u64 << 30), ("MiB", 1_u64 << 20), ("KiB", 1_u64 << 10)] {
+        if bytes >= divisor { return format!("{:.1} {unit}", bytes as f64 / divisor as f64); }
+    }
+    format!("{bytes} B")
 }
 
 pub struct RaptorStudioApp {
@@ -319,7 +332,7 @@ impl RaptorStudioApp {
                     next_stage = Some(st);
                 }
                 match action {
-                    A::Save | A::SaveAs if has_any => {
+                    A::Save | A::SaveAs if !capture_active(snap) && snap.active_job.is_none() => {
                         if action == A::SaveAs || snap.project_path.is_none() {
                             open_project_dialog = Some(ProjectDialogMode::Save);
                         } else {
@@ -373,40 +386,78 @@ impl RaptorStudioApp {
             .as_ref()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "scan_session.raptor-proj".to_string());
+        if capture_active(snap) || snap.active_job.is_some() { return; }
+        static REQUEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let request = REQUEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if mode == ProjectDialogMode::Save
+            && let Err(message) = self.backend.send(UiCommand::Project(ProjectCmd::EstimateProject {
+                request, epoch: snap.project_epoch,
+            }))
+        {
+            self.toasts.push(Toast { level: LogLevel::Error, message, created: Instant::now() });
+            return;
+        }
         self.project_dialog = Some(ProjectDialog {
-            mode,
-            path: default_path,
+            suggested_full_path: default_path.clone(),
+            suggested_compact_path: {
+                let mut path = PathBuf::from(&default_path);
+                let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+                let extension = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+                path.set_file_name(format!("{stem}-compact{extension}"));
+                path.display().to_string()
+            },
+            path_edited: false,
+            mode, path: default_path, epoch: snap.project_epoch, request, compact: false,
         });
     }
 
     fn ui_project_dialog(&mut self, ctx: &egui::Context, commands: &mut Vec<UiCommand>) {
+        if self.project_dialog.is_none() { return; }
+        let snap = self.backend.snapshot();
+        if self.project_dialog.as_ref().is_some_and(|d| d.epoch != snap.project_epoch) || capture_active(&snap) {
+            self.project_dialog = None;
+        }
+        let de = self.settings.saved.language == crate::preferences::Language::Deutsch;
+        let tr = |de_text, en_text| if de { de_text } else { en_text };
         let Some(dlg) = &mut self.project_dialog else {
             return;
         };
         let is_save = dlg.mode == ProjectDialogMode::Save;
-        let title = if is_save {
-            "Save Project"
-        } else {
-            "Open Project"
-        };
+        let title = if is_save { tr("Projekt speichern", "Save Project") } else { tr("Projekt öffnen", "Open Project") };
         let mut close = false;
         let mut submit = false;
 
-        egui::Window::new(title)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .fixed_size(Vec2::new(440.0, 0.0))
+        egui::Modal::new(egui::Id::unique(("project-dialog", dlg.epoch, dlg.request)))
             .show(ctx, |ui| {
-                ui.label(
-                    RichText::new(if is_save {
-                        "Saves all scans, meshes, alignments, transforms, and markers into a shareable .raptor-proj file."
+                ui.set_width(440.0);
+                ui.heading(title);
+                if is_save {
+                    let was_compact = dlg.compact;
+                    let previous_suggestion = if was_compact { &dlg.suggested_compact_path } else { &dlg.suggested_full_path };
+                    dlg.path_edited |= dlg.path != *previous_suggestion;
+                    ui.radio_value(&mut dlg.compact, false, tr("Vollständig", "Full project"));
+                    ui.label(tr("Inklusive Originalpunktwolken, TSDF und Messverlauf; externe Kameradateien werden nicht eingebettet.", "Includes original clouds, TSDF and measurement history; external camera files are not embedded."));
+                    ui.add_enabled_ui(!snap.scene.is_empty(), |ui| {
+                        ui.radio_value(&mut dlg.compact, true, tr("Nur aktueller Stand als neue Datei", "Current state only as a new file"));
+                    });
+                    if dlg.compact != was_compact && !dlg.path_edited {
+                        dlg.path = if dlg.compact { dlg.suggested_compact_path.clone() } else { dlg.suggested_full_path.clone() };
+                    }
+                    if snap.scene.is_empty() {
+                        ui.label(tr("Leere Szene: Nur vollständiges Speichern möglich.", "Empty scene: only full project saving is available."));
+                    }
+                    ui.label(tr("Ohne Originale, TSDF, Zeitleiste, Iterationsarchive und Aufnahmeverweise. Bestehende Dateien werden nie überschrieben; der Projektpfad bleibt unverändert.", "Without originals, TSDF, timeline, iteration archives or recording references. Existing files are never overwritten; the project path stays unchanged."));
+                    if let Some(sizes) = snap.project_sizes.filter(|s| s.request == dlg.request) {
+                        ui.label(tr("Schätzung (Stand bei Dialogöffnung)", "Estimate (state when dialog opened)"));
+                        ui.label(format!("{}: {} · {}: {}", tr("Vollständig", "Full"), project_size_label(sizes.full_bytes), tr("Aktueller Stand", "Current state"), project_size_label(sizes.compact_bytes)));
+                    } else if snap.active_job.is_some() {
+                        ui.label(tr("Größen werden einmalig ermittelt …", "Estimating sizes once …"));
                     } else {
-                        "Open a saved .raptor-proj session to continue editing or aligning."
-                    })
-                    .size(11.5)
-                    .color(TEXT_MUTED),
-                );
+                        ui.label(tr("Größenschätzung nicht verfügbar. Zum erneuten Ermitteln Dialog neu öffnen.", "Size estimate unavailable. Reopen the dialog to estimate again."));
+                    }
+                } else {
+                    ui.label(tr("Gespeichertes .raptor-proj-Projekt öffnen.", "Open a saved .raptor-proj project."));
+                }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     let resp = ui.add(
@@ -414,26 +465,24 @@ impl RaptorStudioApp {
                             .desired_width(ui.available_width() - 82.0)
                             .hint_text("scan_session.raptor-proj"),
                     );
+                    dlg.path_edited |= resp.changed();
                     if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                         submit = true;
                     }
-                    if ui.button("Browse…").clicked()
+                    if ui.button(tr("Durchsuchen …", "Browse…")).clicked()
                         && let Some(chosen) = native_project_file_dialog(is_save, &dlg.path)
                     {
                         dlg.path = chosen;
+                        dlg.path_edited = true;
                     }
                 });
                 ui.add_space(10.0);
                 ui.columns(2, |cols| {
-                    if secondary_button(&mut cols[0], "Cancel", true).clicked() {
+                    if secondary_button(&mut cols[0], tr("Abbrechen", "Cancel"), true).clicked() {
                         close = true;
                     }
-                    let ok_label = if is_save {
-                        "Save Project"
-                    } else {
-                        "Open Project"
-                    };
-                    if primary_button(&mut cols[1], ok_label, !dlg.path.trim().is_empty()).clicked()
+                    let ok_label = title;
+                    if primary_button(&mut cols[1], ok_label, !dlg.path.trim().is_empty() && snap.active_job.is_none() && !(is_save && dlg.compact && snap.scene.is_empty())).clicked()
                     {
                         submit = true;
                     }
@@ -443,11 +492,15 @@ impl RaptorStudioApp {
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
             close = true;
         }
-        if submit {
+        let current = self.backend.snapshot();
+        if current.project_epoch != dlg.epoch || capture_active(&current) { close = true; }
+        if submit && !close && current.active_job.is_none() && !(is_save && dlg.compact && current.scene.is_empty()) {
             let trimmed = dlg.path.trim();
             if !trimmed.is_empty() {
                 let path = PathBuf::from(trimmed);
-                if is_save {
+                if is_save && dlg.compact {
+                    commands.push(UiCommand::Project(ProjectCmd::SaveCompactCopy { path, epoch: dlg.epoch }));
+                } else if is_save {
                     commands.push(UiCommand::Project(ProjectCmd::SaveProject(path)));
                 } else {
                     commands.push(UiCommand::Project(ProjectCmd::OpenProject(path)));
@@ -501,17 +554,12 @@ impl eframe::App for RaptorStudioApp {
             self.set_idle_suspended(false);
         }
 
-        let has_any = !snap.scene.is_empty();
-
         let active_cloud_id = snap.active_node.filter(|id| {
             snap.scene
                 .iter()
                 .any(|n| n.id == *id && n.kind == SceneNodeKind::PointCloud)
         });
-        let selected_points = active_cloud_id
-            .and_then(|id| self.backend.point_cloud_buffer(id))
-            .map(|b| b.selected.iter().filter(|&&s| s).count())
-            .unwrap_or(0);
+        let selected_points = self.viewport.selected_point_count(snap.project_epoch, active_cloud_id, self.backend.as_ref());
 
         let mut commands = Vec::new();
         let mut fit_node = None;
@@ -556,27 +604,12 @@ impl eframe::App for RaptorStudioApp {
                     {
                         self.open_project_dialog(ProjectDialogMode::Open, &snap);
                     }
-                    let save_tip = match &snap.project_path {
-                        Some(p) => format!(
-                            "Save Project to {} (Ctrl+S · Shift+Click for Save As)",
-                            p.display()
-                        ),
-                        None => "Save Project (.raptor-proj) — saves all scans, meshes, alignments & markers (Ctrl+S)".into(),
-                    };
-                    ui.add_enabled_ui(has_any, |ui| {
+                    let save_tip = self.settings.tr("Speicherumfang und Größen wählen (Strg+Shift+S); Strg+S speichert vollständig am bekannten Pfad.", "Choose save scope and sizes (Ctrl+Shift+S); Ctrl+S saves the full project at its known path.");
+                    ui.add_enabled_ui(!capture_active(&snap) && snap.active_job.is_none(), |ui| {
                         let resp = icon_toggle_button(ui, Icon::Save, if narrow { "" } else { self.settings.tr("Speichern", "Save") }, false, ACCENT_CYAN)
                             .on_hover_text(save_tip);
                         if resp.clicked() {
-                            let shift = ui.input(|i| i.modifiers.shift);
-                            if let Some(path) = &snap.project_path
-                                && !shift
-                            {
-                                commands.push(UiCommand::Project(ProjectCmd::SaveProject(
-                                    path.clone(),
-                                )));
-                            } else {
-                                self.open_project_dialog(ProjectDialogMode::Save, &snap);
-                            }
+                            self.open_project_dialog(ProjectDialogMode::Save, &snap);
                         }
                     });
 

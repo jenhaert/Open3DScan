@@ -137,8 +137,8 @@ impl FloorRemovalTool {
             &mut self.remove_below,
             tr(
                 de,
-                "Auch alles unter der Ebene entfernen",
-                "Also remove everything below the plane",
+                "Im Bereich auch unter der Ebene entfernen",
+                "Also remove points below the plane within the scope",
             ),
         );
         let valid =
