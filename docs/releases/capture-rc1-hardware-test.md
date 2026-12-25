@@ -21,7 +21,7 @@ Optional: `python3 install-desktop.py` im entpackten Paket registriert Open3DSca
 
 - Genügend freien Speicher auf einem schnellen lokalen Datenträger bereitstellen. Unveränderte Kameradaten können sehr groß werden. Alle vorhandenen Kamera- und HID-Daten werden gespeichert, nicht nur zur Fusion angenommene Stereo-Paare.
 - Scanner verbinden und in der App dessen erkannten Namen sowie Modus prüfen. Kein Scan mit synthetischen Beispieldaten als Hardwaretest werten.
-- Im Scan-Bereich den gewünschten Modus wählen, dann den Scanner über die vorhandene Arm-/Start-Bedienung vorbereiten. Der Capture-Kandidat sichert Aufnahmedaten automatisch; die einklappbare Karte **Raw Stream Recording** erlaubt einen ausdrücklich gewählten neuen Dateinamen. Vorhandene Rohdaten nicht überschreiben.
+- Für den Archivtest vor dem Aktivieren **Einstellungen → Leistung → High-End** wählen. Nur dieses Profil zeichnet automatisch ab der Bereitschaft auf. Im Scan-Bereich den gewünschten Modus wählen, **Scanner aktivieren**, auf ein frisches IR1/IR2-Paar warten und **Scan starten**. Für eine manuelle Aufnahme ist **Scan → Diagnose → RAW-Aufzeichnung** vorgesehen. Vorhandene Rohdaten nicht überschreiben.
 - Zunächst etwa 10–20 Sekunden aufnehmen. Langsame Bewegung, anschließend kurze Pause und Wiederaufnahme testen. Belichtungszeit und Gain einmal gezielt ändern und die ungefähr verwendeten Werte notieren.
 - Die Aufnahme über **Stop** geordnet abschließen. Für einen Abbruchtest später eine eigene neue Aufnahme verwenden. Warten, bis Abschluss, abgeleitete Seitendatei und Integritätsprüfung fertig sind; ein langsamer Prüflauf ist noch kein erfolgreicher Abschluss.
 
@@ -49,6 +49,15 @@ Im Bericht insbesondere prüfen:
 Der automatische Replay-Bericht benennt seine Reichweite: tatsächliches Wiederlesen/Validieren der gespeicherten Raw-Records sowie Writer-/Reader-Roundtrip der Derived-Records. Das ist nicht automatisch ein erneuter Kamera-Decode, eine vollständige SLAM-Rekonstruktion oder eine geometrische Genauigkeitsabnahme. Entsprechende nicht ausgeführte Prüfungen müssen als solche sichtbar bleiben.
 
 Ein zusätzlicher expliziter Rekonstruktions-Replay ist mit `./scan-cli process aufnahme.raptor-raw neuer-replay.ply` möglich. Der Kandidat liest dafür auch die gespeicherte aktive ACTCAL01-Kalibrierung und den erweiterten CaptureConfig-Kontext. Dieser Weg wurde mit synthetischen originalen Stereo-Bilddaten bis zu einer nichtleeren rekonstruierten Oberfläche getestet, ist aber keine Garantie für identische Live-SLAM-Ergebnisse. Moduswechsel innerhalb derselben Datei werden bei diesem Rekonstruktionsweg ausdrücklich abgewiesen, statt nicht zugeordnete Segmente still in einem Koordinatensystem zu vermischen; Raw-/Derived-Record-Replay bleibt davon unabhängig. Für den ersten Hardware-Rekonstruktionstest daher pro Aufnahme einen Modus verwenden.
+
+## Bei Abbruch der RAW-Aufnahme (Entwicklung)
+
+Für Hardwaretests den Release-Build bevorzugen. Bei `raw recorder queue: sending on a full channel` hat der Schreiber nicht Schritt gehalten. Der Fehler kann schon in der Vorschau auftreten. Die Datei bleibt unvollständig; eine leere Derived-Datei vor dem Scanstart belegt für sich keinen Trackingfehler.
+
+Zwei getrennte Offline-Prüfungen aus dem Repository mit `SCAN_BLUE_RAW` als absolutem Pfad zur vorhandenen Aufnahme:
+
+- `cargo test --locked -p scan-io --test recorder_rate -- --ignored --nocapture` wiederholt je ein echtes IR1- und IR2-Bild bei 50 Hz, zuerst ohne Datenträger, dann mit temporärer Datei und vollständigem Rücklesen. Das prüft den Schreiber, nicht die Kameras. Ein abgebrochener Mitschnitt mit beiden Bildern reicht.
+- `SCAN_DECODE_P95_US=20000 SCAN_PAIR_P95_US=20000 cargo test --locked -p scan-backend --lib blue_selection_replay -- --ignored --nocapture` benötigt eine Siebenlinien-Aufnahme mit Markern, aktiver Kalibrierung und 150 verwertbaren Paaren. Bei langer Vorschau `SCAN_BLUE_START_US` auf den Zeitstempel des Resume-Ereignisses setzen. Die Grenzen gelten je Verarbeitungsstufe auf einem unbelasteten Rechner, nicht für die Gesamtlatenz. Zum Vergleich mit `--release` wiederholen.
 
 ## Portablen Export über die UI testen
 

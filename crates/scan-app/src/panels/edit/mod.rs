@@ -30,44 +30,58 @@ pub(crate) fn action_target(
     snap: &scan_api::AppStateSnapshot,
     kind: SceneNodeKind,
 ) -> Result<&scan_api::SceneNode, String> {
+    localized_target(snap, kind, true)
+}
+
+pub(crate) fn localized_target(
+    snap: &scan_api::AppStateSnapshot,
+    kind: SceneNodeKind,
+    de: bool,
+) -> Result<&scan_api::SceneNode, String> {
     if let Some(job) = &snap.active_job {
-        return Err(format!("Bitte warten: {}", job.label));
+        return Err(format!("{}: {}", tr(de, "Bitte warten", "Please wait"), job.label));
     }
     match snap.device.session_state {
-        scan_api::ScanSessionState::Scanning => return Err("Scan läuft – zuerst beenden.".into()),
-        scan_api::ScanSessionState::Paused => return Err("Scan pausiert – zuerst beenden.".into()),
+        scan_api::ScanSessionState::Scanning => return Err(tr(de, "Scan läuft – zuerst beenden.", "Stop scanning first.").into()),
+        scan_api::ScanSessionState::Paused => return Err(tr(de, "Scan pausiert – zuerst beenden.", "Stop the paused scan first.").into()),
         _ => {}
     }
-    let id = snap.active_node.ok_or("Kein Objekt ausgewählt.")?;
+    let id = snap.active_node.ok_or(tr(de, "Kein Objekt ausgewählt.", "Select an object."))?;
     let node = snap
         .scene
         .iter()
         .find(|n| n.id == id)
-        .ok_or("Auswahl nicht mehr vorhanden.")?;
+        .ok_or(tr(de, "Auswahl nicht mehr vorhanden.", "Selection no longer available."))?;
     if node.kind != kind {
         return Err(if kind == SceneNodeKind::Mesh {
-            "Netz auswählen."
+            tr(de, "Netz auswählen.", "Select a mesh.")
         } else {
-            "Punktwolke auswählen."
+            tr(de, "Punktwolke auswählen.", "Select a point cloud.")
         }
         .into());
     }
     if snap.archived_variants.iter().any(|v| v.result_node == id) {
-        return Err("Netz archiviert – bearbeitbares Netz auswählen.".into());
+        return Err(tr(de, "Netz archiviert – bearbeitbares Netz auswählen.", "Archived mesh – select an editable mesh.").into());
     }
     if node.locked {
-        return Err("Objekt gesperrt – zuerst entsperren.".into());
+        return Err(tr(de, "Objekt gesperrt – zuerst entsperren.", "Unlock the object first.").into());
     }
     if !node.visible {
-        return Err("Objekt ausgeblendet – zuerst einblenden.".into());
+        return Err(tr(de, "Objekt ausgeblendet – zuerst einblenden.", "Show the hidden object first.").into());
     }
     if kind == SceneNodeKind::PointCloud && node.vertex_count < 3 {
-        return Err("Mindestens drei Punkte erforderlich.".into());
+        return Err(tr(de, "Mindestens drei Punkte erforderlich.", "At least three points required.").into());
     }
     if kind == SceneNodeKind::Mesh && (node.triangle_count == 0 || node.vertex_count < 3) {
-        return Err("Netz enthält keine Dreiecke.".into());
+        return Err(tr(de, "Netz enthält keine Dreiecke.", "Mesh has no triangles.").into());
     }
     Ok(node)
+}
+
+pub(crate) fn balance_timeline(s: &scan_api::AppStateSnapshot) -> Option<&scan_api::ScanTimeline> {
+    s.timelines.iter().find(|t| {
+        Some(t.node) == s.active_node && (1..=t.frames).contains(&t.cursor)
+    })
 }
 
 fn tr(de: bool, german: &'static str, english: &'static str) -> &'static str {
@@ -83,6 +97,7 @@ impl EditPanel {
     pub(crate) fn parameters(&self, tool: Tool) -> Value {
         match tool {
             Tool::Outliers => json!({"std_ratio": self.cleanup.std_ratio}),
+            Tool::Balance => json!({"cap": self.cleanup.density_cap}),
             Tool::Islands => json!({"min_ratio": self.cleanup.min_ratio}),
             Tool::Quality => json!({"min_quality": self.cleanup.min_quality}),
             Tool::Floor => self.floor_removal.parameters(),
@@ -95,6 +110,16 @@ impl EditPanel {
             return false;
         };
         let (key, range, field) = match tool {
+            Tool::Balance => {
+                let Some(cap) = v["cap"].as_u64().and_then(|n| u8::try_from(n).ok()) else {
+                    return false;
+                };
+                if obj.len() != 1 || !cleanup::DENSITY.contains(&cap) {
+                    return false;
+                }
+                self.cleanup.density_cap = cap;
+                return true;
+            }
             Tool::Outliers => ("std_ratio", cleanup::STD, &mut self.cleanup.std_ratio),
             Tool::Islands => ("min_ratio", cleanup::ISLAND, &mut self.cleanup.min_ratio),
             Tool::Quality => (
@@ -146,7 +171,7 @@ impl EditPanel {
         ui.add(egui::Label::new(egui::RichText::new(&node.name).strong()).truncate());
         ui.add_space(6.);
         match tool {
-            Tool::Outliers | Tool::Islands | Tool::Quality => {
+            Tool::Balance | Tool::Outliers | Tool::Islands | Tool::Quality => {
                 self.cleanup.ui(ui, ctx, target, tool, de)
             }
             Tool::Floor => self.floor_removal.ui(ui, ctx, de),
@@ -165,6 +190,16 @@ impl EditPanel {
         let target = node.id;
         self.sync_picks(ctx, target);
         let command = match tool {
+            Tool::Balance => {
+                let Some(t) = balance_timeline(ctx.snap) else { return false };
+                ctx.commands.push(UiCommand::Capture(scan_api::CaptureCmd::BalanceScan {
+                    node: target,
+                    epoch: ctx.snap.project_epoch,
+                    cursor: t.cursor,
+                    cap: self.cleanup.density_cap,
+                }));
+                return true;
+            }
             Tool::Outliers => EditCmd::RemoveOutliers {
                 target,
                 std_ratio: self.cleanup.std_ratio as f32,

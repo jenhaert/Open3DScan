@@ -1,5 +1,5 @@
-//! Scan inspector: fixed session transport and one scrollable ribbon section.
-use crate::app::ribbon::catalog::Tool;
+//! Fixed transport above one continuous parameter list or separate diagnostics.
+use crate::app::ribbon::catalog::{SCAN_PARAMETERS, Tool};
 
 use std::path::PathBuf;
 
@@ -26,6 +26,7 @@ enum PrimaryScanMode {
 mod timeline;
 
 pub(crate) struct ScanPanel {
+    pub(crate) jump_to: Option<Tool>,
     timeline_preview: timeline::Preview,
     primary_mode: PrimaryScanMode,
     use_markers: bool,
@@ -309,6 +310,7 @@ fn preset_name(p: &ScanPreset, de: bool) -> &str {
 impl Default for ScanPanel {
     fn default() -> Self {
         Self {
+            jump_to: None,
             primary_mode: PrimaryScanMode::BlueLight,
             use_markers: true,
             color_mapping: false,
@@ -401,7 +403,14 @@ impl ScanPanel {
             color_mapping,
         )));
     }
-    pub fn ui(&mut self, ui: &mut egui::Ui, ctx: &mut PanelCtx<'_>, tool: Tool, de: bool) {
+    pub fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &mut PanelCtx<'_>,
+        tool: Tool,
+        de: bool,
+        profile: &mut scan_backend::CaptureProfile,
+    ) {
         let dev = &ctx.snap.device;
 
         let current = (
@@ -411,6 +420,10 @@ impl ScanPanel {
             dev.color_mapping,
         );
         if self.last_profile_mode.as_ref() != Some(&current) {
+            // An unconfirmed resolution belongs to one device, not the next USB session.
+            if self.last_profile_mode.as_ref().is_some_and(|last| last.0 != current.0) {
+                self.live_resolution_draft = None;
+            }
             self.primary_mode = if matches!(
                 dev.scan_mode,
                 ScanMode::NirStructuredLight | ScanMode::NirBinned
@@ -435,20 +448,44 @@ impl ScanPanel {
         if tool != Tool::ScanDiagnostics || locked(dev) {
             self.timeline_draft = None;
         }
-        self.transport(ui, ctx, de);
+        ui.push_id(("scan_transport", &dev.active_scanner_id), |ui| self.transport(ui, ctx, de));
         ui.add_space(6.);
+        let diagnostics = tool == Tool::ScanDiagnostics;
+        let jump = self.jump_to.take();
         egui::ScrollArea::vertical()
-            .id_salt(("scan_section", tool))
+            .id_salt(("scan_list", diagnostics))
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.push_id(tool, |ui| match tool {
-                    Tool::CaptureSetup => self.capture_setup(ui, ctx, de),
-                    Tool::Exposure => self.exposure(ui, ctx, de),
-                    Tool::Fusion => self.fusion(ui, ctx, de),
-                    Tool::ScanProfiles => self.profiles(ui, ctx, de),
-                    Tool::ScanDiagnostics => self.diagnostics(ui, ctx, de),
-                    _ => self.device(ui, ctx, de),
-                });
+                if diagnostics {
+                    ui.push_id(tool, |ui| self.diagnostics(ui, ctx, de));
+                    return;
+                }
+                for &section in SCAN_PARAMETERS {
+                    if jump == Some(section) {
+                        ui.scroll_to_cursor(Some(egui::Align::Min));
+                    }
+                    ui.push_id(section, |ui| match section {
+                        Tool::CaptureMode => {
+                            card(ui, |ui| {
+                                section_title(ui, tr(de, "Aufnahmeprofil", "Capture profile"));
+                                let active = locked(&ctx.snap.device) || ctx.snap.recording_raw;
+                                ui.add_enabled_ui(!active, |ui| {
+                                    crate::settings::capture_options(ui, profile, de);
+                                });
+                                if active {
+                                    ui.small(tr(de, "Profilwechsel nach Stopp", "Stop to change profile"));
+                                }
+                            });
+                        }
+                        Tool::Device => self.device(ui, ctx, de),
+                        Tool::CaptureSetup => self.capture_setup(ui, ctx, de),
+                        Tool::Exposure => self.exposure(ui, ctx, de),
+                        Tool::Fusion => self.fusion(ui, ctx, de),
+                        Tool::MarkerMap => self.marker_map(ui, ctx, de),
+                        Tool::ScanProfiles => self.profiles(ui, ctx, de),
+                        _ => unreachable!("not a scan parameter"),
+                    });
+                }
             });
     }
 
@@ -545,6 +582,14 @@ impl ScanPanel {
             }
 
             if scanning || armed {
+                if ctx.snap.laser_plus {
+                    if dev.scan_mode == ScanMode::BlueLaser7Line && dev.tracking_mode == TrackingMode::Marker
+                        && matches!(dev.live_resolution, scan_api::ResolutionMode::Fixed { .. }) {
+                        ui.small(tr(de, "Laser+ · Nach dem Scan Projekt speichern", "Laser+ · Save the project after scanning"));
+                    } else {
+                        ui.colored_label(STATUS_YELLOW, tr(de, "Laser+ inaktiv · 7 Linien, Marker und festes Raster nötig", "Laser+ inactive · Requires 7 lines, markers and a fixed grid"));
+                    }
+                }
                 if ctx.snap.recording_raw {
                     ui.small(tr(de, "RAW · Aufnahme läuft", "RAW · Recording"));
                 } else {
@@ -559,10 +604,13 @@ impl ScanPanel {
                     STATUS_YELLOW,
                     tr(
                         de,
-                        "Live Fusion: Einstellung noch nicht übernommen",
-                        "Live fusion: unapplied settings",
+                        "Unter Fusion die Auflösung übernehmen oder den Entwurf verwerfen.",
+                        "Apply the resolution in Fusion or discard the draft.",
                     ),
                 );
+            }
+            if pending && ui.small_button(tr(de, "Entwurf verwerfen", "Discard draft")).clicked() {
+                self.live_resolution_draft = None;
             }
             if dev.session_state == ScanSessionState::Scanning
                 && let scan_api::ResolutionMode::Adaptive { max_mm, .. } = dev.live_resolution
@@ -1623,6 +1671,24 @@ impl ScanPanel {
                         egui::Slider::new(&mut frame, 1..=t.frames).text(tr(de, "Schritt", "Step")),
                     );
                     let step = &t.steps[frame - 1];
+                    if let Some(detail) = step.laser {
+                        let count: u64 = detail.counts.iter().map(|&n| u64::from(n)).sum();
+                        egui::CollapsingHeader::new(format!("Laser+ · {count} {}", tr(de, "Punkte", "points")))
+                            .id_salt(("laser_step", epoch, node.0)).show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    for (i, n) in detail.counts.iter().enumerate() {
+                                        ui.monospace(format!("L{}: {n}", i + 1));
+                                    }
+                                });
+                                let [x, y, z] = detail.camera_mm;
+                                ui.small(format!("{}: {x:.2} / {y:.2} / {z:.2} mm", tr(de, "Kamera", "Camera")));
+                                if let Some(rms) = detail.marker_rms_mm {
+                                    ui.small(format!("{}: {rms:.3} mm", tr(de, "Marker-RMS", "Marker RMS")));
+                                } else {
+                                    ui.small(tr(de, "Marker-RMS nicht verfügbar", "Marker RMS unavailable"));
+                                }
+                            });
+                    }
                     if step.parent > 0 {
                         let dt = step
                             .timestamp_us
@@ -1745,52 +1811,45 @@ impl ScanPanel {
                 });
             },
         );
+    }
 
-        ui.add_space(8.0);
-
-        // Card 5: Collapsible Global Marker Map
-        collapsible_card(
-            ui,
-            "scan_global_markers",
-            tr(de, "Globale Markerkarte", "Global Marker Map"),
-            false,
-            |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.markers_path)
-                        .desired_width(ui.available_width()),
-                );
-                ui.add_space(4.0);
-                ui.columns(3, |cols| {
-                    if secondary_button(&mut cols[0], tr(de, "Speichern", "Save Map"), true)
-                        .clicked()
-                    {
-                        ctx.commands
-                            .push(UiCommand::Capture(CaptureCmd::SaveGlobalMarkers(
-                                PathBuf::from(&self.markers_path),
-                            )));
-                    }
-                    if secondary_button(&mut cols[1], tr(de, "Laden", "Load Map"), !locked(dev))
-                        .clicked()
-                    {
-                        ctx.commands
-                            .push(UiCommand::Capture(CaptureCmd::LoadGlobalMarkers(
-                                PathBuf::from(&self.markers_path),
-                            )));
-                    }
-                    if danger_button(&mut cols[2], tr(de, "Löschen", "Reset"), !locked(dev))
-                        .on_hover_text(tr(
-                            de,
-                            "Alle geladenen und gescannten Referenzmarker löschen",
-                            "Clear all loaded / scanned reference markers from memory",
-                        ))
-                        .clicked()
-                    {
-                        ctx.commands
-                            .push(UiCommand::Capture(CaptureCmd::ClearGlobalMarkers));
-                    }
-                });
-            },
-        );
+    fn marker_map(&mut self, ui: &mut egui::Ui, ctx: &mut PanelCtx<'_>, de: bool) {
+        let dev = &ctx.snap.device;
+        card(ui, |ui| {
+            section_title(ui, tr(de, "Globale Markerkarte", "Global Marker Map"));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.markers_path)
+                    .desired_width(ui.available_width()),
+            );
+            ui.add_space(4.0);
+            ui.columns(3, |cols| {
+                if secondary_button(&mut cols[0], tr(de, "Speichern", "Save Map"), true).clicked() {
+                    ctx.commands
+                        .push(UiCommand::Capture(CaptureCmd::SaveGlobalMarkers(
+                            PathBuf::from(&self.markers_path),
+                        )));
+                }
+                if secondary_button(&mut cols[1], tr(de, "Laden", "Load Map"), !locked(dev))
+                    .clicked()
+                {
+                    ctx.commands
+                        .push(UiCommand::Capture(CaptureCmd::LoadGlobalMarkers(
+                            PathBuf::from(&self.markers_path),
+                        )));
+                }
+                if danger_button(&mut cols[2], tr(de, "Löschen", "Reset"), !locked(dev))
+                    .on_hover_text(tr(
+                        de,
+                        "Alle geladenen und gescannten Referenzmarker löschen",
+                        "Clear all loaded / scanned reference markers from memory",
+                    ))
+                    .clicked()
+                {
+                    ctx.commands
+                        .push(UiCommand::Capture(CaptureCmd::ClearGlobalMarkers));
+                }
+            });
+        });
     }
 }
 
@@ -1814,9 +1873,11 @@ mod profile_sync_tests {
     }
 
     #[test]
-    fn transport_precedes_section() {
+    fn transport_precedes_all_parameters_or_separate_diagnostics() {
         let mut panel = ScanPanel::default();
         for (tool, title) in [
+            (Tool::CaptureMode, "CAPTURE PROFILE"),
+            (Tool::MarkerMap, "GLOBAL MARKER MAP"),
             (Tool::Device, "SCANNER"),
             (Tool::CaptureSetup, "SCAN MODE"),
             (Tool::Exposure, "SENSOR & OPTICS"),
@@ -1841,6 +1902,7 @@ mod profile_sync_tests {
                     },
                     tool,
                     false,
+                    &mut Default::default(),
                 );
             });
             output.textures_delta.clear();
@@ -1856,8 +1918,61 @@ mod profile_sync_tests {
             assert_eq!(labels.first(), Some(&"Pause"));
             assert_eq!(labels.get(1), Some(&"Stop"));
             assert!(labels.contains(&title), "{tool:?}: {labels:?}");
-            assert_eq!(labels.contains(&"SCAN MODE"), tool == Tool::CaptureSetup);
+            // The noise filter also has a Classic option. Check the profile row as a unit.
+            assert_eq!(
+                labels.windows(3).any(|w| w == ["Classic", "Laser+", "High-End"]),
+                tool != Tool::ScanDiagnostics
+            );
+            for heading in [
+                "SCANNER",
+                "SCAN MODE",
+                "SENSOR & OPTICS",
+                "LIVE FUSION",
+                "SCAN PRESETS",
+                "GLOBAL MARKER MAP",
+                "CAPTURE PROFILE",
+            ] {
+                assert_eq!(
+                    labels.iter().filter(|&&s| s == heading).count(),
+                    usize::from(tool != Tool::ScanDiagnostics),
+                    "{tool:?}: {heading}"
+                );
+            }
+            assert_eq!(
+                labels.contains(&"DIAGNOSTICS"),
+                tool == Tool::ScanDiagnostics
+            );
         }
+    }
+
+    #[test]
+    fn reconnect_does_not_block_arm_with_a_stale_fusion_draft() {
+        let mut panel = ScanPanel::default();
+        let mut snap = scan_api::AppStateSnapshot::default();
+        let ctx = egui::Context::default();
+        let render = |panel: &mut ScanPanel, snap: &scan_api::AppStateSnapshot| {
+            let mut commands = vec![];
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                panel.ui(ui, &mut PanelCtx {
+                    snap, commands: &mut commands, fit_node: &mut None,
+                    selected_points: 0, interaction: &mut Default::default(),
+                }, Tool::Device, true, &mut Default::default());
+            });
+            output.textures_delta.clear();
+            assert!(commands.is_empty());
+        };
+        snap.device.connected = true;
+        snap.device.session_state = ScanSessionState::Ready;
+        snap.device.active_scanner_id = Some(scan_api::ScannerId("first".into()));
+        render(&mut panel, &snap);
+        panel.live_resolution_draft = Some((scan_api::ResolutionMode::Adaptive {
+            min_mm: 0.1, max_mm: 0.2,
+        }, true));
+        render(&mut panel, &snap);
+        assert!(panel.live_resolution_draft.is_some());
+        snap.device.active_scanner_id = Some(scan_api::ScannerId("second".into()));
+        render(&mut panel, &snap);
+        assert!(panel.live_resolution_draft.is_none(), "old device blocks new scanner");
     }
 
     #[test]
@@ -1905,6 +2020,7 @@ mod profile_sync_tests {
                             },
                             Tool::Fusion,
                             true,
+                            &mut Default::default(),
                         );
                     },
                 );

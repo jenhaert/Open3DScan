@@ -29,13 +29,14 @@ impl RaptorStudioApp {
 
     pub(crate) fn missing_for_apply(&self, t: Tool, s: &AppStateSnapshot) -> Option<String> {
         let tr = |de, en| self.settings.tr(de, en).to_owned();
-        let target = |kind| crate::panels::edit::action_target(s, kind);
+        let de = self.settings.saved.language == crate::preferences::Language::Deutsch;
+        let target = |kind| crate::panels::edit::localized_target(s, kind, de);
         let selected = s.scene.iter().any(|n| Some(n.id) == s.active_node);
         let mesh = || crate::hole_tool::HoleTool::target(s);
         match t {
             Grid | ResetView | Coordinates | Multi | Register | Merge | ImportCad | Reports
             | Variants | Deviation | Features | Precision => None,
-            Device | CaptureSetup | Exposure | Fusion | ScanProfiles | ScanDiagnostics
+            CaptureMode | Device | CaptureSetup | Exposure | Fusion | MarkerMap | ScanProfiles | ScanDiagnostics
             | ExportProject | Portable | Preferences | Diagnostics => None,
             ExportObject => (!selected).then(|| tr("Objekt wählen", "Select an object")),
             CalibrationWizard => (!crate::calibration_library::can_open(s)).then(|| {
@@ -68,6 +69,11 @@ impl RaptorStudioApp {
             Generate if self.mesh_panel.precision_open() => {
                 Some(tr("Präzisionsdialog schließen", "Close precision dialog"))
             }
+            Balance => target(SceneNodeKind::PointCloud).err().or_else(|| {
+                crate::panels::edit::balance_timeline(s).is_none().then(|| {
+                    tr("Punktwolke mit Messzeitleiste wählen", "Select a cloud with a scan timeline")
+                })
+            }),
             BoxPick | Lasso | Brush | Clear | Invert | Generate | Outliers | Reconstruct
             | Selection | DeletePoints | DeleteMarkers | Islands | Quality | Floor => {
                 target(SceneNodeKind::PointCloud).err()
@@ -103,7 +109,7 @@ impl RaptorStudioApp {
             return;
         }
         if t.interaction() == Interaction::Live {
-            self.ribbon.scan_tool = Some(t);
+            self.select_scan_section(t);
             return;
         }
         if t.interaction() == Interaction::Wizard {

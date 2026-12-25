@@ -150,7 +150,7 @@ impl ScannerBackend for SnapshotBackend {
                 return Err("Synthetic release error".into());
             }
         }
-        if matches!(command, UiCommand::Mesh(MeshCmd::SmoothMesh { .. }) | UiCommand::Edit(EditCmd::RemoveOutliers { .. })) {
+        if matches!(command, UiCommand::Mesh(MeshCmd::SmoothMesh { .. }) | UiCommand::Edit(EditCmd::RemoveOutliers { .. }) | UiCommand::Capture(CaptureCmd::BalanceScan { .. })) {
             self.1.lock().unwrap().edits.push(command);
             return Ok(());
         }
@@ -466,6 +466,33 @@ fn recording_and_pause_lock_navigation_to_scan() {
         assert!(app.inspected_tool().is_none());
         assert!(cmds.is_empty());
     }
+}
+
+#[test]
+fn laser_plus_timeline_follows_diagnostics_and_language() {
+    let mut snap = fixture();
+    let node = snap.scene[0].id;
+    snap.active_node = Some(node);
+    snap.scene[0].kind = SceneNodeKind::PointCloud;
+    snap.timelines.push(ScanTimeline {
+        node, cursor: 1, frames: 1, voxel_mm: 0.5, noise: NoiseFilter::Classic,
+        steps: Arc::new(vec![ScanStep {
+            parent: 0, timestamp_us: 0, sample: vec![],
+            laser: Some(LaserSummary { counts: [1; 7], camera_mm: [0.; 3], marker_rms_mm: None }),
+        }]),
+    });
+    let ctx = egui::Context::default();
+    let mut app = RaptorStudioApp::new(
+        &eframe::CreationContext::_new_kittest(ctx.clone()),
+        Box::new(SnapshotBackend(Arc::new(Mutex::new(snap.clone())), Arc::default())),
+        WindowState::default(), None,
+    );
+    app.execute_tool(ribbon::catalog::Tool::ScanDiagnostics, &snap, &mut vec![], &mut None);
+    assert!(app_frame(&mut app, &ctx).contains("Laser+ · 7 Punkte"));
+    app.settings.saved.language = crate::preferences::Language::English;
+    assert!(app_frame(&mut app, &ctx).contains("Laser+ · 7 points"));
+    app.set_stage(WorkflowStage::Edit, &snap, &mut vec![]);
+    assert!(!app_frame(&mut app, &ctx).contains("Laser+ · 7 points"));
 }
 
 #[test]

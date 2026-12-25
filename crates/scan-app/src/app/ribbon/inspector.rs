@@ -176,7 +176,13 @@ impl RaptorStudioApp {
         let mut intent = None;
         let floating = self.settings.saved.floating_tools;
         let mut contents = |ui: &mut Ui| {
-            ui.push_id((t, s.project_epoch, s.active_node), |ui| {
+            // A release over Apply must still refer to the step shown on pointer-down.
+            let step = if t == Balance {
+                crate::panels::edit::balance_timeline(s).map(|timeline| timeline.cursor)
+            } else {
+                None
+            };
+            ui.push_id((t, s.project_epoch, s.active_node, step), |ui| {
                 if !floating {
                     ui.separator();
                     ui.strong(title);

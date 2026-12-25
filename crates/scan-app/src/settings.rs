@@ -65,7 +65,7 @@ impl Settings {
         let render=state.map(|s|s.adapter.get_info());
         let hardware=crate::performance_profile::Hardware::detect(render.as_ref());
         hardware.apply(p.performance);
-        scan_backend::set_classic_capture(p.classic_capture);
+        scan_backend::set_capture_profile(p.capture);
         let mut this = Self {
             saved: p.clone(),
             launch_calibration: false,
@@ -106,6 +106,15 @@ impl Settings {
         }
         this
     }
+    pub(crate) fn save_capture(&mut self, profile: scan_backend::CaptureProfile) -> Result<(), String> {
+        let mut next = self.saved.clone();
+        next.capture = profile;
+        next.save()?;
+        self.saved = next;
+        scan_backend::set_capture_profile(profile);
+        Ok(())
+    }
+
     pub fn begin_scanners(&mut self) {
         self.begin_page(Page::Scanner);
     }
@@ -259,17 +268,7 @@ impl Settings {
                     Page::Hardware=>self.setup.show(ui,snap,commands,de),
                     Page::Performance=>{
                         ui.strong(t("Aufnahme ab nächster Sitzung", "Capture from next session"));
-                        ui.horizontal_wrapped(|ui| {
-                            ui.selectable_value(&mut self.draft.classic_capture, true, t("Klassisch", "Classic"));
-                            ui.selectable_value(&mut self.draft.classic_capture, false, "High-End");
-                        });
-                        if self.draft.classic_capture {
-                            ui.small(t("Live-Punktwolke ohne automatisches Archiv. Ohne manuelle RAW-Aufnahme ist keine Neuberechnung aus Einzelbildern möglich.",
-                                "Live point cloud without automatic archiving. Record RAW manually to enable reprocessing from individual frames."));
-                        } else {
-                            ui.small(t("Archiviert RAW und berechnete Frames schon in Bereitschaft. Benötigt schnellen Speicher und viel Platz.",
-                                "Archives RAW and derived frames from standby. Requires fast storage and ample disk space."));
-                        }
+                        capture_options(ui, &mut self.draft.capture, de);
                         ui.separator();
                         ui.strong(t("Vorschauleistung", "Preview performance"));
                         self.hardware.show(ui,&mut self.draft.performance,de);
@@ -328,7 +327,7 @@ impl Settings {
                     }
                     Page::Performance => {
                         self.draft.performance = defaults.performance;
-                        self.draft.classic_capture = defaults.classic_capture;
+                        self.draft.capture = defaults.capture;
                     }
                     Page::Gpu => {
                         self.draft.render = defaults.render;
@@ -371,7 +370,7 @@ impl Settings {
                             self.saved = self.draft.clone();
                             apply(ctx, &self.saved);
                             self.hardware.apply(self.saved.performance);
-                            scan_backend::set_classic_capture(self.saved.classic_capture);
+                            scan_backend::set_capture_profile(self.saved.capture);
                             self.error = None;
                             close = ok;
                         }
@@ -383,6 +382,26 @@ impl Settings {
         close
     }
 }
+pub(crate) fn capture_options(ui: &mut Ui, profile: &mut scan_backend::CaptureProfile, de: bool) {
+    use scan_backend::CaptureProfile;
+    let t = |a: &'static str, b: &'static str| if de { a } else { b };
+    ui.horizontal_wrapped(|ui| {
+        ui.selectable_value(profile, CaptureProfile::Classic, t("Klassisch", "Classic"));
+        ui.selectable_value(profile, CaptureProfile::LaserPlus, "Laser+");
+        ui.selectable_value(profile, CaptureProfile::HighEnd, "High-End");
+    });
+    if *profile == CaptureProfile::LaserPlus {
+        ui.small(t("Bei 7 Linien, Markern und festem Raster speichert das Projekt Linien-ID, Pose und verfügbaren Marker-RMS. Sonst wie Klassisch. Kein automatisches RAW-Archiv.",
+            "With 7 lines, markers and a fixed grid, the project stores line IDs, pose and available marker RMS. Otherwise Classic. No automatic RAW archive."));
+    } else if *profile == CaptureProfile::Classic {
+        ui.small(t("Live-Punktwolke ohne automatisches Archiv. Ohne manuelle RAW-Aufnahme ist keine Neuberechnung aus Einzelbildern möglich.",
+            "Live point cloud without automatic archiving. Record RAW manually to enable reprocessing from individual frames."));
+    } else {
+        ui.small(t("Archiviert RAW und berechnete Frames schon in Bereitschaft. Benötigt schnellen Speicher und viel Platz.",
+            "Archives RAW and derived frames from standby. Requires fast storage and ample disk space."));
+    }
+}
+
 fn adapter(
     ui: &mut Ui,
     id: &str,

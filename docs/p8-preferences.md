@@ -21,6 +21,28 @@
 
 Konfiguration: `${XDG_CONFIG_HOME:-$HOME/.config}/creality-raptor-reverse/preferences.conf`. Zum Rücksetzen bei Startproblemen die Datei bei geschlossener App umbenennen. P7-Korrekturen siehe p7-log.md.
 
+## Scan → Scannen → Aufnahmeprofil
+
+Klassisch, Laser+ und High-End stehen direkt über der Scannerwahl. Ein Klick speichert die Auswahl sofort, startet aber keinen Scan. Während der Aufnahme, einer Pause oder einer laufenden RAW-Aufzeichnung ist der Wechsel gesperrt. Unter **Einstellungen → Leistung** ist dieselbe Auswahl weiterhin über **Übernehmen** verfügbar. Scanvorlagen und Aufnahmeprofil sind getrennt.
+
+Die Auswahl gilt ab dem nächsten Scharfschalten, unabhängig vom Vorschau-Regler. Sie ändert weder Tracking noch Fusionsgewichte.
+
+- **Klassisch:** kein automatisches RAW- oder Derived-Archiv. Bei sieben blauen Linien, Markertracking und festem Raster bleibt die Messzeitleiste im Projekt verfügbar.
+- **Laser+:** wie Klassisch, zusätzlich Linien-ID je integriertem Punkt, optische Pose im Fusionsraum und, wenn aktuell gemessen, Marker-RMS. Nach dem Scan **Projekt speichern**. Unter **Scan → Diagnose → Zeitleiste → Laser+** stehen pro Schritt die Punktzahlen für L1–L7, Kameraposition und Marker-RMS. Der RMS bewertet die Markeranpassung, nicht die Genauigkeit eines Laserpunkts. Ohne passende Zeitleiste gibt es keine Zusatzdaten.
+- **High-End (Standard):** automatisches RAW- und Derived-Archiv ab Bereitschaft. Enthält auch Daten außerhalb der fusionierten Schritte, jedoch keine expliziten Linien-IDs im Derived-Format. Für spätere Neutriangulation RAW behalten.
+
+Alte Schritte erhalten keine nachträglich geschätzten IDs. Sobald mindestens ein Schritt Laser+-Zusatzdaten hat, nutzt das Projekt `SCNTIME2`; ältere Builds können diesen Scan nicht öffnen. Zum Vergleich unter neuem Namen speichern. Reine `SCNTIME1`-Verläufe bleiben lesbar und behalten ihr Format.
+
+## Studio → Bearbeiten → Bereinigen → Messdichte ausgleichen (experimentell)
+
+Nach Scan-Stopp eine sichtbare, entsperrte Einzelpunktwolke mit Zeitleiste wählen. **Messdichte ausgleichen** funktioniert auch nach Zuschnitt, Cleanup, Markerlöschung und starrer Ausrichtung. Die Kopie übernimmt den verbliebenen Bereich, nicht die Filterparameter: Die Software ordnet die neu berechneten Punkte dem jeweils nächsten Punkt der vollständigen Ausgangsoberfläche innerhalb einer Rasterweite zu und übernimmt dessen Löschstatus. An Schnittgrenzen ist diese Zuordnung eine Näherung. Eine reine Auswahl oder Vorschau gilt nicht als Löschung. Die bearbeitete Quelle bleibt erhalten. Das Ersetzen der Quelle durch einen anderen Messstand und das Fortsetzen des Scans bleiben nach Geometrieänderungen blockiert.
+
+Der Regler **Max. Messschritte je Stelle** zählt Messschritte pro lokalem Besuch, nicht einzelne Punkte innerhalb eines Bildes. Startwert 3, bis 12 für weniger Eingriff. Es gilt der geladene Messstand, nicht die orange Schieberegler-Vorschau. Erst **Anwenden** oder **OK** startet die Berechnung.
+
+Die Neufusion folgt nur der aktiven Vorgängerkette. Wiederholungen in derselben Rasterzelle bei ähnlichem Blickstrahl und Abstand zum ersten Treffer bis 0,7 Rasterweiten werden begrenzt. Eine Lücke über 100 ms, ein Zeitsprung oder ein neuer Zweig startet die Zählung neu. Bei Laser+ werden Linien getrennt behandelt. Ohne Linien-ID ist die Zuordnung eine räumlich-zeitliche Näherung. Auch langsame Bewegung kann als Wiederholung zählen.
+
+Die neue Punktwolke hat ein eigenes Fusionsvolumen mit neu berechneten Qualitätswerten. Das Original wird ausgeblendet und behält die Messzeitleiste. Zum Vergleichen die Sichtbarkeit im linken Baum wechseln oder Undo verwenden. Bei Lücken das Original wieder einblenden und mit höherem Limit erneut rechnen. Der Schritt verändert nicht das Voxelraster, erzwingt keinen festen Punktabstand und korrigiert keine Kalibrierfehler. Bereits erzeugte Netze bleiben unverändert; die Dichtekopie separat vernetzen.
+
 ## Netz-Werkzeugleiste
 
 Im Tab **Netz** startet **Vernetzen** die Rekonstruktion aus der gewählten Punktwolke. **Löcher automatisch schließen** verwendet wie bisher die Einstellungen unter **Netz reparieren**. **Pinsel glätten** ist weiterhin ein Platzhalter.
