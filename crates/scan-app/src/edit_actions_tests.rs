@@ -1,7 +1,7 @@
 use super::*;
 use scan_io::project::{ProjectNode, ProjectNodeKind, RaptorProject};
 
-const CLOUD: &str = "Ausreißer entfernen";
+const CLOUD: &str = "Ausreißer (defekt)";
 const MESH: &str = "Ganzes Netz glätten";
 
 #[test]
@@ -159,7 +159,15 @@ fn edit_reasons_and_exact_commands() {
         let count = control.lock().unwrap().edits.len();
         press(&mut app, &ctx, label);
         assert_eq!(control.lock().unwrap().edits.len(), count);
-        press(&mut app, &ctx, "OK");
+        press(
+            &mut app,
+            &ctx,
+            if label == CLOUD {
+                "Treffer löschen"
+            } else {
+                "OK"
+            },
+        );
         assert!(app.inspected_tool().is_none());
     }
     assert!(matches!(
@@ -349,6 +357,120 @@ fn retained_plane() -> ProjectNode {
 }
 
 #[test]
+fn quality_preview_can_be_kept_deleted_in_viewport_or_cancelled() {
+    use ribbon::catalog::Tool;
+    let path = std::env::temp_dir().join(format!(
+        "quality-preview-{}.raptor-proj",
+        std::process::id()
+    ));
+    let mut cloud = node(1, true);
+    let mut quality = vec![1.; cloud.positions.len()];
+    quality[0] = 0.1;
+    quality[1] = 0.2;
+    cloud.quality = Some(quality);
+    let original = cloud.positions.clone();
+    RaptorProject {
+        active_node_id: Some(1),
+        nodes: vec![cloud],
+    }
+    .save(std::fs::File::create_new(&path).unwrap())
+    .unwrap();
+    let mut backend = scan_backend::MockScannerBackend::new();
+    backend
+        .send(UiCommand::Project(ProjectCmd::OpenProject(path.clone())))
+        .unwrap();
+    std::fs::remove_file(path).unwrap();
+    let ctx = egui::Context::default();
+    let mut app = RaptorStudioApp::new(
+        &eframe::CreationContext::_new_kittest(ctx.clone()),
+        Box::new(backend),
+        WindowState::default(),
+        None,
+    );
+    app.stage = WorkflowStage::Edit;
+    let selected = |app: &RaptorStudioApp| {
+        app.backend
+            .point_cloud_buffer(SceneNodeId(1))
+            .unwrap()
+            .selected
+            .iter()
+            .filter(|&&v| v)
+            .count()
+    };
+    let open = |app: &mut RaptorStudioApp| {
+        app.execute_tool(
+            Tool::Quality,
+            &app.backend.snapshot(),
+            &mut vec![],
+            &mut None,
+        );
+        app_frame(app, &ctx);
+        app_frame(app, &ctx);
+        assert_eq!(selected(app), 1);
+        assert_eq!(
+            app.backend
+                .point_cloud_buffer(SceneNodeId(1))
+                .unwrap()
+                .positions,
+            original
+        );
+    };
+    open(&mut app);
+    press(&mut app, &ctx, "Abbrechen");
+    assert_eq!(selected(&app), 0);
+    open(&mut app);
+    press(&mut app, &ctx, "Treffer auswählen");
+    assert_eq!(selected(&app), 1);
+    assert!(app.inspected_tool().is_none());
+    app.backend
+        .send(UiCommand::Edit(EditCmd::ClearSelection {
+            target: SceneNodeId(1),
+        }))
+        .unwrap();
+    open(&mut app);
+    press(&mut app, &ctx, "Löschen (1)…");
+    assert_eq!(app.inspected_tool(), Some(Tool::DeletePoints));
+    assert_eq!(selected(&app), 1);
+    assert_eq!(
+        app.backend
+            .point_cloud_buffer(SceneNodeId(1))
+            .unwrap()
+            .positions,
+        original
+    );
+    press(&mut app, &ctx, "Auswahl löschen");
+    assert_eq!(
+        app.backend
+            .point_cloud_buffer(SceneNodeId(1))
+            .unwrap()
+            .positions,
+        original[1..]
+    );
+    app.backend.send(UiCommand::Scene(SceneCmd::Undo)).unwrap();
+    assert_eq!(
+        app.backend
+            .point_cloud_buffer(SceneNodeId(1))
+            .unwrap()
+            .positions,
+        original
+    );
+    app.backend
+        .send(UiCommand::Edit(EditCmd::ClearSelection {
+            target: SceneNodeId(1),
+        }))
+        .unwrap();
+    open(&mut app);
+    press(&mut app, &ctx, "Treffer löschen");
+    assert_eq!(
+        app.backend
+            .point_cloud_buffer(SceneNodeId(1))
+            .unwrap()
+            .positions,
+        original[1..]
+    );
+}
+
+#[test]
 fn edit_click_changes_only_selected_geometry() {
     let path =
         std::env::temp_dir().join(format!("edit-actions-{}.raptor-proj", std::process::id()));
@@ -456,8 +578,22 @@ fn edit_click_changes_only_selected_geometry() {
         assert_eq!(archive_state(&app), frozen);
         assert_eq!(geometry(&app), before);
         press(&mut app, &ctx, label);
-        assert_eq!(geometry(&app), before);
-        press(&mut app, &ctx, "OK");
+        // Preview updates the mask revision, never the positions.
+        let preview = geometry(&app);
+        for (i, (a, b)) in before.iter().zip(&preview).enumerate() {
+            assert_eq!(a.1, b.1);
+            assert_eq!(b.0, a.0 + u64::from(label == CLOUD && i + 1 == id as usize));
+        }
+        let before = preview;
+        press(
+            &mut app,
+            &ctx,
+            if label == CLOUD {
+                "Treffer löschen"
+            } else {
+                "OK"
+            },
+        );
         let after = geometry(&app);
         assert_eq!(archive_state(&app), frozen);
         for (i, (a, b)) in before.iter().zip(&after).enumerate() {

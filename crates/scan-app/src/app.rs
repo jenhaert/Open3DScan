@@ -836,6 +836,8 @@ impl eframe::App for RaptorStudioApp {
         }
 
         // 6. Full-Bleed Center 3D Vulkan Viewport
+        self.viewport.german = self.settings.saved.language == crate::preferences::Language::Deutsch;
+        let viewport_commands = commands.len();
         let show_selection_tools = self.stage != WorkflowStage::Scan;
         if !show_selection_tools { self.scan_panel.preview_timeline(&mut snap); }
         egui::CentralPanel::default()
@@ -853,6 +855,14 @@ impl eframe::App for RaptorStudioApp {
                 )
             });
 
+        if matches!(self.inspected_tool(), Some(ribbon::catalog::Tool::Quality | ribbon::catalog::Tool::Outliers | ribbon::catalog::Tool::Islands))
+            && commands[viewport_commands..].iter().any(|cmd| matches!(cmd,
+                UiCommand::Edit(EditCmd::InvertSelection { .. } | EditCmd::SelectPoints { .. } | EditCmd::ClearSelection { .. })
+                | UiCommand::Scene(SceneCmd::SetSelectionTool(SelectionTool::Box | SelectionTool::Brush { .. } | SelectionTool::Lasso))))
+        {
+            self.edit_panel.keep_selection();
+            self.finish_operation(&snap, &mut commands, false);
+        }
         if std::mem::take(&mut self.viewport.request_delete) && selected_points > 0 {
             self.execute_tool(ribbon::catalog::Tool::DeletePoints, &snap, &mut commands, &mut fit_node);
         }

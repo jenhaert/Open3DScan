@@ -127,6 +127,14 @@ impl RaptorStudioApp {
                 self.ribbon.export_tool = Some(t);
             }
         }
+        // Preview and regular selection share the same mask. Do not clear the
+        // mask while transferring it to a selection command or delete confirmation.
+        if matches!(
+            t,
+            DeletePoints | Selection | Invert | Clear | BoxPick | Lasso | Brush
+        ) {
+            self.edit_panel.keep_selection();
+        }
         if !matches!(t, Fit | Grid | ResetView | UV | Color | Matcap | Solid) {
             self.finish_operation(s, commands, false);
         }

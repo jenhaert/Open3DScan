@@ -16,10 +16,12 @@ pub(super) struct Inspector {
     presets: presets::Presets,
     drafts: HashMap<Tool, Value>,
     previous_target: Option<(u64, Option<SceneNodeId>)>,
+    pending_clear: Option<(u64, SceneNodeId)>,
     error: Option<String>,
 }
 #[derive(Clone, Copy)]
 enum Intent {
+    SelectMatches,
     Apply,
     Ok,
     Cancel,
@@ -110,7 +112,16 @@ impl RaptorStudioApp {
             selected_points: 0,
             interaction: &mut self.interaction,
         };
+        let first = ctx.commands.len();
         panel!(self, t, cancel_operation(t, &mut ctx), ());
+        if matches!(t, Quality | Outliers | Islands)
+            && s.active_job.is_some()
+            && let Some(UiCommand::Edit(EditCmd::ClearSelection { target })) = commands.get(first)
+        {
+            // Escape/close can arrive before the worker publishes the preview.
+            self.ribbon.inspector.pending_clear = Some((s.project_epoch, *target));
+            commands.remove(first);
+        }
         self.interaction.hole_tool.close();
         self.interaction.cancel_single_pick();
         self.interaction.preview_transform = None;
@@ -134,6 +145,13 @@ impl RaptorStudioApp {
         }
     }
     pub(crate) fn sync_operation(&mut self, s: &AppStateSnapshot, commands: &mut Vec<UiCommand>) {
+        if s.active_job.is_none()
+            && let Some((epoch, target)) = self.ribbon.inspector.pending_clear.take()
+            && epoch == s.project_epoch
+            && s.scene.iter().any(|node| node.id == target)
+        {
+            commands.push(UiCommand::Edit(EditCmd::ClearSelection { target }));
+        }
         let target = (s.project_epoch, s.active_node);
         if self
             .ribbon
@@ -171,6 +189,16 @@ impl RaptorStudioApp {
             return;
         };
         let de = self.settings.saved.language == Language::Deutsch;
+        let filter = matches!(t, Quality | Outliers | Islands);
+        let no_quality = t == Quality
+            && s.active_node
+                .and_then(|id| self.backend.point_cloud_buffer(id))
+                .is_some_and(|cloud| {
+                    cloud
+                        .quality
+                        .as_ref()
+                        .is_none_or(|q| q.len() != cloud.positions.len())
+                });
         let title = self.text(t.item().label);
         let mut open = true;
         let mut intent = None;
@@ -187,7 +215,14 @@ impl RaptorStudioApp {
                     ui.separator();
                     ui.strong(title);
                 }
-                let height = (ui.available_height() - 44.).max(60.);
+                if no_quality {
+                    ui.label(self.settings.tr("Keine gültigen Qualitätswerte in dieser Punktwolke.", "This cloud has no valid quality data."));
+                    if ui.button(self.settings.tr("Schließen", "Close")).clicked() {
+                        intent = Some(Intent::Cancel);
+                    }
+                    return;
+                }
+                let height = (ui.available_height() - if filter { 88. } else { 44. }).max(60.);
                 ScrollArea::vertical()
                     .id_salt("operation_body")
                     .auto_shrink([false, false])
@@ -247,6 +282,9 @@ impl RaptorStudioApp {
                         }
                     });
                 ui.separator();
+                if filter {
+                    ui.small(self.settings.tr("Auswählen ersetzt die Auswahl. Löschen entfernt die Filtertreffer aus der Punktwolke.", "Select replaces the selection. Delete removes matching points from the cloud."));
+                }
                 let specialized = t.interaction() == Interaction::Guided;
                 ui.horizontal_wrapped(|ui| {
                     if specialized {
@@ -261,11 +299,29 @@ impl RaptorStudioApp {
                         self.missing_for_apply(t, s)
                     };
                     let ready = reason.is_none()
+                        && (!filter || !commands.iter().any(|cmd| matches!(cmd, UiCommand::Edit(_))))
                         && s.active_job.is_none()
                         && !matches!(
                             s.device.session_state,
                             ScanSessionState::Scanning | ScanSessionState::Paused
                         );
+                    if filter || t == DeletePoints {
+                        if filter && ui.add_enabled(ready, Button::new(self.settings.tr("Treffer auswählen", "Select matches"))).clicked() {
+                            intent = Some(Intent::SelectMatches);
+                        }
+                        let delete = if filter {
+                            self.settings.tr("Treffer löschen", "Delete matches")
+                        } else {
+                            self.settings.tr("Auswahl löschen", "Delete selection")
+                        };
+                        if ui.add_enabled(ready && (filter || selected_points > 0), Button::new(egui::RichText::new(delete).color(crate::theme::STATUS_RED))).clicked() {
+                            intent = Some(Intent::Ok);
+                        }
+                        if ui.button(self.settings.tr("Abbrechen", "Cancel")).clicked() {
+                            intent = Some(Intent::Cancel);
+                        }
+                        return;
+                    }
                     for (label, choice) in [
                         ("OK", Intent::Ok),
                         (self.settings.tr("Anwenden", "Apply"), Intent::Apply),
@@ -308,12 +364,17 @@ impl RaptorStudioApp {
         match intent {
             Some(Intent::Cancel) => self.finish_operation(s, commands, true),
             Some(Intent::Close) => self.finish_operation(s, commands, false),
-            Some(Intent::Apply | Intent::Ok) => {
+            Some(Intent::SelectMatches | Intent::Apply | Intent::Ok) => {
                 if self.missing_for_apply(t, s).is_some()
                     || commands
                         .iter()
                         .any(|c| matches!(c, UiCommand::Scene(SceneCmd::SelectNode(_))))
                 {
+                    return;
+                }
+                if matches!(intent, Some(Intent::SelectMatches)) {
+                    self.edit_panel.select_matches(t, s, commands);
+                    self.finish_operation(s, commands, false);
                     return;
                 }
                 let mut ctx = PanelCtx {

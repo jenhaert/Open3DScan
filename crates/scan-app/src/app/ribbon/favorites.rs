@@ -96,6 +96,13 @@ impl Pins {
             .collect()
     }
 
+    pub(super) fn trailing(&self, workspace: Workspace) -> Vec<Tool> {
+        self.visible(workspace)
+            .into_iter()
+            .filter(|t| t.stage().is_none())
+            .collect()
+    }
+
     fn toggle(&mut self, scope: Scope, t: Tool) {
         if !allowed(t, scope) {
             return;
@@ -392,6 +399,43 @@ impl RaptorStudioApp {
                     });
             });
         self.ribbon.editing = open;
+    }
+}
+
+#[test]
+fn group_tiles_promote_only_their_own_pins_in_scope_order() {
+    use Tool::*;
+    let mut pins = Pins::default();
+    let studio = Some(Workspace::Studio);
+    pins.toggle(None, Quality);
+    for t in [Islands, Quality, Floor, Lasso, Smooth] {
+        pins.toggle(studio, t);
+    }
+    let visible = pins.visible(Workspace::Studio);
+    let edit = groups(WorkflowStage::Edit);
+    let (tiles, menu) = edit[1].contents(&visible);
+    assert_eq!(tiles, [Outliers, Balance, Floor, Quality, Islands]);
+    assert_eq!(menu, [Outliers, Balance, Floor, Islands, Quality]);
+    assert_eq!(edit[0].contents(&visible).0, [BoxPick, Selection, Lasso]);
+    assert_eq!(edit[2].contents(&visible).0, [Smooth]);
+    for group in groups(WorkflowStage::Mesh) {
+        assert_eq!(group.contents(&visible).0, group.1);
+    }
+    pins.toggle(studio, Islands);
+    let (tiles, after) = edit[1].contents(&pins.visible(Workspace::Studio));
+    assert_eq!(tiles, [Outliers, Balance, Floor, Quality]);
+    assert_eq!(after, menu);
+}
+
+#[test]
+fn category_pins_never_occupy_the_trailing_favorites_strip() {
+    let mut pins = Pins::default();
+    pins.toggle(None, Tool::Quality);
+    pins.toggle(Some(Workspace::Studio), Tool::Lasso);
+    pins.toggle(Some(Workspace::Studio), Tool::Smooth);
+    pins.toggle(Some(Workspace::Scan), Tool::ScanDiagnostics);
+    for (workspace, _) in WORKSPACES {
+        assert_eq!(pins.trailing(workspace), DEFAULT);
     }
 }
 
