@@ -1,16 +1,14 @@
-//! Scan stage inspector: hardware session control, scan mode presets, exposure tuning
-//! with quick presets, and collapsible Raw Recording & Global Marker Map cards.
+//! Fixed transport above one continuous parameter list or separate diagnostics.
+use crate::app::ribbon::catalog::{SCAN_PARAMETERS, Tool};
 
 use std::path::PathBuf;
 
 use egui::RichText;
-use scan_api::{
-    ButtonMappingConfig, CaptureCmd, ScanMode, ScanSessionState, ScannerButtonAction, TrackingMode,
-    UiCommand,
-};
+use scan_api::{CaptureCmd, MeshCmd, ScanMode, ScanSessionState, TrackingMode, UiCommand};
 
 use super::PanelCtx;
-use super::presets::{PresetStore, ScanPreset, load_button_config, save_button_config};
+
+use super::presets::{PresetRam, PresetStore, ScanPreset};
 use crate::icons::Icon;
 use crate::theme::{STATUS_GREEN, STATUS_RED, STATUS_YELLOW, TEXT_MUTED, TEXT_SECONDARY};
 use crate::ui_kit::{
@@ -25,13 +23,11 @@ enum PrimaryScanMode {
     Nir,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TuningTab {
-    PresetsAndLive,
-    ScannerButtons,
-}
+mod timeline;
 
-pub struct ScanPanel {
+pub(crate) struct ScanPanel {
+    pub(crate) jump_to: Option<Tool>,
+    timeline_preview: timeline::Preview,
     primary_mode: PrimaryScanMode,
     use_markers: bool,
     color_mapping: bool,
@@ -44,11 +40,12 @@ pub struct ScanPanel {
     presets: PresetStore,
     selected_preset: usize,
     new_preset_name: String,
-    tuning_window_open: bool,
-    tuning_tab: TuningTab,
-    button_config: ButtonMappingConfig,
-    button_config_synced: bool,
+    pub(crate) request_settings: bool,
+    last_profile_mode: Option<(Option<scan_api::ScannerId>, ScanMode, TrackingMode, bool)>,
     photo_units: bool,
+    pub(crate) calibrations: crate::calibration_library::Library,
+    live_resolution_draft: Option<(scan_api::ResolutionMode, bool)>,
+    timeline_draft: Option<(u64, scan_api::SceneNodeId, usize, usize)>,
 }
 
 /// Standard 1/3-EV camera shutter speed denominators (1/10000 s .. 1/83 s).
@@ -120,22 +117,37 @@ fn exposure_slider(
     exp_min: u32,
     exp_max: u32,
     photo_units: bool,
+    de: bool,
 ) -> bool {
     if !photo_units {
-        return labeled_slider_log(ui, "Exposure", exposure, exp_min..=exp_max, |v| {
-            format_exposure(v, false)
-        });
+        return labeled_slider_log(
+            ui,
+            tr(de, "Belichtung", "Exposure"),
+            exposure,
+            exp_min..=exp_max,
+            |v| format_exposure(v, false),
+        );
     }
     let stops = shutter_stops_for_range(exp_min, exp_max);
     if stops.len() < 2 {
-        return labeled_slider_log(ui, "Exposure", exposure, exp_min..=exp_max, |v| {
-            format_exposure(v, true)
-        });
+        return labeled_slider_log(
+            ui,
+            tr(de, "Belichtung", "Exposure"),
+            exposure,
+            exp_min..=exp_max,
+            |v| format_exposure(v, true),
+        );
     }
     let mut idx = nearest_log_index(*exposure, &stops);
     let (denom, us) = stops[idx];
     let label = format!("1/{denom} s ({:.1} ms)", us as f64 / 1000.0);
-    if labeled_stepped_slider(ui, "Exposure", &mut idx, stops.len() - 1, label) {
+    if labeled_stepped_slider(
+        ui,
+        tr(de, "Belichtung", "Exposure"),
+        &mut idx,
+        stops.len() - 1,
+        label,
+    ) {
         *exposure = stops[idx].1;
         true
     } else {
@@ -149,23 +161,38 @@ fn gain_slider(
     gain_min: u32,
     gain_max: u32,
     photo_units: bool,
+    de: bool,
 ) -> bool {
     if !photo_units {
-        return labeled_slider_log(ui, "Gain", gain, gain_min..=gain_max, |v| {
-            format_gain(v, gain_min, false)
-        });
+        return labeled_slider_log(
+            ui,
+            tr(de, "Verstärkung", "Gain"),
+            gain,
+            gain_min..=gain_max,
+            |v| format_gain(v, gain_min, false),
+        );
     }
     let stops = iso_stops_for_range(gain_min, gain_max);
     if stops.len() < 2 {
-        return labeled_slider_log(ui, "Gain", gain, gain_min..=gain_max, |v| {
-            format_gain(v, gain_min, true)
-        });
+        return labeled_slider_log(
+            ui,
+            tr(de, "Verstärkung", "Gain"),
+            gain,
+            gain_min..=gain_max,
+            |v| format_gain(v, gain_min, true),
+        );
     }
     let mut idx = nearest_log_index(*gain, &stops);
     let (iso, g) = stops[idx];
     let factor = g as f32 / gain_min.max(1) as f32;
     let label = format!("ISO {iso} ({factor:.1}×)");
-    if labeled_stepped_slider(ui, "Gain", &mut idx, stops.len() - 1, label) {
+    if labeled_stepped_slider(
+        ui,
+        tr(de, "Verstärkung", "Gain"),
+        &mut idx,
+        stops.len() - 1,
+        label,
+    ) {
         *gain = stops[idx].1;
         true
     } else {
@@ -194,9 +221,96 @@ fn format_gain(gain: u32, gain_min: u32, photo_units: bool) -> String {
     format!("ISO {iso} ({factor:.1}×)")
 }
 
+pub(super) fn parse_mm(text: &str) -> Option<f64> {
+    text.trim()
+        .replace(',', ".")
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite())
+}
+
+fn live_voxel_slider(
+    ui: &mut egui::Ui,
+    mm: &mut f32,
+    commands: &mut Vec<UiCommand>,
+) -> egui::Response {
+    use scan_api::resolution::{MAX_VOXEL_MM, MIN_VOXEL_MM};
+    let response = ui.add(
+        egui::Slider::new(mm, MIN_VOXEL_MM..=MAX_VOXEL_MM)
+            .logarithmic(true)
+            .show_value(false)
+            .smart_aim(false)
+            .max_decimals(3),
+    );
+    if ui.is_enabled() && response.changed() {
+        set_fixed_live(*mm, commands);
+    }
+    response
+}
+
+pub(super) fn set_fixed_live(voxel_mm: f32, commands: &mut Vec<UiCommand>) {
+    commands.push(UiCommand::Capture(CaptureCmd::SetLiveResolution(
+        scan_api::ResolutionMode::Fixed { voxel_mm },
+    )));
+}
+
+fn fixed_voxel_input(
+    ui: &mut egui::Ui,
+    voxel_mm: &mut f32,
+    commands: &mut Vec<UiCommand>,
+) -> egui::Response {
+    let range = scan_api::resolution::MIN_VOXEL_MM..=scan_api::resolution::MAX_VOXEL_MM;
+    let response = ui.add(
+        egui::DragValue::new(voxel_mm)
+            .range(range)
+            .speed(0.01)
+            .custom_parser(parse_mm)
+            .update_while_editing(false)
+            .suffix(" mm")
+            .max_decimals(3)
+            .prefix("Voxel: "),
+    );
+    if ui.is_enabled() && response.changed() {
+        set_fixed_live(*voxel_mm, commands);
+    }
+    response
+}
+
+fn tr(de: bool, german: &'static str, english: &'static str) -> &'static str {
+    if de { german } else { english }
+}
+fn locked(dev: &scan_api::DeviceStatus) -> bool {
+    matches!(
+        dev.session_state,
+        ScanSessionState::Scanning | ScanSessionState::Paused
+    )
+}
+fn filter_name(filter: scan_api::NoiseFilter, de: bool) -> &'static str {
+    use scan_api::NoiseFilter::*;
+    match filter {
+        Off => tr(de, "Aus", "Off"),
+        Classic => tr(de, "Klassisch", "Classic"),
+        Adaptive => tr(de, "Adaptiv", "Adaptive"),
+        Strict => tr(de, "Streng", "Strict"),
+    }
+}
+fn preset_name(p: &ScanPreset, de: bool) -> &str {
+    if !p.builtin {
+        return &p.name;
+    }
+    match p.name.as_str() {
+        "Standard (Default)" if de => "Standard",
+        "3D-Scanspray (Matt / Weiß)" if !de => "3D spray (matte / white)",
+        "Dunkles / Schwarzes Bauteil" if !de => "Dark / black part",
+        "Glänzend / Metallisch" if !de => "Shiny / metallic",
+        other => other,
+    }
+}
+
 impl Default for ScanPanel {
     fn default() -> Self {
         Self {
+            jump_to: None,
             primary_mode: PrimaryScanMode::BlueLight,
             use_markers: true,
             color_mapping: false,
@@ -209,17 +323,27 @@ impl Default for ScanPanel {
             presets: PresetStore::default(),
             selected_preset: 0,
             new_preset_name: String::new(),
-            tuning_window_open: false,
-            tuning_tab: TuningTab::PresetsAndLive,
-            button_config: load_button_config(),
-            button_config_synced: false,
+            request_settings: false,
+            last_profile_mode: None,
             photo_units: true,
+            calibrations: Default::default(),
+            live_resolution_draft: None,
+            timeline_draft: None,
+            timeline_preview: Default::default(),
         }
     }
 }
 
 impl ScanPanel {
-    fn apply_preset(preset: &ScanPreset, commands: &mut Vec<UiCommand>) {
+    pub(crate) fn preview_timeline(&mut self, snap: &mut scan_api::AppStateSnapshot) {
+        self.timeline_preview.display(snap, self.timeline_draft);
+    }
+
+    fn apply_preset(
+        preset: &ScanPreset,
+        dev: &scan_api::DeviceStatus,
+        commands: &mut Vec<UiCommand>,
+    ) {
         commands.push(UiCommand::Capture(CaptureCmd::SetAutoExposure(
             preset.auto_exposure,
         )));
@@ -229,391 +353,20 @@ impl ScanPanel {
             )));
             commands.push(UiCommand::Capture(CaptureCmd::SetGain(preset.gain)));
         }
-        commands.push(UiCommand::Capture(CaptureCmd::SetPruneNoiseVoxels(
-            preset.prune_noise_voxels,
-        )));
+        commands.extend(
+            preset
+                .fusion_commands(dev)
+                .into_iter()
+                .map(UiCommand::Capture),
+        );
         commands.push(UiCommand::Capture(CaptureCmd::SetDetectionTuning(
             preset.tuning,
         )));
+        commands.push(UiCommand::Mesh(MeshCmd::SetResolution {
+            mode: preset.mesh_resolution,
+        }));
     }
 
-    fn show_tuning_window(&mut self, egui_ctx: &egui::Context, ctx: &mut PanelCtx<'_>) {
-        if !self.button_config_synced {
-            self.button_config_synced = true;
-            ctx.commands
-                .push(UiCommand::Capture(CaptureCmd::SetButtonConfig(
-                    self.button_config,
-                )));
-        }
-        if !self.tuning_window_open {
-            return;
-        }
-        let dev = &ctx.snap.device;
-        let mut open = self.tuning_window_open;
-        egui::Window::new("Live Preview Setup, Presets & Buttons")
-            .open(&mut open)
-            .resizable(true)
-            .default_width(360.0)
-            .show(egui_ctx, |ui| {
-                let tabs = [
-                    (TuningTab::PresetsAndLive, "Presets & Live"),
-                    (TuningTab::ScannerButtons, "Scanner Buttons"),
-                ];
-                if let Some(t) = segmented_pills(ui, self.tuning_tab, &tabs) {
-                    self.tuning_tab = t;
-                }
-                ui.add_space(6.0);
-
-                if self.tuning_tab == TuningTab::ScannerButtons {
-                    section_title(ui, "Raptor Physical Buttons");
-                    ui.label(
-                        RichText::new(
-                            "Center Long Press uses the Raptor firmware's built-in hold trigger (~1.5–2 s, HID action=2).",
-                        )
-                        .size(10.5)
-                        .color(TEXT_MUTED),
-                    );
-                    ui.add_space(6.0);
-
-                    let mut cfg = self.button_config;
-                    let mut changed = false;
-
-                    let mut combo_row = |ui: &mut egui::Ui,
-                                         id: &str,
-                                         label: &str,
-                                         val: &mut ScannerButtonAction| {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(label).size(11.5));
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    egui::ComboBox::from_id_salt(id)
-                                        .width(175.0)
-                                        .selected_text(val.label())
-                                        .show_ui(ui, |ui| {
-                                            for act in ScannerButtonAction::ALL {
-                                                if ui
-                                                    .selectable_value(val, act, act.label())
-                                                    .clicked()
-                                                {
-                                                    changed = true;
-                                                }
-                                            }
-                                        });
-                                },
-                            );
-                        });
-                    };
-
-                    combo_row(ui, "btn_center_short", "Center (Short Press)", &mut cfg.center_short);
-                    combo_row(ui, "btn_center_long", "Center (Long Press)", &mut cfg.center_long);
-                    ui.separator();
-                    combo_row(ui, "btn_bright_up", "Brightness + (Up)", &mut cfg.brightness_up);
-                    combo_row(ui, "btn_bright_dn", "Brightness − (Down)", &mut cfg.brightness_down);
-                    combo_row(ui, "btn_zoom_in", "Zoom + (Left/Right)", &mut cfg.zoom_in);
-                    combo_row(ui, "btn_zoom_out", "Zoom − (Left/Right)", &mut cfg.zoom_out);
-
-                    ui.separator();
-                    if labeled_slider(
-                        ui,
-                        "Exposure Button Step",
-                        &mut cfg.exposure_step_us,
-                        50..=1000,
-                        |v| format!("{v} µs"),
-                    ) {
-                        changed = true;
-                    }
-                    ui.add_space(4.0);
-                    if ui
-                        .checkbox(
-                            &mut cfg.center_double_press_stop,
-                            "Double-Press Center → Stop Scan",
-                        )
-                        .on_hover_text(
-                            "Alternative to hardware Long Press: press Center twice quickly to stop & finish the scan",
-                        )
-                        .changed()
-                    {
-                        changed = true;
-                    }
-                    ui.add_enabled_ui(cfg.center_double_press_stop, |ui| {
-                        if labeled_slider(
-                            ui,
-                            "Double-Press Window",
-                            &mut cfg.double_press_ms,
-                            250..=1000,
-                            |v| format!("{v} ms"),
-                        ) {
-                            changed = true;
-                        }
-                    });
-
-                    ui.add_space(6.0);
-                    if secondary_button(ui, "Reset Button Defaults", true).clicked() {
-                        cfg = ButtonMappingConfig::default();
-                        changed = true;
-                    }
-
-                    if changed {
-                        self.button_config = cfg;
-                        save_button_config(&cfg);
-                        ctx.commands
-                            .push(UiCommand::Capture(CaptureCmd::SetButtonConfig(cfg)));
-                    }
-                    return;
-                }
-
-                // 1. Presets
-                section_title(ui, "Scan Presets");
-                ui.add_space(3.0);
-                if self.selected_preset >= self.presets.presets.len() {
-                    self.selected_preset = 0;
-                }
-                let current_name = self
-                    .presets
-                    .presets
-                    .get(self.selected_preset)
-                    .map_or("Standard", |p| p.name.as_str())
-                    .to_string();
-                ui.horizontal(|ui| {
-                    egui::ComboBox::from_id_salt("scan_preset_combo")
-                        .width(ui.available_width() - 64.0)
-                        .selected_text(&current_name)
-                        .show_ui(ui, |ui| {
-                            for (idx, p) in self.presets.presets.iter().enumerate() {
-                                let label = if p.builtin {
-                                    p.name.clone()
-                                } else {
-                                    format!("★ {}", p.name)
-                                };
-                                if ui
-                                    .selectable_value(&mut self.selected_preset, idx, label)
-                                    .clicked()
-                                {
-                                    Self::apply_preset(p, ctx.commands);
-                                }
-                            }
-                        });
-                    if ui.button("Apply").clicked()
-                        && let Some(p) = self.presets.presets.get(self.selected_preset)
-                    {
-                        Self::apply_preset(p, ctx.commands);
-                    }
-                });
-
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    let is_custom = self
-                        .presets
-                        .presets
-                        .get(self.selected_preset)
-                        .is_some_and(|p| !p.builtin);
-                    let btn_space = if is_custom { 112.0 } else { 58.0 };
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.new_preset_name)
-                            .hint_text("Preset name (e.g. 3D-Spray)…")
-                            .desired_width((ui.available_width() - btn_space).max(80.0)),
-                    );
-                    if ui
-                        .add_enabled(
-                            !self.new_preset_name.trim().is_empty(),
-                            egui::Button::new("Save"),
-                        )
-                        .clicked()
-                    {
-                        let preset = ScanPreset {
-                            name: self.new_preset_name.trim().to_string(),
-                            builtin: false,
-                            auto_exposure: dev.auto_exposure,
-                            exposure_us: dev.exposure_us,
-                            gain: dev.gain,
-                            prune_noise_voxels: dev.prune_noise_voxels,
-                            tuning: dev.tuning,
-                        };
-                        let saved_name = preset.name.clone();
-                        self.presets.save_custom(preset);
-                        if let Some(pos) = self
-                            .presets
-                            .presets
-                            .iter()
-                            .position(|p| !p.builtin && p.name == saved_name)
-                        {
-                            self.selected_preset = pos;
-                        }
-                        self.new_preset_name.clear();
-                    }
-                    if is_custom
-                        && ui
-                            .button(RichText::new("Del").color(STATUS_RED))
-                            .on_hover_text("Delete selected custom preset")
-                            .clicked()
-                    {
-                        let del_name = current_name.clone();
-                        self.presets.delete_custom(&del_name);
-                        self.selected_preset = 0;
-                    }
-                });
-
-                ui.separator();
-
-                // 2. Optics
-                ui.horizontal(|ui| {
-                    section_title(ui, "Optics (Live)");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.checkbox(&mut self.photo_units, "1/s · ISO")
-                            .on_hover_text(
-                                "Display shutter speed as fraction (1/x s) and gain as ISO equivalent (base ISO 100)",
-                            );
-                    });
-                });
-                ui.horizontal(|ui| {
-                    let mut auto_exp = dev.auto_exposure;
-                    if ui.checkbox(&mut auto_exp, "Auto Exposure").changed() {
-                        ctx.commands
-                            .push(UiCommand::Capture(CaptureCmd::SetAutoExposure(auto_exp)));
-                    }
-                    let green_btn = egui::Button::new(
-                        RichText::new("● Auto 1×")
-                            .size(10.5)
-                            .strong()
-                            .color(egui::Color32::from_rgb(12, 24, 16)),
-                    )
-                    .fill(STATUS_GREEN)
-                    .corner_radius(egui::CornerRadius::same(10));
-                    if ui
-                        .add(green_btn)
-                        .on_hover_text(
-                            "One-shot Auto Exposure (Pentax Green Button): meter once and lock into manual mode",
-                        )
-                        .clicked()
-                    {
-                        ctx.commands
-                            .push(UiCommand::Capture(CaptureCmd::AutoExposeOnce));
-                    }
-                });
-                let photo_units = self.photo_units;
-                ui.add_enabled_ui(!dev.auto_exposure, |ui| {
-                    let (exp_min, exp_max) = dev.capabilities.exposure_range_us;
-                    let mut exposure = dev.exposure_us;
-                    if exposure_slider(ui, &mut exposure, exp_min, exp_max, photo_units) {
-                        ctx.commands
-                            .push(UiCommand::Capture(CaptureCmd::SetExposureUs(exposure)));
-                    }
-                    let (gain_min, gain_max) = dev.capabilities.gain_range;
-                    if gain_max > gain_min {
-                        let mut gain = dev.gain;
-                        if gain_slider(ui, &mut gain, gain_min, gain_max, photo_units) {
-                            ctx.commands
-                                .push(UiCommand::Capture(CaptureCmd::SetGain(gain)));
-                        }
-                    }
-                });
-
-                if self.primary_mode == PrimaryScanMode::Nir
-                    || dev.color_mapping
-                    || dev.tracking_mode == TrackingMode::Texture
-                {
-                    let mut led_idx = usize::from(dev.white_led_level.min(4));
-                    let led_label = if led_idx == 0 {
-                        "Off".to_string()
-                    } else {
-                        format!("Level {led_idx} / 4")
-                    };
-                    if labeled_stepped_slider(ui, "White LEDs", &mut led_idx, 4, led_label) {
-                        ctx.commands
-                            .push(UiCommand::Capture(CaptureCmd::SetWhiteLedLevel(
-                                led_idx as u8,
-                            )));
-                    }
-                }
-
-                ui.separator();
-
-                // 3. Marker Sensitivity
-                section_title(ui, "Marker Sensitivity (Live)");
-                ui.label(
-                    RichText::new("Higher = stricter (suppresses false markers on shiny parts)")
-                        .size(10.5)
-                        .color(TEXT_MUTED),
-                );
-                let mut tuning = dev.tuning;
-                let mut tuning_changed = false;
-                let mut m_min = u32::from(tuning.marker_threshold_min);
-                if labeled_slider(ui, "Marker Min Brightness", &mut m_min, 16..=220, |v| {
-                    format!("{v} DN")
-                }) {
-                    tuning.marker_threshold_min = m_min as u8;
-                    tuning_changed = true;
-                }
-                let mut m_off = u32::from(tuning.marker_threshold_offset);
-                if labeled_slider(ui, "Marker Contrast Offset", &mut m_off, 4..=80, |v| {
-                    format!("+{v} DN")
-                }) {
-                    tuning.marker_threshold_offset = m_off as u8;
-                    tuning_changed = true;
-                }
-
-                ui.separator();
-
-                // 4. Laser Sensitivity
-                section_title(ui, "Laser Sensitivity (Live)");
-                ui.label(
-                    RichText::new("Lower = captures darker parts · Higher = less noise")
-                        .size(10.5)
-                        .color(TEXT_MUTED),
-                );
-                if labeled_slider(
-                    ui,
-                    "Laser Min Brightness",
-                    &mut tuning.laser_threshold_min,
-                    8..=120,
-                    |v| format!("{v} DN"),
-                ) {
-                    tuning_changed = true;
-                }
-                if labeled_slider(
-                    ui,
-                    "Laser Contrast Offset",
-                    &mut tuning.laser_threshold_offset,
-                    4..=40,
-                    |v| format!("+{v} DN"),
-                ) {
-                    tuning_changed = true;
-                }
-
-                ui.separator();
-
-                // 5. Fusion Quality
-                section_title(ui, "Live Fusion & Filter");
-                if labeled_slider(
-                    ui,
-                    "Live Voxel Size",
-                    &mut tuning.live_voxel_mm,
-                    0.2..=2.0,
-                    |v| format!("{v:.2} mm"),
-                ) {
-                    tuning_changed = true;
-                }
-                let mut prune = dev.prune_noise_voxels;
-                if ui.checkbox(&mut prune, "Prune Noise Voxels").changed() {
-                    ctx.commands
-                        .push(UiCommand::Capture(CaptureCmd::SetPruneNoiseVoxels(prune)));
-                }
-
-                if tuning_changed {
-                    ctx.commands
-                        .push(UiCommand::Capture(CaptureCmd::SetDetectionTuning(tuning)));
-                }
-
-                ui.add_space(6.0);
-                if secondary_button(ui, "Reset to Defaults", true).clicked() {
-                    let def = ScanPreset::builtins().into_iter().next().unwrap();
-                    Self::apply_preset(&def, ctx.commands);
-                    self.selected_preset = 0;
-                }
-            });
-        self.tuning_window_open = open;
-    }
     fn emit_mode_commands(&self, commands: &mut Vec<UiCommand>) {
         let scan_mode = match self.primary_mode {
             PrimaryScanMode::BlueLight => {
@@ -634,7 +387,10 @@ impl ScanPanel {
         let color_mapping = self.primary_mode == PrimaryScanMode::Nir && self.color_mapping;
         let tracking_mode = if self.use_markers {
             TrackingMode::Marker
-        } else if color_mapping {
+        } else if matches!(
+            self.last_profile_mode,
+            Some((_, _, TrackingMode::Texture, _))
+        ) {
             TrackingMode::Texture
         } else {
             TrackingMode::Geometry
@@ -647,113 +403,359 @@ impl ScanPanel {
             color_mapping,
         )));
     }
-    pub fn ui(&mut self, ui: &mut egui::Ui, ctx: &mut PanelCtx<'_>) {
+    pub fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &mut PanelCtx<'_>,
+        tool: Tool,
+        de: bool,
+        profile: &mut scan_backend::CaptureProfile,
+    ) {
         let dev = &ctx.snap.device;
 
-        // Card 1: Scanner & Session Control
-        card(ui, |ui| {
-            ui.horizontal(|ui| {
-                section_title(ui, "Scanner");
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if icon_button(ui, Icon::Refresh, TEXT_MUTED, "Refresh USB scanner").clicked() {
-                        ctx.commands
-                            .push(UiCommand::Capture(CaptureCmd::RefreshDevice));
-                    }
-                    ui.label(
-                        RichText::new(format!(
-                            "FW {} · {}M",
-                            dev.firmware_version, dev.usb_speed_mbps
-                        ))
-                        .monospace()
-                        .size(10.5)
-                        .color(TEXT_MUTED),
-                    );
-                });
-            });
-
-            if ctx.snap.available_scanners.len() > 1 {
-                let selected_label = dev.product_name.clone();
-                egui::ComboBox::from_id_salt("scanner_selector")
-                    .selected_text(selected_label)
-                    .width(ui.available_width())
-                    .show_ui(ui, |ui| {
-                        for sc in &ctx.snap.available_scanners {
-                            let is_active = dev.active_scanner_id.as_ref() == Some(&sc.id);
-                            let label = if sc.verified {
-                                format!("{} ({})", sc.product_name, sc.driver_id)
-                            } else {
-                                format!("{} ({}, unverified)", sc.product_name, sc.driver_id)
-                            };
-                            if ui.selectable_label(is_active, label).clicked() && !is_active {
-                                ctx.commands
-                                    .push(UiCommand::Capture(CaptureCmd::SelectScanner(
-                                        sc.id.clone(),
-                                    )));
-                            }
-                        }
-                    });
+        let current = (
+            dev.active_scanner_id.clone(),
+            dev.scan_mode,
+            dev.tracking_mode,
+            dev.color_mapping,
+        );
+        if self.last_profile_mode.as_ref() != Some(&current) {
+            // An unconfirmed resolution belongs to one device, not the next USB session.
+            if self.last_profile_mode.as_ref().is_some_and(|last| last.0 != current.0) {
+                self.live_resolution_draft = None;
+            }
+            self.primary_mode = if matches!(
+                dev.scan_mode,
+                ScanMode::NirStructuredLight | ScanMode::NirBinned
+            ) {
+                PrimaryScanMode::Nir
             } else {
-                ui.label(
-                    RichText::new(&dev.product_name)
-                        .strong()
-                        .size(13.0)
-                        .color(TEXT_SECONDARY),
-                );
-            }
+                PrimaryScanMode::BlueLight
+            };
+            self.use_markers = dev.tracking_mode == TrackingMode::Marker;
+            self.cross_lines = dev.scan_mode == ScanMode::BlueLaserCrossLines;
+            self.nir_binned = dev.scan_mode == ScanMode::NirBinned;
+            self.color_mapping = dev.color_mapping;
+            self.last_exposure_sent = None;
+            self.last_gain_sent = None;
+            self.last_profile_mode = Some(current);
+        }
 
-            ui.add_space(5.0);
-            let scanning = dev.session_state == ScanSessionState::Scanning;
-            let armed = dev.session_state == ScanSessionState::Paused;
-            let ready = dev.session_state == ScanSessionState::Ready;
-            let has_scans = !ctx.snap.scene.is_empty();
+        if locked(dev) || self.live_resolution_draft == Some((dev.live_resolution, dev.manual_mode))
+        {
+            self.live_resolution_draft = None;
+        }
+        if tool != Tool::ScanDiagnostics || locked(dev) {
+            self.timeline_draft = None;
+        }
+        ui.push_id(("scan_transport", &dev.active_scanner_id), |ui| self.transport(ui, ctx, de));
+        ui.add_space(6.);
+        let diagnostics = tool == Tool::ScanDiagnostics;
+        let jump = self.jump_to.take();
+        egui::ScrollArea::vertical()
+            .id_salt(("scan_list", diagnostics))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if diagnostics {
+                    ui.push_id(tool, |ui| self.diagnostics(ui, ctx, de));
+                    return;
+                }
+                for &section in SCAN_PARAMETERS {
+                    if jump == Some(section) {
+                        ui.scroll_to_cursor(Some(egui::Align::Min));
+                    }
+                    ui.push_id(section, |ui| match section {
+                        Tool::CaptureMode => {
+                            card(ui, |ui| {
+                                section_title(ui, tr(de, "Aufnahmeprofil", "Capture profile"));
+                                let active = locked(&ctx.snap.device) || ctx.snap.recording_raw;
+                                ui.add_enabled_ui(!active, |ui| {
+                                    crate::settings::capture_options(ui, profile, de);
+                                });
+                                if active {
+                                    ui.small(tr(de, "Profilwechsel nach Stopp", "Stop to change profile"));
+                                }
+                            });
+                        }
+                        Tool::Device => self.device(ui, ctx, de),
+                        Tool::CaptureSetup => self.capture_setup(ui, ctx, de),
+                        Tool::Exposure => self.exposure(ui, ctx, de),
+                        Tool::Fusion => self.fusion(ui, ctx, de),
+                        Tool::MarkerMap => self.marker_map(ui, ctx, de),
+                        Tool::ScanProfiles => self.profiles(ui, ctx, de),
+                        _ => unreachable!("not a scan parameter"),
+                    });
+                }
+            });
+    }
 
-            if armed {
-                status_pill(ui, "ARMED — Press Start on Scanner", STATUS_YELLOW);
-                ui.add_space(5.0);
-            } else if scanning {
-                status_pill(ui, "SCANNING — Press Button to Pause", STATUS_GREEN);
-                ui.add_space(5.0);
-            }
-
+    fn transport(&mut self, ui: &mut egui::Ui, ctx: &mut PanelCtx<'_>, de: bool) {
+        let dev = &ctx.snap.device;
+        let scanning = dev.session_state == ScanSessionState::Scanning;
+        let armed = dev.session_state == ScanSessionState::Paused;
+        let ready = dev.session_state == ScanSessionState::Ready;
+        let has_scans = !ctx.snap.scene.is_empty();
+        let pending = self
+            .live_resolution_draft
+            .is_some_and(|v| v != (dev.live_resolution, dev.manual_mode));
+        card(ui, |ui| {
             if !scanning && !armed {
                 let (label, hover) = if has_scans {
                     (
-                        "Create New Scan",
-                        "Creates a new scan, resets the fusion volume, and arms the scanner; press physical Start on scanner to begin",
+                        tr(de, "Neuen Scan anlegen", "Create New Scan"),
+                        tr(
+                            de,
+                            "Legt einen Scan an, setzt das Fusionsvolumen zurück und aktiviert den Scanner. Zum Start die Scannertaste drücken.",
+                            "Creates a new scan, resets the fusion volume, and arms the scanner; press physical Start on scanner to begin",
+                        ),
                     )
                 } else {
                     (
-                        "Arm Scanner",
-                        "Starts camera preview & hardware buttons with laser OFF; press physical Start on Raptor to scan",
+                        tr(de, "Scanner aktivieren", "Arm Scanner"),
+                        tr(
+                            de,
+                            "Startet die beleuchtete Vorschau. Vor dem Start auf IR1/IR2 warten.",
+                            "Starts illuminated aiming preview; wait for IR1/IR2 before pressing Start",
+                        ),
                     )
                 };
-                if primary_button(ui, label, ready && dev.connected)
+                if primary_button(ui, label, ready && dev.connected && !pending)
                     .on_hover_text(hover)
                     .clicked()
                 {
                     ctx.commands.push(UiCommand::Capture(CaptureCmd::StartScan));
                 }
             } else {
-                ui.columns(if scanning { 2 } else { 1 }, |cols| {
+                ui.columns(2, |cols| {
                     if scanning {
                         if secondary_button(&mut cols[0], "Pause", true).clicked() {
                             ctx.commands.push(UiCommand::Capture(CaptureCmd::PauseScan));
                         }
-                        if danger_button(&mut cols[1], "Stop / Disarm", true).clicked() {
-                            ctx.commands.push(UiCommand::Capture(CaptureCmd::StopScan));
-                        }
-                    } else if danger_button(&mut cols[0], "Disarm Scanner", armed).clicked() {
+                    } else if primary_button(
+                        &mut cols[0],
+                        tr(de, "Scan starten", "Start scan"),
+                        armed && !dev.waiting_for_stereo,
+                    )
+                    .clicked()
+                    {
+                        ctx.commands
+                            .push(UiCommand::Capture(CaptureCmd::ToggleScan));
+                    }
+                    if danger_button(&mut cols[1], tr(de, "Stopp", "Stop"), true)
+                        .on_hover_text(tr(
+                            de,
+                            "Aufnahme beenden und Scanner deaktivieren",
+                            "Stop capture and disarm the scanner",
+                        ))
+                        .clicked()
+                    {
                         ctx.commands.push(UiCommand::Capture(CaptureCmd::StopScan));
                     }
                 });
             }
+            if armed {
+                status_pill(
+                    ui,
+                    if dev.waiting_for_stereo {
+                        tr(de, "Warte auf IR1 / IR2 …", "Waiting for IR1 / IR2 …")
+                    } else {
+                        tr(
+                            de,
+                            "AKTIV · Start am Scanner drücken",
+                            "ARMED — Press Start on Scanner",
+                        )
+                    },
+                    STATUS_YELLOW,
+                );
+                ui.add_space(5.0);
+            } else if scanning {
+                status_pill(
+                    ui,
+                    tr(
+                        de,
+                        "SCAN LÄUFT · Taste zum Pausieren",
+                        "SCANNING — Press Button to Pause",
+                    ),
+                    STATUS_GREEN,
+                );
+                ui.add_space(5.0);
+            }
+
+            if scanning || armed {
+                if ctx.snap.laser_plus {
+                    if dev.scan_mode == ScanMode::BlueLaser7Line && dev.tracking_mode == TrackingMode::Marker
+                        && matches!(dev.live_resolution, scan_api::ResolutionMode::Fixed { .. }) {
+                        ui.small(tr(de, "Laser+ · Nach dem Scan Projekt speichern", "Laser+ · Save the project after scanning"));
+                    } else {
+                        ui.colored_label(STATUS_YELLOW, tr(de, "Laser+ inaktiv · 7 Linien, Marker und festes Raster nötig", "Laser+ inactive · Requires 7 lines, markers and a fixed grid"));
+                    }
+                }
+                if ctx.snap.recording_raw {
+                    ui.small(tr(de, "RAW · Aufnahme läuft", "RAW · Recording"));
+                } else {
+                    ui.colored_label(
+                        STATUS_YELLOW,
+                        tr(de, "Live · Keine RAW-Aufnahme", "Live · No RAW recording"),
+                    );
+                }
+            }
+            if pending {
+                ui.colored_label(
+                    STATUS_YELLOW,
+                    tr(
+                        de,
+                        "Unter Fusion die Auflösung übernehmen oder den Entwurf verwerfen.",
+                        "Apply the resolution in Fusion or discard the draft.",
+                    ),
+                );
+            }
+            if pending && ui.small_button(tr(de, "Entwurf verwerfen", "Discard draft")).clicked() {
+                self.live_resolution_draft = None;
+            }
+            if dev.session_state == ScanSessionState::Scanning
+                && let scan_api::ResolutionMode::Adaptive { max_mm, .. } = dev.live_resolution
+            {
+                let (label, size) = if dev.detail_active {
+                    ("DETAIL", max_mm * 0.5)
+                } else if dev.manual_mode {
+                    (tr(de, "Grundgröße", "Base size"), max_mm)
+                } else {
+                    (
+                        tr(de, "Adaptiv (WIP) · Basis", "Adaptive (WIP) · Base"),
+                        max_mm,
+                    )
+                };
+                ui.label(
+                    RichText::new(format!("{label} · {size:.3} mm"))
+                        .strong()
+                        .color(if dev.detail_active {
+                            STATUS_GREEN
+                        } else {
+                            TEXT_SECONDARY
+                        }),
+                );
+                if dev.live_adaptive_stats.is_some_and(|s| s.capacity_limited) {
+                    ui.colored_label(
+                        STATUS_YELLOW,
+                        tr(
+                            de,
+                            "Speicherlimit: Verfeinerung unvollständig",
+                            "Memory limit: refinement incomplete",
+                        ),
+                    );
+                }
+            }
+            if dev.memory_blocked {
+                ui.colored_label(
+                    STATUS_RED,
+                    tr(
+                        de,
+                        "Speicher knapp: Live-Fusion blockiert. RAM freigeben.",
+                        "Low memory: live fusion blocked. Free up RAM.",
+                    ),
+                );
+            }
         });
+    }
 
-        ui.add_space(8.0);
+    fn device(&mut self, ui: &mut egui::Ui, ctx: &mut PanelCtx<'_>, de: bool) {
+        let dev = &ctx.snap.device;
+        ui.add_enabled_ui(!locked(dev), |ui| {
+            card(ui, |ui| {
+                ui.horizontal(|ui| {
+                    section_title(ui, "Scanner");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if icon_button(
+                            ui,
+                            Icon::Settings,
+                            TEXT_MUTED,
+                            tr(
+                                de,
+                                "Scanner: Grundeinstellungen und Tastenbelegung",
+                                "Scanner preferences and button mapping",
+                            ),
+                        )
+                        .clicked()
+                        {
+                            self.request_settings = true;
+                        }
+                        if icon_button(
+                            ui,
+                            Icon::Refresh,
+                            TEXT_MUTED,
+                            tr(de, "USB-Scanner aktualisieren", "Refresh USB scanner"),
+                        )
+                        .clicked()
+                        {
+                            ctx.commands
+                                .push(UiCommand::Capture(CaptureCmd::RefreshDevice));
+                        }
+                        ui.label(
+                            RichText::new(format!(
+                                "FW {} · {}M",
+                                dev.firmware_version, dev.usb_speed_mbps
+                            ))
+                            .monospace()
+                            .size(10.5)
+                            .color(TEXT_MUTED),
+                        );
+                    });
+                });
 
-        // Card 2: Scan Mode (Blue Light / NIR) + per-mode options below
+                if ctx.snap.available_scanners.len() > 1 {
+                    let selected_label = dev.product_name.clone();
+                    egui::ComboBox::from_id_salt("scanner_selector")
+                        .selected_text(selected_label)
+                        .width(ui.available_width())
+                        .show_ui(ui, |ui| {
+                            for sc in &ctx.snap.available_scanners {
+                                let is_active = dev.active_scanner_id.as_ref() == Some(&sc.id);
+                                let label = if sc.verified {
+                                    format!("{} ({})", sc.product_name, sc.driver_id)
+                                } else {
+                                    format!(
+                                        "{} ({}, {})",
+                                        sc.product_name,
+                                        sc.driver_id,
+                                        tr(de, "ungeprüft", "unverified")
+                                    )
+                                };
+                                if ui.selectable_label(is_active, label).clicked() && !is_active {
+                                    ctx.commands.push(UiCommand::Capture(
+                                        CaptureCmd::SelectScanner(sc.id.clone()),
+                                    ));
+                                }
+                            }
+                        });
+                } else {
+                    ui.label(
+                        RichText::new(&dev.product_name)
+                            .strong()
+                            .size(13.0)
+                            .color(TEXT_SECONDARY),
+                    );
+                }
+                ui.small(tr(
+                    de,
+                    "Automatisches Geräteprofil nach Firmware",
+                    "Automatic device profile based on firmware",
+                ));
+                self.calibrations.picker(ui, ctx.snap, ctx.commands);
+            });
+        });
+        if locked(dev) {
+            ui.small(tr(
+                de,
+                "Zum Konfigurieren Aufnahme beenden",
+                "Stop capture before changing devices or settings",
+            ));
+        }
+    }
+
+    fn capture_setup(&mut self, ui: &mut egui::Ui, ctx: &mut PanelCtx<'_>, de: bool) {
+        let dev = &ctx.snap.device;
         card(ui, |ui| {
-            section_title(ui, "Scan Mode");
+            section_title(ui, tr(de, "Scanmodus", "Scan Mode"));
             ui.add_space(3.0);
             let caps = &dev.capabilities;
             let editable = matches!(
@@ -769,7 +771,10 @@ impl ScanPanel {
             let supports_nir = caps.supported_modes.contains(&ScanMode::NirStructuredLight)
                 || caps.supported_modes.contains(&ScanMode::NirBinned);
             if supports_blue {
-                mode_opts.push((PrimaryScanMode::BlueLight, "Blue Light"));
+                mode_opts.push((
+                    PrimaryScanMode::BlueLight,
+                    tr(de, "Blaulicht", "Blue Light"),
+                ));
             }
             if supports_nir {
                 mode_opts.push((PrimaryScanMode::Nir, "NIR"));
@@ -785,48 +790,72 @@ impl ScanPanel {
                 }
 
                 ui.add_space(6.0);
-                ui.label(RichText::new("Options").size(10.5).color(TEXT_MUTED));
+                ui.label(RichText::new(tr(de, "Optionen", "Options")).size(10.5).color(TEXT_MUTED));
                 ui.add_space(2.0);
 
-                match self.primary_mode {
-                    PrimaryScanMode::BlueLight => {
                         if ui
-                            .checkbox(&mut self.use_markers, "Use Markers")
-                            .on_hover_text("Uncheck to scan without markers (geometry tracking)")
+                            .checkbox(&mut self.use_markers, tr(de, "Marker verwenden", "Use Markers"))
+                            .on_hover_text(tr(de, "Für geometrisches Tracking ohne Marker abwählen", "Uncheck to scan without markers (geometry tracking)"))
                             .changed()
                         {
                             changed = true;
+                        }
+                match self.primary_mode {
+                    PrimaryScanMode::BlueLight => {
+                        if dev.scan_mode == ScanMode::BlueLaser7Line && dev.driver_id == "creality-raptor" {
+                            let mut marker_light = dev.blue_marker_light;
+                            let mut mask = dev.blue_line_mask;
+                            ui.label(tr(de, "Blaue Markerbeleuchtung · experimentell", "Blue marker light · experimental"));
+                            if let Some(value) = segmented_pills(ui, marker_light,
+                                &[(None, "Auto"), (Some(true), tr(de, "Ein", "On")), (Some(false), tr(de, "Aus", "Off"))]) {
+                                marker_light = value;
+                            }
+                            if self.use_markers && marker_light == Some(false) {
+                                ui.small(tr(de, "Aus kann die Markerverfolgung verhindern. Auto folgt der Markeroption.", "Off can prevent marker tracking. Auto follows Use Markers."));
+                            }
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(tr(de, "Scanlinien", "Scan lines"));
+                                if ui.selectable_label(mask == 127, tr(de, "Alle", "All")).clicked() { mask = 127; }
+                                if ui.selectable_label(mask == 8, tr(de, "Mitte (4)", "Center (4)")).clicked() { mask = 8; }
+                            });
+                            ui.horizontal_wrapped(|ui| {
+                                for i in 0..7 {
+                                    let bit = 1u8 << i;
+                                    if ui.selectable_label(mask & bit != 0, (i + 1).to_string()).clicked() {
+                                        mask = if mask == 127 || mask == bit {
+                                            bit
+                                        } else { mask ^ bit };
+                                    }
+                                }
+                            });
+                            ui.small(tr(de, "Softwarefilter nur für Vorschau und Fusion. Alle 7 Linien bleiben für das Tracking aktiv.", "Software filter: preview and fusion only. All 7 lines still project and support tracking."));
+                            if (mask, marker_light) != (dev.blue_line_mask, dev.blue_marker_light) {
+                                ctx.commands.push(UiCommand::Capture(CaptureCmd::SetBlueOptions { mask, marker_light }));
+                            }
                         }
                         if caps
                             .supported_modes
                             .contains(&ScanMode::BlueLaserCrossLines)
                             && ui
-                                .checkbox(&mut self.cross_lines, "Cross-Line Laser")
+                                .checkbox(&mut self.cross_lines, tr(de, "Kreuzlinienlaser", "Cross-Line Laser"))
                                 .changed()
                         {
                             changed = true;
                         }
                     }
                     PrimaryScanMode::Nir => {
-                        if ui
-                            .checkbox(&mut self.use_markers, "Use Markers")
-                            .on_hover_text("Uncheck to scan without markers (geometry tracking)")
-                            .changed()
-                        {
-                            changed = true;
-                        }
                         if caps.supported_modes.contains(&ScanMode::NirBinned)
                             && ui
-                                .checkbox(&mut self.nir_binned, "Binned Resolution (Faster)")
-                                .on_hover_text("960×600 binned NIR mode for higher frame rate")
+                                .checkbox(&mut self.nir_binned, tr(de, "Reduzierte Auflösung (schneller)", "Binned Resolution (Faster)"))
+                                .on_hover_text(tr(de, "NIR mit 960×600 Pixeln für höhere Bildrate", "960×600 binned NIR mode for higher frame rate"))
                                 .changed()
                         {
                             changed = true;
                         }
                         if caps.has_rgb
                             && ui
-                                .checkbox(&mut self.color_mapping, "Color Mapping")
-                                .on_hover_text("Capture synchronized RGB texture color")
+                                .checkbox(&mut self.color_mapping, tr(de, "Farbzuordnung", "Color Mapping"))
+                                .on_hover_text(tr(de, "Synchrone RGB-Textur aufnehmen", "Capture synchronized RGB texture color"))
                                 .changed()
                         {
                             changed = true;
@@ -840,26 +869,28 @@ impl ScanPanel {
             if !editable {
                 ui.add_space(2.0);
                 ui.label(
-                    RichText::new("Disarm scanner to change mode or options")
-                        .size(10.0)
-                        .italics()
-                        .color(TEXT_MUTED),
+                    RichText::new(tr(
+                        de,
+                        "Zum Ändern der Optionen Scanner deaktivieren",
+                        "Disarm scanner to change mode or options",
+                    ))
+                    .size(10.0)
+                    .italics()
+                    .color(TEXT_MUTED),
                 );
             }
         });
+    }
 
-        ui.add_space(8.0);
-
-        // Card 3: Sensor & Optics
+    fn exposure(&mut self, ui: &mut egui::Ui, ctx: &mut PanelCtx<'_>, de: bool) {
+        let dev = &ctx.snap.device;
         card(ui, |ui| {
-            ui.horizontal(|ui| {
-                section_title(ui, "Sensor & Optics");
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let mut auto_exp = dev.auto_exposure;
+            section_title(ui, tr(de, "Sensor und Optik", "Sensor & Optics"));
+            ui.horizontal_wrapped(|ui|{                    let mut auto_exp = dev.auto_exposure;
                     if ui
                         .checkbox(&mut auto_exp, "Auto")
                         .on_hover_text(
-                            "Automatically adjust exposure and gain from live IR brightness; uncheck for manual control",
+                            tr(de, "Belichtung und Verstärkung automatisch nach IR-Helligkeit regeln. Für manuelle Steuerung abwählen.", "Automatically adjust exposure and gain from live IR brightness; uncheck for manual control"),
                         )
                         .changed()
                     {
@@ -877,7 +908,7 @@ impl ScanPanel {
                     if ui
                         .add(green_btn)
                         .on_hover_text(
-                            "One-shot Auto Exposure (Pentax Green Button): meter once from live camera and lock in manual mode",
+                            tr(de, "Einmal automatisch belichten und die Werte manuell beibehalten", "One-shot Auto Exposure (Pentax Green Button): meter once from live camera and lock in manual mode"),
                         )
                         .clicked()
                     {
@@ -886,16 +917,15 @@ impl ScanPanel {
                     }
                     ui.checkbox(&mut self.photo_units, "1/s·ISO")
                         .on_hover_text(
-                            "Toggle between photo units (1/x s, ISO) and raw sensor units (µs, ×)",
+                            tr(de, "Zwischen Fotoeinheiten (1/x s, ISO) und Sensorwerten (µs, ×) wechseln", "Toggle between photo units (1/x s, ISO) and raw sensor units (µs, ×)"),
                         );
                 });
-            });
             ui.add_space(2.0);
             let photo_units = self.photo_units;
             ui.add_enabled_ui(!dev.auto_exposure, |ui| {
                 let (exp_min, exp_max) = dev.capabilities.exposure_range_us;
                 let mut exposure = dev.exposure_us;
-                if exposure_slider(ui, &mut exposure, exp_min, exp_max, photo_units) {
+                if exposure_slider(ui, &mut exposure, exp_min, exp_max, photo_units, de) {
                     let now = std::time::Instant::now();
                     let due = self.last_exposure_sent.is_none_or(|(prev, t)| {
                         prev != exposure && now.duration_since(t).as_millis() >= 60
@@ -910,7 +940,7 @@ impl ScanPanel {
                 if gain_max > gain_min {
                     ui.add_space(3.0);
                     let mut gain = dev.gain;
-                    if gain_slider(ui, &mut gain, gain_min, gain_max, photo_units) {
+                    if gain_slider(ui, &mut gain, gain_min, gain_max, photo_units, de) {
                         let now = std::time::Instant::now();
                         let due = self.last_gain_sent.is_none_or(|(prev, t)| {
                             prev != gain && now.duration_since(t).as_millis() >= 60
@@ -923,8 +953,12 @@ impl ScanPanel {
                     }
                 }
                 ui.add_space(3.0);
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Quick").size(10.5).color(TEXT_MUTED));
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(tr(de, "Schnellwahl", "Quick"))
+                            .size(10.5)
+                            .color(TEXT_MUTED),
+                    );
                     let quick = if photo_units {
                         [
                             ("1/667 s", 1500u32, 1000u32),
@@ -935,7 +969,7 @@ impl ScanPanel {
                         [
                             ("1.5 ms", 1500u32, 1000u32),
                             ("3.0 ms", 3000, 1000),
-                            ("Dark", 6000, 6000),
+                            (tr(de, "Dunkel", "Dark"), 6000, 6000),
                         ]
                     };
                     for (label, us, g) in quick {
@@ -958,11 +992,17 @@ impl ScanPanel {
                 ui.add_space(4.0);
                 let mut led_idx = usize::from(dev.white_led_level.min(4));
                 let led_label = if led_idx == 0 {
-                    "Off".to_string()
+                    tr(de, "Aus", "Off").to_string()
                 } else {
-                    format!("Level {led_idx} / 4")
+                    format!("{} {led_idx} / 4", tr(de, "Stufe", "Level"))
                 };
-                if labeled_stepped_slider(ui, "White LEDs", &mut led_idx, 4, led_label) {
+                if labeled_stepped_slider(
+                    ui,
+                    tr(de, "Weiße LEDs", "White LEDs"),
+                    &mut led_idx,
+                    4,
+                    led_label,
+                ) {
                     ctx.commands
                         .push(UiCommand::Capture(CaptureCmd::SetWhiteLedLevel(
                             led_idx as u8,
@@ -971,10 +1011,14 @@ impl ScanPanel {
             }
             if dev.auto_exposure {
                 ui.label(
-                    RichText::new("Auto-exposure active — sliders mirror live exposure & gain")
-                        .size(10.5)
-                        .italics()
-                        .color(TEXT_MUTED),
+                    RichText::new(tr(
+                        de,
+                        "Automatik aktiv – Regler zeigen aktuelle Belichtung und Verstärkung",
+                        "Auto-exposure active — sliders mirror live exposure & gain",
+                    ))
+                    .size(10.5)
+                    .italics()
+                    .color(TEXT_MUTED),
                 );
             }
             ui.add_space(2.0);
@@ -982,77 +1026,755 @@ impl ScanPanel {
                 match dev.exposure_hint {
                     scan_api::ExposureHint::TooDark => {
                         ui.label(
-                            RichText::new("Too dark — increase exposure or gain")
-                                .size(10.5)
-                                .color(STATUS_YELLOW),
+                            RichText::new(tr(
+                                de,
+                                "Zu dunkel – Belichtung oder Verstärkung erhöhen",
+                                "Too dark — increase exposure or gain",
+                            ))
+                            .size(10.5)
+                            .color(STATUS_YELLOW),
                         );
                     }
                     scan_api::ExposureHint::TooBright => {
                         ui.label(
-                            RichText::new("Overexposed — decrease exposure or gain")
-                                .size(10.5)
-                                .color(STATUS_RED),
+                            RichText::new(tr(
+                                de,
+                                "Überbelichtet – Belichtung oder Verstärkung verringern",
+                                "Overexposed — decrease exposure or gain",
+                            ))
+                            .size(10.5)
+                            .color(STATUS_RED),
                         );
                     }
                     scan_api::ExposureHint::Optimal => {}
                 }
             }
-            ui.add_space(6.0);
-            if secondary_button(ui, "Live Setup & Presets…", true)
-                .on_hover_text(
-                    "Open floating window for Marker/Laser sensitivity, Exposure, Voxel size & custom Presets",
-                )
-                .clicked()
+        });
+    }
+
+    fn profiles(&mut self, ui: &mut egui::Ui, ctx: &mut PanelCtx<'_>, de: bool) {
+        let dev = &ctx.snap.device;
+        card(ui, |ui| {
+            section_title(ui, tr(de, "Scanvorlagen", "Scan Presets"));
+            ui.add_space(3.0);
+            if self.selected_preset >= self.presets.presets.len() {
+                self.selected_preset = 0;
+            }
+            let current_name = self
+                .presets
+                .presets
+                .get(self.selected_preset)
+                .map_or("Standard", |p| preset_name(p, de))
+                .to_string();
+            ui.add_enabled_ui(!locked(dev), |ui| {
+                ui.horizontal(|ui| {
+                    egui::ComboBox::from_id_salt("scan_preset_combo")
+                        .width(ui.available_width() - 96.0)
+                        .selected_text(&current_name)
+                        .show_ui(ui, |ui| {
+                            for (idx, p) in self.presets.presets.iter().enumerate() {
+                                let label = if p.builtin {
+                                    preset_name(p, de).to_owned()
+                                } else {
+                                    match p.ram {
+                                        PresetRam::Keep => format!("★ {}", p.name),
+                                        PresetRam::Auto => format!("★ {} · RAM: Auto", p.name),
+                                        PresetRam::Manual(mb) => format!("★ {} · {mb} MiB", p.name),
+                                    }
+                                };
+                                if ui
+                                    .selectable_value(&mut self.selected_preset, idx, label)
+                                    .clicked()
+                                    && !p.needs_confirmation(dev)
+                                {
+                                    Self::apply_preset(p, dev, ctx.commands);
+                                }
+                            }
+                        });
+                    if ui.button(tr(de, "Übernehmen", "Apply")).clicked()
+                        && let Some(p) = self.presets.presets.get(self.selected_preset)
+                    {
+                        Self::apply_preset(p, dev, ctx.commands);
+                    }
+                });
+            });
+            if locked(dev) {
+                ui.small(tr(
+                    de,
+                    "Aufnahme beenden, um Vorlagen anzuwenden.",
+                    "Stop capture to apply presets.",
+                ));
+            } else if self
+                .presets
+                .presets
+                .get(self.selected_preset)
+                .is_some_and(|p| p.needs_confirmation(dev))
             {
-                self.tuning_window_open = !self.tuning_window_open;
+                ui.small(tr(
+                    de,
+                    "Diese Vorlage aktiviert RAM-Auto. Mit Übernehmen bestätigen.",
+                    "This preset switches to automatic RAM. Confirm with Apply.",
+                ));
+            }
+
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let is_custom = self
+                    .presets
+                    .presets
+                    .get(self.selected_preset)
+                    .is_some_and(|p| !p.builtin);
+                let btn_space = if is_custom { 150.0 } else { 85.0 };
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.new_preset_name)
+                        .hint_text(tr(de, "Vorlagenname …", "Preset name (e.g. 3D-Spray)…"))
+                        .desired_width((ui.available_width() - btn_space).max(80.0)),
+                );
+                if ui
+                    .add_enabled(
+                        !self.new_preset_name.trim().is_empty(),
+                        egui::Button::new(tr(de, "Speichern", "Save")),
+                    )
+                    .clicked()
+                {
+                    let preset = ScanPreset {
+                        name: self.new_preset_name.trim().to_string(),
+                        builtin: false,
+                        auto_exposure: dev.auto_exposure,
+                        exposure_us: dev.exposure_us,
+                        gain: dev.gain,
+                        noise_filter: dev.noise_filter,
+                        ram: if dev.fusion_ram_auto {
+                            PresetRam::Auto
+                        } else {
+                            PresetRam::Manual(dev.fusion_ram_mb)
+                        },
+                        reserve_pct: dev.reserve_pct,
+                        tuning: dev.tuning,
+                        mesh_resolution: ctx.snap.mesh_resolution,
+                    };
+                    let saved_name = preset.name.clone();
+                    self.presets.save_custom(preset);
+                    if let Some(pos) = self
+                        .presets
+                        .presets
+                        .iter()
+                        .position(|p| !p.builtin && p.name == saved_name)
+                    {
+                        self.selected_preset = pos;
+                    }
+                    self.new_preset_name.clear();
+                }
+                if is_custom
+                    && ui
+                        .button(RichText::new(tr(de, "Löschen", "Del")).color(STATUS_RED))
+                        .on_hover_text(tr(
+                            de,
+                            "Eigene Vorlage löschen",
+                            "Delete selected custom preset",
+                        ))
+                        .clicked()
+                {
+                    let del_name = current_name.clone();
+                    self.presets.delete_custom(&del_name);
+                    self.selected_preset = 0;
+                }
+            });
+            ui.add_space(6.0);
+            if secondary_button(
+                ui,
+                tr(de, "Auf Standard zurücksetzen", "Reset to Defaults"),
+                !locked(dev),
+            )
+            .clicked()
+            {
+                let def = ScanPreset::builtins().into_iter().next().unwrap();
+                Self::apply_preset(&def, dev, ctx.commands);
+                self.selected_preset = 0;
             }
         });
+    }
 
-        self.show_tuning_window(ui.ctx(), ctx);
+    fn fusion(&mut self, ui: &mut egui::Ui, ctx: &mut PanelCtx<'_>, de: bool) {
+        let dev = &ctx.snap.device;
+        card(ui, |ui| {
+            section_title(ui, "Live Fusion");
+            use scan_api::{AdaptiveRange, ResolutionMode};
+            let locked = locked(dev);
+            let current = dev.live_resolution;
+            let applied = (current, dev.manual_mode);
+            let (mut draft, mut manual) = self
+                .live_resolution_draft
+                .filter(|_| !locked)
+                .unwrap_or(applied);
+            ui.add_enabled_ui(!locked, |ui| {
+                ui.horizontal(|ui| {
+                    if ui
+                        .selectable_label(
+                            matches!(draft, ResolutionMode::Fixed { .. }),
+                            tr(de, "Fix", "Fixed"),
+                        )
+                        .clicked()
+                        && !matches!(draft, ResolutionMode::Fixed { .. })
+                    {
+                        manual = false;
+                        draft = ResolutionMode::Fixed {
+                            voxel_mm: dev.tuning.live_voxel_mm,
+                        };
+                    }
+                    if ui
+                        .selectable_label(manual, tr(de, "Manuell", "Manual"))
+                        .clicked()
+                        && !manual
+                    {
+                        manual = true;
+                        let max_mm = match draft {
+                            ResolutionMode::Fixed { voxel_mm } => voxel_mm,
+                            ResolutionMode::Adaptive { max_mm, .. } => max_mm,
+                        }
+                        .max(2.0 * scan_api::resolution::MIN_VOXEL_MM);
+                        draft = ResolutionMode::Adaptive {
+                            min_mm: max_mm * 0.5,
+                            max_mm,
+                        };
+                    }
+                    let auto = !manual && matches!(draft, ResolutionMode::Adaptive { .. });
+                    if ui
+                        .selectable_label(auto, tr(de, "Adaptiv (WIP)", "Adaptive (WIP)"))
+                        .clicked()
+                        && !auto
+                    {
+                        manual = false;
+                        let AdaptiveRange { min_mm, max_mm } = AdaptiveRange::default();
+                        draft = ResolutionMode::Adaptive { min_mm, max_mm };
+                    }
+                });
+                let range = scan_api::resolution::MIN_VOXEL_MM..=scan_api::resolution::MAX_VOXEL_MM;
+                let mut valid = true;
+                match &mut draft {
+                    ResolutionMode::Fixed { voxel_mm } => {
+                        ui.small(tr(
+                            de,
+                            "Voxelgröße für die Live-Aufnahme",
+                            "Live capture voxel size",
+                        ));
+                        ui.horizontal_wrapped(|ui| {
+                            live_voxel_slider(ui, voxel_mm, ctx.commands);
+                            fixed_voxel_input(ui, voxel_mm, ctx.commands);
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            for mm in [0.02_f32, 0.05, 0.10, 0.20, 0.50] {
+                                if ui
+                                    .selectable_label(*voxel_mm == mm, format!("{mm:.2}"))
+                                    .clicked()
+                                {
+                                    *voxel_mm = mm;
+                                    set_fixed_live(mm, ctx.commands);
+                                }
+                            }
+                            ui.small("mm");
+                        });
+                        if *voxel_mm < scan_api::resolution::EXPERIMENTAL_BELOW_MM {
+                            ui.small(tr(
+                                de,
+                                "Unter 0,10 mm experimentell.",
+                                "Below 0.10 mm is experimental.",
+                            ));
+                        }
+                    }
+                    ResolutionMode::Adaptive { min_mm, max_mm } if manual => {
+                        let lo = scan_api::resolution::MIN_VOXEL_MM;
+                        let hi = scan_api::resolution::MAX_VOXEL_MM;
+                        if ui
+                            .add(
+                                egui::DragValue::new(max_mm)
+                                    .custom_parser(parse_mm)
+                                    .range(2.0 * lo..=hi)
+                                    .speed(0.01)
+                                    .suffix(" mm")
+                                    .max_decimals(3)
+                                    .prefix(tr(de, "Grundgröße: ", "Base size: ")),
+                            )
+                            .changed()
+                        {
+                            *min_mm = *max_mm * 0.5;
+                        }
+                        if ui
+                            .add(
+                                egui::DragValue::new(min_mm)
+                                    .custom_parser(parse_mm)
+                                    .range(lo..=hi * 0.5)
+                                    .speed(0.005)
+                                    .suffix(" mm")
+                                    .max_decimals(3)
+                                    .prefix(tr(de, "Detailgröße: ", "Detail size: ")),
+                            )
+                            .changed()
+                        {
+                            *max_mm = *min_mm * 2.0;
+                        }
+                        ui.small(tr(
+                            de,
+                            "Gekoppelt 2:1 · Taste unter Scanner ⚙ → Voxel: Umschalten belegen.",
+                            "Linked 2:1 · Assign the voxel toggle in scanner settings.",
+                        ));
+                    }
+                    ResolutionMode::Adaptive { min_mm, max_mm } => {
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::DragValue::new(min_mm)
+                                    .custom_parser(parse_mm)
+                                    .range(range.clone())
+                                    .speed(0.01)
+                                    .suffix(" mm")
+                                    .max_decimals(3)
+                                    .prefix("Min: "),
+                            );
+                            ui.add(
+                                egui::DragValue::new(max_mm)
+                                    .custom_parser(parse_mm)
+                                    .range(range)
+                                    .speed(0.01)
+                                    .suffix(" mm")
+                                    .max_decimals(3)
+                                    .prefix("Max: "),
+                            );
+                        });
+                        match (AdaptiveRange {
+                            min_mm: *min_mm,
+                            max_mm: *max_mm,
+                        })
+                        .two_level_mm()
+                        {
+                            Ok((fine, coarse)) => {
+                                ui.small(if de {
+                                    format!("Rasterstufen: {fine:.3} / {coarse:.3} mm")
+                                } else {
+                                    format!("Grid levels: {fine:.3} / {coarse:.3} mm")
+                                });
+                            }
+                            Err(_) => {
+                                valid = false;
+                                ui.small(tr(
+                                    de,
+                                    "Max. muss mindestens doppelt so groß sein wie Min.",
+                                    "Maximum must be at least twice the minimum.",
+                                ));
+                            }
+                        }
+                    }
+                }
+                if (draft, manual) != applied
+                    && ui
+                        .add_enabled(valid, egui::Button::new(tr(de, "Übernehmen", "Apply")))
+                        .clicked()
+                {
+                    let cmd = match draft {
+                        ResolutionMode::Adaptive { max_mm, .. } if manual => {
+                            CaptureCmd::SetManualResolution(max_mm)
+                        }
+                        _ => CaptureCmd::SetLiveResolution(draft),
+                    };
+                    ctx.commands.push(UiCommand::Capture(cmd));
+                }
+            });
+            self.live_resolution_draft =
+                (!locked && (draft, manual) != applied).then_some((draft, manual));
+            if locked {
+                ui.small(tr(
+                    de,
+                    "Voxelgrößen, Speicher und Filter vor dem Scharfschalten einstellen.",
+                    "Set voxel sizes, memory and filter before arming.",
+                ));
+            }
+            if let Some(stats) = dev.live_adaptive_stats {
+                ui.small(if de {
+                    format!(
+                        "Aktiv: {} grobe Zellen ({:.3} mm), {} feine Zellen ({:.3} mm)",
+                        stats.coarse_cells, stats.coarse_mm, stats.fine_cells, stats.fine_mm
+                    )
+                } else {
+                    format!(
+                        "Active: {} coarse cells ({:.3} mm), {} fine cells ({:.3} mm)",
+                        stats.coarse_cells, stats.coarse_mm, stats.fine_cells, stats.fine_mm
+                    )
+                });
+                ui.small(if de {
+                    format!(
+                        "Letzter Fusionsframe: {} übernommen, {} redundant · Cache: {} Punkte",
+                        stats.retained_points, stats.reduced_points, stats.cached_points
+                    )
+                } else {
+                    format!(
+                        "Last fusion frame: {} retained, {} redundant · Cache: {} points",
+                        stats.retained_points, stats.reduced_points, stats.cached_points
+                    )
+                });
+                if stats.shift_rejections > 0 {
+                    ui.small(if de { format!("Registrierung prüfen: {} Frames wegen gemeinsamem Flächenversatz nicht fusioniert.",stats.shift_rejections)} else { format!("Check registration: {} frames not fused due to shared surface shift.",stats.shift_rejections)});
+                }
+                if stats.capacity_limited {
+                    ui.small(tr(de, "Adaptives Budget erreicht: Live-Fusion kann unvollständig sein. Raw-Aufzeichnung ist davon unabhängig.", "Adaptive budget reached: live fusion may be incomplete. RAW capture is unaffected."));
+                }
+            }
+            if matches!(current, ResolutionMode::Adaptive { .. }) {
+                #[cfg(feature = "experimental-t14")]
+                {
+                    use crate::interaction::VoxelDisplay;
+                    let mut live = ctx.interaction.voxel_display == VoxelDisplay::Live;
+                    if ui
+                        .checkbox(
+                            &mut live,
+                            tr(de, "Live-Voxel im 3D-View", "Live voxels in 3D view"),
+                        )
+                        .changed()
+                    {
+                        ctx.interaction.voxel_display = if live {
+                            VoxelDisplay::Live
+                        } else {
+                            VoxelDisplay::Off
+                        };
+                    }
+                    if live {
+                        ui.small(tr(de, "Stichprobe: Gold = grob, Türkis = fein. Maus über Zellmitte für Diagnose der Basisregion.", "Sample: gold = coarse, turquoise = fine. Hover over cell centers for base region diagnostics."));
+                        if secondary_button(
+                            ui,
+                            tr(de, "Voxel-Detailzoom", "Voxel detail zoom"),
+                            dev.live_voxels.is_some(),
+                        )
+                        .clicked()
+                        {
+                            ctx.interaction.focus_voxels = true;
+                        }
+                    }
+                }
+            }
+            ui.separator();
+            ui.add_enabled_ui(!locked, |ui| {
+                use scan_api::NoiseFilter;
+                let mut automatic = dev.fusion_ram_auto;
+                let mut manual_mb = dev.fusion_ram_mb;
+                let mut reserve_pct = dev.reserve_pct;
+                ui.horizontal(|ui| {
+                    ui.label(tr(de, "Speicher", "Memory"));
+                    ui.selectable_value(&mut automatic, true, "Auto");
+                    ui.selectable_value(&mut automatic, false, tr(de, "Manuell", "Manual"));
+                });
+                if !automatic {
+                    ui.horizontal(|ui| {
+                        ui.label(tr(de, "Volumenlimit", "Volume limit"));
+                        ui.add(
+                            egui::DragValue::new(&mut manual_mb)
+                                .clamp_existing_to_range(false)
+                                .range(scan_api::FUSION_RAM_MIN_MB..=scan_api::FUSION_RAM_MAX_MB)
+                                .speed(64)
+                                .suffix(" MiB"),
+                        );
+                    });
+                }
+                ui.add(
+                    egui::Slider::new(&mut reserve_pct, 10..=40)
+                        .clamping(egui::SliderClamping::Edits)
+                        .suffix(" %")
+                        .text("Reserve"),
+                );
+                if !locked
+                    && (automatic, manual_mb, reserve_pct)
+                        != (dev.fusion_ram_auto, dev.fusion_ram_mb, dev.reserve_pct)
+                {
+                    ctx.commands
+                        .push(UiCommand::Capture(CaptureCmd::SetMemoryPolicy {
+                            automatic,
+                            manual_mb,
+                            reserve_pct,
+                        }));
+                }
+                let mut filter = dev.noise_filter;
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(tr(de, "Rauschfilter", "Noise filter"));
+                    for option in [
+                        NoiseFilter::Off,
+                        NoiseFilter::Classic,
+                        NoiseFilter::Adaptive,
+                        NoiseFilter::Strict,
+                    ] {
+                        ui.selectable_value(&mut filter, option, filter_name(option, de));
+                    }
+                });
+                if !locked && filter != dev.noise_filter {
+                    ctx.commands
+                        .push(UiCommand::Capture(CaptureCmd::SetNoiseFilter(filter)));
+                }
+            });
+            ui.small(if de {
+                format!(
+                    "Volumenbudget: {} MiB · Verfügbar: {} MiB · Prozess (RSS): {} MiB",
+                    dev.volume_budget_mb, dev.available_mb, dev.process_rss_mb
+                )
+            } else {
+                format!(
+                    "Volume budget: {} MiB · Available: {} MiB · Process (RSS): {} MiB",
+                    dev.volume_budget_mb, dev.available_mb, dev.process_rss_mb
+                )
+            });
+            ui.small(tr(
+                de,
+                "Das Volumenbudget begrenzt nicht den gesamten Prozess. Raw bleibt unverändert.",
+                "The volume budget does not limit the entire process. RAW is unchanged.",
+            ));
+        });
 
         ui.add_space(8.0);
-
-        // Card 4: Fusion Volume Settings
-        collapsible_card(ui, "scan_fusion_settings", "Fusion Settings", true, |ui| {
-            let mut ram_mb = dev.fusion_ram_mb;
+        card(ui, |ui| {
+            section_title(
+                ui,
+                tr(
+                    de,
+                    "Marker-Empfindlichkeit (live)",
+                    "Marker Sensitivity (Live)",
+                ),
+            );
+            ui.label(
+                RichText::new(tr(
+                    de,
+                    "Höhere Werte unterdrücken falsche Marker auf glänzenden Teilen.",
+                    "Higher = stricter (suppresses false markers on shiny parts)",
+                ))
+                .size(10.5)
+                .color(TEXT_MUTED),
+            );
+            let mut tuning = dev.tuning;
+            let mut tuning_changed = false;
+            let mut m_min = u32::from(tuning.marker_threshold_min);
             if labeled_slider(
                 ui,
-                "Volume RAM",
-                &mut ram_mb,
-                scan_api::FUSION_RAM_MIN_MB..=scan_api::FUSION_RAM_MAX_MB,
-                |mb| {
-                    let vox_m = scan_api::max_voxels_for_ram_mb(mb) as f32 / 1_000_000.0;
-                    if mb >= 1024 {
-                        format!("{:.1} GB ({vox_m:.1}M vox)", mb as f32 / 1024.0)
-                    } else {
-                        format!("{mb} MB ({vox_m:.1}M vox)")
-                    }
-                },
+                tr(de, "Marker: Mindesthelligkeit", "Marker Min Brightness"),
+                &mut m_min,
+                16..=220,
+                |v| format!("{v} DN"),
             ) {
-                ctx.commands
-                    .push(UiCommand::Capture(CaptureCmd::SetFusionRamMb(ram_mb)));
+                tuning.marker_threshold_min = m_min as u8;
+                tuning_changed = true;
             }
-            ui.add_space(4.0);
-            let mut prune = dev.prune_noise_voxels;
-            if ui
-                .checkbox(&mut prune, "Prune Noise Voxels")
-                .on_hover_text(
-                    "Filter and periodically prune isolated single-hit (weight < 2) noise voxels in both live scan and viewport",
-                )
-                .changed()
-            {
+            let mut m_off = u32::from(tuning.marker_threshold_offset);
+            if labeled_slider(
+                ui,
+                tr(de, "Marker: Kontrastversatz", "Marker Contrast Offset"),
+                &mut m_off,
+                4..=80,
+                |v| format!("+{v} DN"),
+            ) {
+                tuning.marker_threshold_offset = m_off as u8;
+                tuning_changed = true;
+            }
+
+            ui.separator();
+
+            // 4. Laser Sensitivity
+            section_title(
+                ui,
+                tr(
+                    de,
+                    "Laser-Empfindlichkeit (live)",
+                    "Laser Sensitivity (Live)",
+                ),
+            );
+            ui.label(
+                RichText::new(tr(
+                    de,
+                    "Niedriger: dunklere Teile erfassen · Höher: weniger Rauschen",
+                    "Lower = captures darker parts · Higher = less noise",
+                ))
+                .size(10.5)
+                .color(TEXT_MUTED),
+            );
+            if labeled_slider(
+                ui,
+                tr(de, "Laser: Mindesthelligkeit", "Laser Min Brightness"),
+                &mut tuning.laser_threshold_min,
+                8..=120,
+                |v| format!("{v} DN"),
+            ) {
+                tuning_changed = true;
+            }
+            if labeled_slider(
+                ui,
+                tr(de, "Laser: Kontrastversatz", "Laser Contrast Offset"),
+                &mut tuning.laser_threshold_offset,
+                4..=40,
+                |v| format!("+{v} DN"),
+            ) {
+                tuning_changed = true;
+            }
+
+            ui.separator();
+
+            if tuning_changed {
                 ctx.commands
-                    .push(UiCommand::Capture(CaptureCmd::SetPruneNoiseVoxels(prune)));
+                    .push(UiCommand::Capture(CaptureCmd::SetDetectionTuning(tuning)));
             }
         });
+    }
 
-        ui.add_space(8.0);
-
-        // Card 5: Collapsible Raw Stream Recording
+    fn diagnostics(&mut self, ui: &mut egui::Ui, ctx: &mut PanelCtx<'_>, de: bool) {
+        let dev = &ctx.snap.device;
+        card(ui, |ui| {
+            section_title(ui, tr(de, "Diagnose", "Diagnostics"));
+            ui.small(if de { format!("IR1 verpasst ≈ {} · Verworfene Puffer {}",
+                    dev.ir1_missing_estimate, dev.rejected_frames)} else { format!("IR1 missed ≈ {} · Rejected buffers {}",
+                    dev.ir1_missing_estimate, dev.rejected_frames)})
+                    .on_hover_text(tr(de, "Schätzung aus Lücken der IR1-Zeitstempel. Mehrere verworfene Puffer pro Belichtung sind möglich. Start und Ende zählen nicht.", "Estimated from gaps between decoded IR1 timestamps. Several rejected camera buffers can belong to one exposure. Startup and shutdown gaps are not estimated."));
+            ui.small(if de { format!("Warteschlange {} · Ungepaart {} · Fusion {}",
+                    dev.dropped_packets, dev.unpaired_frames, dev.skipped_fusion)} else { format!("Queue {} · Unpaired {} · Fusion {}",
+                    dev.dropped_packets, dev.unpaired_frames, dev.skipped_fusion)})
+                    .on_hover_text(tr(de, "Seit Aktivierung: nicht eingereihte Pakete, ungepaarte Stereobilder und übersprungene Fusionen. Überschneidungen sind möglich.", "Since arming: packets not queued, unmatched stereo frames and skipped fusion batches. Counts can overlap."));
+            if let scan_api::ResolutionMode::Fixed { voxel_mm } = dev.live_resolution {
+                ui.small(format!(
+                    "Live Fusion · {} {voxel_mm:.3} mm · {}",
+                    tr(de, "Fix", "Fixed"),
+                    filter_name(dev.noise_filter, de)
+                ));
+            }
+            if !locked(dev) {
+                let ready = dev.session_state == ScanSessionState::Ready;
+                let pending = self
+                    .live_resolution_draft
+                    .is_some_and(|v| v != (dev.live_resolution, dev.manual_mode));
+                if let Some(t) = ctx
+                    .snap
+                    .timelines
+                    .iter()
+                    .find(|t| Some(t.node) == ctx.snap.active_node)
+                {
+                    let epoch = ctx.snap.project_epoch;
+                    let node = t.node;
+                    let idle = ctx.snap.active_job.is_none();
+                    let frame = match self.timeline_draft {
+                        Some((e, id, c, f)) if e == epoch && id == node && c == t.cursor => {
+                            f.min(t.frames)
+                        }
+                        _ => t.cursor,
+                    };
+                    let mut frame = frame;
+                    ui.separator();
+                    ui.strong(tr(de, "Zeitleiste · Messdaten", "Timeline · Measurements"));
+                    ui.small(format!(
+                        "{}: {} / {} · {:.3} mm · {}",
+                        tr(de, "Aktiv", "Active"),
+                        t.cursor,
+                        t.frames,
+                        t.voxel_mm,
+                        filter_name(t.noise, de)
+                    ));
+                    ui.add_enabled(
+                        idle,
+                        egui::Slider::new(&mut frame, 1..=t.frames).text(tr(de, "Schritt", "Step")),
+                    );
+                    let step = &t.steps[frame - 1];
+                    if let Some(detail) = step.laser {
+                        let count: u64 = detail.counts.iter().map(|&n| u64::from(n)).sum();
+                        egui::CollapsingHeader::new(format!("Laser+ · {count} {}", tr(de, "Punkte", "points")))
+                            .id_salt(("laser_step", epoch, node.0)).show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    for (i, n) in detail.counts.iter().enumerate() {
+                                        ui.monospace(format!("L{}: {n}", i + 1));
+                                    }
+                                });
+                                let [x, y, z] = detail.camera_mm;
+                                ui.small(format!("{}: {x:.2} / {y:.2} / {z:.2} mm", tr(de, "Kamera", "Camera")));
+                                if let Some(rms) = detail.marker_rms_mm {
+                                    ui.small(format!("{}: {rms:.3} mm", tr(de, "Marker-RMS", "Marker RMS")));
+                                } else {
+                                    ui.small(tr(de, "Marker-RMS nicht verfügbar", "Marker RMS unavailable"));
+                                }
+                            });
+                    }
+                    if step.parent > 0 {
+                        let dt = step
+                            .timestamp_us
+                            .saturating_sub(t.steps[step.parent - 1].timestamp_us);
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.small_button(tr(de, "← Vorgänger", "← Parent")).clicked() {
+                                frame = step.parent;
+                            }
+                            if (0..=1_000_000).contains(&dt) {
+                                ui.small(format!("+{:.1} ms", dt as f64 / 1000.));
+                            } else {
+                                ui.small(tr(de, "Aufnahmepause", "Capture gap"));
+                            }
+                        });
+                    }
+                    if frame != t.cursor {
+                        ui.colored_label(
+                            STATUS_YELLOW,
+                            tr(
+                                de,
+                                "Reduzierte Vorschau · noch nicht übernommen",
+                                "Reduced preview · not yet applied",
+                            ),
+                        );
+                    }
+                    if t.steps[frame - 1].parent != frame - 1 {
+                        ui.small(if de {
+                            format!("Fortsetzung ab Schritt {}", t.steps[frame - 1].parent)
+                        } else {
+                            format!("Continuing from step {}", t.steps[frame - 1].parent)
+                        });
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add_enabled(
+                                idle && frame != t.cursor,
+                                egui::Button::new(tr(de, "Messstand laden", "Load step")),
+                            )
+                            .clicked()
+                        {
+                            ctx.commands.push(UiCommand::Capture(CaptureCmd::SeekScan {
+                                node,
+                                epoch,
+                                frame,
+                            }));
+                        }
+                        if ui.small_button(tr(de, "Ende", "End")).clicked() {
+                            frame = t.frames;
+                        }
+                        if ui.small_button(tr(de, "Aktuell", "Current")).clicked() {
+                            frame = t.cursor;
+                        }
+                    });
+                    self.timeline_draft = Some((epoch, node, t.cursor, frame));
+                    ui.small(tr(de, "Spätere Messungen bleiben abrufbar. Weiter scannen ergänzt den geladenen Stand.", "Later measurements remain available. Continuing adds to the loaded step."));
+                    let compatible = matches!(dev.live_resolution,scan_api::ResolutionMode::Fixed{voxel_mm} if voxel_mm==t.voxel_mm)
+                        && dev.noise_filter == t.noise
+                        && dev.scan_mode == ScanMode::BlueLaser7Line
+                        && dev.tracking_mode == TrackingMode::Marker;
+                    if !compatible {
+                        ui.colored_label(STATUS_YELLOW,tr(de, "Zum Fortsetzen: 7 Linien, Marker, Raster und Filter wie oben einstellen.", "To continue, use 7 lines, markers and the grid and filter shown above."));
+                    }
+                    if primary_button(
+                        ui,
+                        tr(de, "Weiter scannen · Laser", "Continue scanning · Laser"),
+                        compatible
+                            && ready
+                            && dev.connected
+                            && idle
+                            && !pending
+                            && frame == t.cursor,
+                    )
+                    .clicked()
+                    {
+                        ctx.commands
+                            .push(UiCommand::Capture(CaptureCmd::ContinueScan { node, epoch }));
+                    }
+                    ui.separator();
+                }
+            }
+        });
+        ui.add_space(8.);
         collapsible_card(
             ui,
             "scan_raw_recording",
-            "Raw Stream Recording",
+            tr(de, "RAW-Aufzeichnung", "Raw Stream Recording"),
             false,
             |ui| {
                 ui.horizontal(|ui| {
@@ -1065,16 +1787,17 @@ impl ScanPanel {
                     } else {
                         STATUS_YELLOW
                     };
+                    let label = if ctx.snap.recording_raw {
+                        tr(de, "Stopp", "Stop")
+                    } else {
+                        tr(de, "Aufn.", "Rec")
+                    };
                     if ui
-                        .button(
-                            RichText::new(if ctx.snap.recording_raw {
-                                "Stop"
-                            } else {
-                                "Rec"
-                            })
-                            .color(rec_col)
-                            .strong(),
+                        .add_enabled(
+                            raw_enabled(ctx.snap.device.session_state, ctx.snap.recording_raw),
+                            egui::Button::new(RichText::new(label).color(rec_col).strong()),
                         )
+                        .on_disabled_hover_text(tr(de, "Zuerst Scan starten", "Start a scan first"))
                         .clicked()
                     {
                         let target = if ctx.snap.recording_raw {
@@ -1088,36 +1811,375 @@ impl ScanPanel {
                 });
             },
         );
+    }
 
-        ui.add_space(8.0);
+    fn marker_map(&mut self, ui: &mut egui::Ui, ctx: &mut PanelCtx<'_>, de: bool) {
+        let dev = &ctx.snap.device;
+        card(ui, |ui| {
+            section_title(ui, tr(de, "Globale Markerkarte", "Global Marker Map"));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.markers_path)
+                    .desired_width(ui.available_width()),
+            );
+            ui.add_space(4.0);
+            ui.columns(3, |cols| {
+                if secondary_button(&mut cols[0], tr(de, "Speichern", "Save Map"), true).clicked() {
+                    ctx.commands
+                        .push(UiCommand::Capture(CaptureCmd::SaveGlobalMarkers(
+                            PathBuf::from(&self.markers_path),
+                        )));
+                }
+                if secondary_button(&mut cols[1], tr(de, "Laden", "Load Map"), !locked(dev))
+                    .clicked()
+                {
+                    ctx.commands
+                        .push(UiCommand::Capture(CaptureCmd::LoadGlobalMarkers(
+                            PathBuf::from(&self.markers_path),
+                        )));
+                }
+                if danger_button(&mut cols[2], tr(de, "Löschen", "Reset"), !locked(dev))
+                    .on_hover_text(tr(
+                        de,
+                        "Alle geladenen und gescannten Referenzmarker löschen",
+                        "Clear all loaded / scanned reference markers from memory",
+                    ))
+                    .clicked()
+                {
+                    ctx.commands
+                        .push(UiCommand::Capture(CaptureCmd::ClearGlobalMarkers));
+                }
+            });
+        });
+    }
+}
 
-        // Card 5: Collapsible Global Marker Map
-        collapsible_card(
-            ui,
-            "scan_global_markers",
-            "Global Marker Map",
-            false,
-            |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.markers_path)
-                        .desired_width(ui.available_width()),
+fn raw_enabled(state: ScanSessionState, recording: bool) -> bool {
+    recording || matches!(state, ScanSessionState::Scanning | ScanSessionState::Paused)
+}
+
+#[cfg(test)]
+mod profile_sync_tests {
+    use super::*;
+    #[test]
+    fn raw_requires_session_but_stop_remains_available() {
+        use ScanSessionState::*;
+        for state in [Disconnected, Ready, Scanning, Paused] {
+            assert_eq!(
+                raw_enabled(state, false),
+                matches!(state, Scanning | Paused)
+            );
+            assert!(raw_enabled(state, true));
+        }
+    }
+
+    #[test]
+    fn transport_precedes_all_parameters_or_separate_diagnostics() {
+        let mut panel = ScanPanel::default();
+        for (tool, title) in [
+            (Tool::CaptureMode, "CAPTURE PROFILE"),
+            (Tool::MarkerMap, "GLOBAL MARKER MAP"),
+            (Tool::Device, "SCANNER"),
+            (Tool::CaptureSetup, "SCAN MODE"),
+            (Tool::Exposure, "SENSOR & OPTICS"),
+            (Tool::Fusion, "LIVE FUSION"),
+            (Tool::ScanProfiles, "SCAN PRESETS"),
+            (Tool::ScanDiagnostics, "DIAGNOSTICS"),
+        ] {
+            let mut snap = scan_api::AppStateSnapshot::default();
+            snap.device.session_state = ScanSessionState::Scanning;
+            // Legacy values outside current UI ranges must not trigger writes on display.
+            snap.device.reserve_pct = 0;
+            let mut commands = vec![];
+            let mut output = egui::Context::default().run_ui(Default::default(), |ui| {
+                panel.ui(
+                    ui,
+                    &mut PanelCtx {
+                        snap: &snap,
+                        commands: &mut commands,
+                        fit_node: &mut None,
+                        selected_points: 0,
+                        interaction: &mut Default::default(),
+                    },
+                    tool,
+                    false,
+                    &mut Default::default(),
                 );
-                ui.add_space(4.0);
-                ui.columns(2, |cols| {
-                    if secondary_button(&mut cols[0], "Save Map", true).clicked() {
-                        ctx.commands
-                            .push(UiCommand::Capture(CaptureCmd::SaveGlobalMarkers(
-                                PathBuf::from(&self.markers_path),
-                            )));
-                    }
-                    if secondary_button(&mut cols[1], "Load Map", true).clicked() {
-                        ctx.commands
-                            .push(UiCommand::Capture(CaptureCmd::LoadGlobalMarkers(
-                                PathBuf::from(&self.markers_path),
-                            )));
-                    }
-                });
-            },
+            });
+            output.textures_delta.clear();
+            let labels: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text()),
+                    _ => None,
+                })
+                .collect();
+            assert!(commands.is_empty());
+            assert_eq!(labels.first(), Some(&"Pause"));
+            assert_eq!(labels.get(1), Some(&"Stop"));
+            assert!(labels.contains(&title), "{tool:?}: {labels:?}");
+            // The noise filter also has a Classic option. Check the profile row as a unit.
+            assert_eq!(
+                labels.windows(3).any(|w| w == ["Classic", "Laser+", "High-End"]),
+                tool != Tool::ScanDiagnostics
+            );
+            for heading in [
+                "SCANNER",
+                "SCAN MODE",
+                "SENSOR & OPTICS",
+                "LIVE FUSION",
+                "SCAN PRESETS",
+                "GLOBAL MARKER MAP",
+                "CAPTURE PROFILE",
+            ] {
+                assert_eq!(
+                    labels.iter().filter(|&&s| s == heading).count(),
+                    usize::from(tool != Tool::ScanDiagnostics),
+                    "{tool:?}: {heading}"
+                );
+            }
+            assert_eq!(
+                labels.contains(&"DIAGNOSTICS"),
+                tool == Tool::ScanDiagnostics
+            );
+        }
+    }
+
+    #[test]
+    fn reconnect_does_not_block_arm_with_a_stale_fusion_draft() {
+        let mut panel = ScanPanel::default();
+        let mut snap = scan_api::AppStateSnapshot::default();
+        let ctx = egui::Context::default();
+        let render = |panel: &mut ScanPanel, snap: &scan_api::AppStateSnapshot| {
+            let mut commands = vec![];
+            let mut output = ctx.run_ui(Default::default(), |ui| {
+                panel.ui(ui, &mut PanelCtx {
+                    snap, commands: &mut commands, fit_node: &mut None,
+                    selected_points: 0, interaction: &mut Default::default(),
+                }, Tool::Device, true, &mut Default::default());
+            });
+            output.textures_delta.clear();
+            assert!(commands.is_empty());
+        };
+        snap.device.connected = true;
+        snap.device.session_state = ScanSessionState::Ready;
+        snap.device.active_scanner_id = Some(scan_api::ScannerId("first".into()));
+        render(&mut panel, &snap);
+        panel.live_resolution_draft = Some((scan_api::ResolutionMode::Adaptive {
+            min_mm: 0.1, max_mm: 0.2,
+        }, true));
+        render(&mut panel, &snap);
+        assert!(panel.live_resolution_draft.is_some());
+        snap.device.active_scanner_id = Some(scan_api::ScannerId("second".into()));
+        render(&mut panel, &snap);
+        assert!(panel.live_resolution_draft.is_none(), "old device blocks new scanner");
+    }
+
+    #[test]
+    fn transport_requires_explicit_click_and_stereo_readiness() {
+        use ScanSessionState::*;
+        use egui::{Event, PointerButton, RawInput};
+        for (state, waiting, button, expected) in [
+            (
+                Ready,
+                false,
+                "Scanner aktivieren",
+                Some(CaptureCmd::StartScan),
+            ),
+            (Paused, true, "Scan starten", None),
+            (Paused, false, "Scan starten", Some(CaptureCmd::ToggleScan)),
+            (Scanning, false, "Pause", Some(CaptureCmd::PauseScan)),
+            (Scanning, false, "Stopp", Some(CaptureCmd::StopScan)),
+        ] {
+            let mut snap = scan_api::AppStateSnapshot::default();
+            snap.device.session_state = state;
+            snap.device.connected = true;
+            snap.device.waiting_for_stereo = waiting;
+            let mut panel = ScanPanel::default();
+            let egui = egui::Context::default();
+            let frame = |panel: &mut ScanPanel, events| {
+                let mut commands = vec![];
+                let mut output = egui.run_ui(
+                    RawInput {
+                        events,
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(320., 240.),
+                        )),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        panel.ui(
+                            ui,
+                            &mut PanelCtx {
+                                snap: &snap,
+                                commands: &mut commands,
+                                fit_node: &mut None,
+                                selected_points: 0,
+                                interaction: &mut Default::default(),
+                            },
+                            Tool::Fusion,
+                            true,
+                            &mut Default::default(),
+                        );
+                    },
+                );
+                output.textures_delta.clear();
+                let pos = output
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.text() == button => {
+                            Some(t.visual_bounding_rect().center())
+                        }
+                        _ => None,
+                    })
+                    .expect("visible transport button");
+                (pos, commands)
+            };
+            let (pos, commands) = frame(&mut panel, vec![]);
+            assert!(commands.is_empty());
+            let click = |pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            };
+            assert!(
+                frame(&mut panel, vec![Event::PointerMoved(pos), click(true)])
+                    .1
+                    .is_empty()
+            );
+            let (_, commands) = frame(&mut panel, vec![click(false)]);
+            match expected {
+                None => assert!(commands.is_empty()),
+                Some(action) => assert!(
+                    matches!(commands.as_slice(), [UiCommand::Capture(actual)] if std::mem::discriminant(actual)==std::mem::discriminant(&action)),
+                    "{button}: {commands:?}"
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn live_slider_drag_changes_capture_not_mesh() {
+        use scan_api::{ResolutionMode, ScannerBackend};
+        let ctx = egui::Context::default();
+        let mut mm = 0.5;
+        let mut commands = vec![];
+        let mut frame = |events| {
+            let mut rect = egui::Rect::NOTHING;
+            ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    rect = live_voxel_slider(ui, &mut mm, &mut commands).rect;
+                },
+            )
+            .textures_delta
+            .clear();
+            rect
+        };
+        let rect = frame(vec![]);
+        let start = rect.center();
+        let end = rect.left_center();
+        let click = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        frame(vec![egui::Event::PointerMoved(start), click(start, true)]);
+        frame(vec![egui::Event::PointerMoved(end)]);
+        frame(vec![click(end, false)]);
+        let mut backend = scan_backend::MockScannerBackend::new();
+        let mesh = backend.snapshot().mesh_resolution;
+        for cmd in commands {
+            backend.send(cmd).unwrap();
+        }
+        assert_eq!(
+            backend.snapshot().device.live_resolution,
+            ResolutionMode::Fixed { voxel_mm: 0.02 }
         );
+        assert_eq!(backend.snapshot().mesh_resolution, mesh);
+    }
+
+    #[test]
+    fn live_voxel_input_commits_decimal_comma_before_arm() {
+        use scan_api::{ResolutionMode, ScannerBackend};
+        for text in ["0,05", "0.05"] {
+            let ctx = egui::Context::default();
+            let mut mm = 0.5;
+            let mut commands = Vec::new();
+            let mut frame = |events| {
+                let mut pos = egui::Pos2::ZERO;
+                ctx.run_ui(
+                    egui::RawInput {
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        pos = fixed_voxel_input(ui, &mut mm, &mut commands).rect.center();
+                    },
+                )
+                .textures_delta
+                .clear();
+                pos
+            };
+            let pos = frame(vec![]);
+            for pressed in [true, false] {
+                frame(vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Default::default(),
+                    },
+                ]);
+            }
+            frame(vec![egui::Event::Text(text.into())]);
+            frame(vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Default::default(),
+            }]);
+            let mut backend = scan_backend::MockScannerBackend::new();
+            for cmd in commands {
+                backend.send(cmd).unwrap();
+            }
+            assert_eq!(
+                backend.snapshot().device.live_resolution,
+                ResolutionMode::Fixed { voxel_mm: 0.05 },
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn binning_and_color_mapping_preserve_profile_tracking() {
+        for tracking in [TrackingMode::Texture, TrackingMode::Geometry] {
+            let mut panel = ScanPanel {
+                primary_mode: PrimaryScanMode::Nir,
+                last_profile_mode: Some((None, ScanMode::NirStructuredLight, tracking, false)),
+                use_markers: false,
+                ..Default::default()
+            };
+            panel.nir_binned = true;
+            for color in [false, true] {
+                panel.color_mapping = color;
+                let mut commands = vec![];
+                panel.emit_mode_commands(&mut commands);
+                assert!(matches!(commands.as_slice(), [
+                    UiCommand::Capture(CaptureCmd::SetScanMode(ScanMode::NirBinned)),
+                    UiCommand::Capture(CaptureCmd::SetTrackingMode(mode)),
+                    UiCommand::Capture(CaptureCmd::SetColorMapping(mapping)),
+                ] if *mode == tracking && *mapping == color));
+            }
+        }
     }
 }

@@ -29,6 +29,13 @@ impl<T> Default for AsyncFileDialog<T> {
 }
 
 impl<T: Send + 'static> AsyncFileDialog<T> {
+    #[cfg(test)]
+    pub(crate) fn complete_for_test(&mut self, result: DialogResult<T>) {
+        let (tx, rx) = mpsc::channel();
+        tx.send(result).ok();
+        self.rx = Some(rx);
+    }
+
     pub fn is_open(&self) -> bool {
         self.rx.is_some()
     }
@@ -161,11 +168,7 @@ fn default_export_dir() -> PathBuf {
 
 fn resolve_start_path(last_dir: &Path, suggested: &str, ext: &str) -> PathBuf {
     let p = PathBuf::from(suggested);
-    let base = if p.is_absolute() {
-        p
-    } else {
-        last_dir.join(p)
-    };
+    let base = if p.is_absolute() { p } else { last_dir.join(p) };
     ensure_extension(base, ext)
 }
 

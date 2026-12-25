@@ -151,7 +151,7 @@ fn render_split_pane(
 ) -> Option<PickedPoint> {
     let aspect = rect.width() / rect.height().max(1.0);
     let response = ui.interact(rect, egui::Id::unique(id_salt), Sense::click_and_drag());
-    pane.handle_camera_input(ui, &response);
+    pane.handle_camera_input(ui, &response, false);
 
     let node = node_id.and_then(|id| snap.scene.iter().find(|n| n.id == id));
     let local_markers = node_id

@@ -85,6 +85,18 @@ impl MockScannerBackend {
             ae: AutoExposureController::new(),
         };
 
+        let d = &mut backend.state.device;
+        let info = scan_api::DiscoveredScannerInfo {
+            id: scan_api::ScannerId("mock:raptor".into()),
+            driver_id: d.driver_id.clone(),
+            product_name: d.product_name.clone(),
+            usb_speed_mbps: d.usb_speed_mbps.clone(),
+            verified: false,
+            capabilities: d.capabilities.clone(),
+        };
+        d.active_scanner_id = Some(info.id.clone());
+        super::live::apply_initial_profile(&mut backend.state, &mut backend.events, &info);
+        backend.state.available_scanners.push(info);
         backend.seed_demo_scene();
         backend
     }
@@ -228,13 +240,22 @@ impl ScannerBackend for MockScannerBackend {
                     );
                 }
                 CaptureCmd::SelectScanner(id) => {
-                    self.state.device.active_scanner_id = Some(id.clone());
+                    if self.state.device.session_state != ScanSessionState::Ready
+                        || self.state.device.active_scanner_id.as_ref() != Some(&id)
+                    {
+                        return Err("Mock scanner unavailable or busy".into());
+                    }
                     push_log(
                         &mut self.state,
                         &mut self.events,
                         LogLevel::Info,
                         format!("Selected mock scanner {id}"),
                     );
+                }
+                CaptureCmd::ReloadScannerProfile(id) => {
+                    let info = self.state.available_scanners.first().ok_or("No mock scanner")?;
+                    super::live::reload_scanner_profile(&mut self.state.device, info, &id)?;
+                    self.ae.reset();
                 }
                 CaptureCmd::SetScanMode(mode) => {
                     self.state.device.scan_mode = mode;
@@ -253,6 +274,11 @@ impl ScannerBackend for MockScannerBackend {
                 }
                 CaptureCmd::SetLaserEnabled(en) => {
                     self.state.device.laser_enabled = en;
+                }
+                CaptureCmd::SetBlueOptions { mask, marker_light } => {
+                    if !(1..=0x7f).contains(&mask) { return Err("Invalid blue line selection".into()); }
+                    self.state.device.blue_line_mask = mask;
+                    self.state.device.blue_marker_light = marker_light;
                 }
                 CaptureCmd::SetLaserPower(p) => {
                     self.state.device.laser_power = p.min(4);
@@ -284,18 +310,52 @@ impl ScannerBackend for MockScannerBackend {
                     self.state.device.auto_exposure = false;
                     self.state.device.gain = g.clamp(lo, hi);
                 }
-                CaptureCmd::SetFusionRamMb(mb) => {
-                    self.state.device.fusion_ram_mb =
-                        mb.clamp(scan_api::FUSION_RAM_MIN_MB, scan_api::FUSION_RAM_MAX_MB);
+                CaptureCmd::SetFusionRamMb(manual_mb) => {
+                    return self.send(UiCommand::Capture(CaptureCmd::SetMemoryPolicy {
+                        automatic:false,manual_mb,reserve_pct:self.state.device.reserve_pct,
+                    }));
+                }
+                CaptureCmd::SetMemoryPolicy {automatic,manual_mb,reserve_pct} => {
+                    if matches!(self.state.device.session_state,ScanSessionState::Scanning|ScanSessionState::Paused) {
+                        return Err("Disarm before changing the volume budget".into());
+                    }
+                    self.state.device.set_memory_policy(automatic,manual_mb,reserve_pct);
+                    self.state.device.volume_budget_mb=if automatic {scan_api::DEFAULT_FUSION_RAM_MB} else {self.state.device.fusion_ram_mb};
                 }
                 CaptureCmd::SetPruneNoiseVoxels(en) => {
-                    self.state.device.prune_noise_voxels = en;
+                    return self.send(UiCommand::Capture(CaptureCmd::SetNoiseFilter(if en {scan_api::NoiseFilter::Classic} else {scan_api::NoiseFilter::Off})));
+                }
+                CaptureCmd::SetNoiseFilter(filter) => {
+                    if matches!(self.state.device.session_state,ScanSessionState::Scanning|ScanSessionState::Paused) {
+                        return Err("Disarm before changing the noise filter".into());
+                    }
+                    self.state.device.noise_filter=filter;
+                    self.state.device.prune_noise_voxels=filter!=scan_api::NoiseFilter::Off;
+                }
+                CaptureCmd::SetManualResolution(max_mm) => {
+                    let mode = scan_api::ResolutionMode::Adaptive { min_mm: max_mm * 0.5, max_mm };
+                    self.send(UiCommand::Capture(CaptureCmd::SetLiveResolution(mode)))?;
+                    self.state.device.manual_mode = true;
+                }
+                CaptureCmd::SetLiveResolution(mode) => {
+                    if matches!(self.state.device.session_state, ScanSessionState::Scanning | ScanSessionState::Paused) {
+                        return Err("Disarm scanner before changing live resolution".into());
+                    }
+                    if let scan_api::ResolutionMode::Adaptive { min_mm, max_mm } = mode {
+                        scan_api::AdaptiveRange { min_mm, max_mm }.two_level_mm()?;
+                    }
+                    self.state.device.manual_mode = false;
+                    self.state.device.detail_active = false;
+                    self.state.device.live_resolution = mode;
                 }
                 CaptureCmd::SetDetectionTuning(tuning) => {
                     self.state.device.tuning = tuning;
                 }
                 CaptureCmd::SetButtonConfig(cfg) => {
                     self.state.device.button_config = cfg;
+                }
+                CaptureCmd::ContinueScan { .. } | CaptureCmd::SeekScan { .. } | CaptureCmd::BalanceScan { .. } => {
+                    return Err("Timeline requires a recorded live marker scan".into());
                 }
                 CaptureCmd::StartScan => {
                     self.state.device.session_state = ScanSessionState::Scanning;
@@ -312,6 +372,18 @@ impl ScannerBackend for MockScannerBackend {
                 CaptureCmd::PauseScan => {
                     self.state.device.session_state = ScanSessionState::Paused;
                     self.state.device.laser_enabled = false;
+                }
+                CaptureCmd::ToggleScan => {
+                    // Mirror the physical Start button semantics in the mock too.
+                    if self.state.device.session_state == ScanSessionState::Scanning {
+                        self.state.device.session_state = ScanSessionState::Paused;
+                        self.state.device.laser_enabled = false;
+                    } else {
+                        self.state.device.session_state = ScanSessionState::Scanning;
+                        self.state.device.laser_enabled =
+                            self.state.device.scan_mode == ScanMode::BlueLaser7Line;
+                        self.state.device.tracking_health = TrackingHealth::Locked;
+                    }
                 }
                 CaptureCmd::StopScan => {
                     self.state.device.session_state = ScanSessionState::Ready;
@@ -362,22 +434,33 @@ impl ScannerBackend for MockScannerBackend {
                         format!("Loaded mock global markers <- {}", path.display()),
                     );
                 }
+                CaptureCmd::ClearGlobalMarkers => {
+                    self.state.markers.clear();
+                    push_log(
+                        &mut self.state,
+                        &mut self.events,
+                        LogLevel::Info,
+                        "Cleared mock global marker map",
+                    );
+                }
+                CaptureCmd::SetIdleButtonsSuspended(_) => {}
             },
             UiCommand::Scene(s) => match s {
                 SceneCmd::SelectNode(id) => self.state.active_node = id,
+                SceneCmd::SelectArchivedVariant(selection) => {
+                    self.store.select_archived_variant(&mut self.state, selection)?;
+                }
+                SceneCmd::ShowArchivedVariant(request) => {
+                    self.store.show_archived_variant(&mut self.state, request)?;
+                }
                 SceneCmd::SetNodeVisible(id, vis) => {
                     if let Some(n) = self.state.scene.iter_mut().find(|n| n.id == id) {
                         n.visible = vis;
                     }
                 }
                 SceneCmd::DeleteNode(id) => {
-                    self.state.scene.retain(|n| n.id != id);
-                    self.store.clouds.remove(&id);
-                    self.store.meshes.remove(&id);
-                    self.store.cross_sections.remove(&id);
-                    if self.state.active_node == Some(id) {
-                        self.state.active_node = self.state.scene.first().map(|n| n.id);
-                    }
+                    self.store
+                        .delete_node(id, &mut self.state, &mut self.events);
                 }
                 SceneCmd::RenameNode(id, name) => {
                     if let Some(n) = self.state.scene.iter_mut().find(|n| n.id == id) {
@@ -544,6 +627,43 @@ mod tests {
     use scan_api::{MeshCmd, MeshParams};
 
     #[test]
+    fn scanner_profile_mock_has_its_own_stable_identity() {
+        let mut b = MockScannerBackend::new();
+        let id = b.state.device.active_scanner_id.clone().unwrap();
+        assert_eq!(b.state.available_scanners[0].id, id);
+        assert!(b.send(UiCommand::Capture(CaptureCmd::SelectScanner(
+            scan_api::ScannerId("unknown".into()),
+        ))).is_err());
+        assert_eq!(b.state.device.active_scanner_id, Some(id));
+    }
+
+    #[test]
+    fn delete_scan_clears_fusion_state_and_is_undoable() {
+        let mut b = MockScannerBackend::new();
+        let id = b.state.scene[0].id;
+        b.store.volumes.insert(
+            id,
+            Arc::new(std::sync::Mutex::new(scan_slam::TsdfVolume::new(1.0))),
+        );
+        b.store.volume_poses.insert(
+            id,
+            scan_slam::Pose3 {
+                t: [5.0, 0.0, 0.0],
+                ..Default::default()
+            },
+        );
+        b.send(UiCommand::Scene(SceneCmd::DeleteNode(id))).unwrap();
+        assert!(b.store.volumes.is_empty());
+        assert!(b.store.volume_poses.is_empty());
+        assert_eq!(b.state.device.total_points, 0);
+        b.send(UiCommand::Scene(SceneCmd::Undo)).unwrap();
+        assert!(b.store.volumes.contains_key(&id));
+        assert_eq!(b.store.volume_poses[&id].t[0], 5.0);
+        b.send(UiCommand::Scene(SceneCmd::Redo)).unwrap();
+        assert!(b.store.volumes.is_empty());
+    }
+
+    #[test]
     fn mock_backend_handles_scan_and_mesh_lifecycle() {
         let mut b = MockScannerBackend::new();
         let snap = b.snapshot();
@@ -563,7 +683,7 @@ mod tests {
         b.send(UiCommand::Mesh(MeshCmd::FuseAndMesh {
             source: cloud_id,
             params: MeshParams {
-                resolution_mm: 5.0,
+                resolution: scan_api::ResolutionMode::Fixed { voxel_mm: 1.0 },
                 ..Default::default()
             },
         }))
@@ -574,6 +694,9 @@ mod tests {
     #[test]
     fn mock_auto_exposure_drives_slider_feedback() {
         let mut b = MockScannerBackend::new();
+        // Keep the AE fixture independent of saved mock mode, gain and exposure.
+        scan_api::scanner_profile::ScannerProfile::from_device(&DeviceStatus::default())
+            .apply(&mut b.state.device);
         assert!(b.snapshot().device.auto_exposure);
         let before = b.snapshot().device.exposure_us;
         // ~10 s of simulated scene time: brightness sweeps across the AE deadband.
@@ -589,5 +712,96 @@ mod tests {
         b.send(UiCommand::Capture(CaptureCmd::SetExposureUs(1500)))
             .unwrap();
         assert!(!b.snapshot().device.auto_exposure);
+    }
+
+    #[test]
+    fn mesh_resolution_state_stores_requested_mode_without_silent_clamping() {
+        let mut b = MockScannerBackend::new();
+
+        // Fine resolution below the historical silent 1.0 mm floor must be stored as-is.
+        b.send(UiCommand::Mesh(MeshCmd::SetResolution {
+            mode: scan_api::ResolutionMode::Fixed { voxel_mm: 0.1 },
+        }))
+        .unwrap();
+        assert_eq!(
+            b.snapshot().mesh_resolution,
+            scan_api::ResolutionMode::Fixed { voxel_mm: 0.1 }
+        );
+
+        // Out-of-range fixed request on FuseAndMesh is clamped with a warning log, and
+        // the mesh name must carry the effective (not the requested) resolution.
+        let cloud_id = b.snapshot().scene[0].id;
+        b.send(UiCommand::Mesh(MeshCmd::FuseAndMesh {
+            source: cloud_id,
+            params: MeshParams {
+                resolution: scan_api::ResolutionMode::Fixed { voxel_mm: 5.0 },
+                ..Default::default()
+            },
+        }))
+        .unwrap();
+        let snap = b.snapshot();
+        let mesh = snap
+            .scene
+            .iter()
+            .find(|n| n.kind == SceneNodeKind::Mesh)
+            .expect("mesh node created");
+        assert!(
+            mesh.name.contains("2.00mm"),
+            "mesh name must report effective resolution, got: {}",
+            mesh.name
+        );
+        assert!(
+            snap.logs
+                .iter()
+                .any(|l| l.level == LogLevel::Warn
+                    && l.message.contains("outside supported")
+                    && l.message.contains("2.00 mm")),
+            "clamped resolution must be reported: {:?}",
+            snap.logs.iter().map(|l| &l.message).collect::<Vec<_>>()
+        );
+
+        // Adaptive fusion is not implemented: refuse explicitly instead of pretending.
+        let err = b
+            .send(UiCommand::Mesh(MeshCmd::FuseAndMesh {
+                source: cloud_id,
+                params: MeshParams {
+                    resolution: scan_api::ResolutionMode::Adaptive {
+                        min_mm: 0.2,
+                        max_mm: 0.5,
+                    },
+                    ..Default::default()
+                },
+            }))
+            .unwrap_err();
+        assert!(
+            err.contains("not implemented"),
+            "adaptive must be refused explicitly, got: {err}"
+        );
+
+        // Invalid adaptive bounds are rejected at SetResolution time.
+        assert!(b
+            .send(UiCommand::Mesh(MeshCmd::SetResolution {
+                mode: scan_api::ResolutionMode::Adaptive {
+                    min_mm: 0.6,
+                    max_mm: 0.5
+                },
+            }))
+            .is_err());
+
+        // Valid adaptive bounds are stored (interfaces prepared, fusion still absent).
+        b.send(UiCommand::Mesh(MeshCmd::SetResolution {
+            mode: scan_api::ResolutionMode::Adaptive {
+                min_mm: 0.2,
+                max_mm: 0.5,
+            },
+        }))
+        .unwrap();
+        assert_eq!(
+            b.snapshot().mesh_resolution,
+            scan_api::ResolutionMode::Adaptive {
+                min_mm: 0.2,
+                max_mm: 0.5
+            }
+        );
     }
 }
