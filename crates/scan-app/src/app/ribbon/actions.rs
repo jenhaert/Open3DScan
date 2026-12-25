@@ -3,6 +3,16 @@ use Tool::*;
 
 impl RaptorStudioApp {
     pub(crate) fn missing(&self, t: Tool, s: &AppStateSnapshot) -> Option<String> {
+        let tr = |de, en| self.settings.tr(de, en).to_owned();
+        if t.owner() == Owner::Scan && self.stage != WorkflowStage::Scan {
+            return Some(tr("Nur im Scanmodus", "Scan mode only"));
+        }
+        if capture_active(s)
+            && !matches!(t.owner(), Owner::Scan)
+            && !matches!(t, Fit | Grid | ResetView)
+        {
+            return Some(tr("Zuerst Aufnahme beenden", "Stop capture first"));
+        }
         // Raw reconstruction reads a recording, not the selected scene node.
         #[cfg(feature = "experimental-t14")]
         if t == Reconstruct
@@ -25,6 +35,15 @@ impl RaptorStudioApp {
         match t {
             Grid | ResetView | Coordinates | Multi | Register | Merge | ImportCad | Reports
             | Variants | Deviation | Features | Precision => None,
+            Device | CaptureSetup | Exposure | Fusion | ScanProfiles | ScanDiagnostics
+            | ExportProject | Portable | Preferences | Diagnostics => None,
+            ExportObject => (!selected).then(|| tr("Objekt wählen", "Select an object")),
+            CalibrationWizard => (!crate::calibration_library::can_open(s)).then(|| {
+                tr(
+                    "Verifizierten, inaktiven Scanner auswählen",
+                    "Select a verified idle scanner",
+                )
+            }),
             Decimate => target(SceneNodeKind::Mesh).err(),
             Fit => (!selected).then(|| tr("Objekt wählen", "Select an object")),
             Paint => Some(self.text(t.item().tip).into()),
@@ -78,10 +97,29 @@ impl RaptorStudioApp {
         if self.missing(t, s).is_some() {
             return;
         }
+        if matches!(t, Preferences | Diagnostics) {
+            use crate::settings_nav::Page;
+            self.settings.begin_page(if t == Preferences { Page::Look } else { Page::System });
+            return;
+        }
+        if t.interaction() == Interaction::Live {
+            self.ribbon.scan_tool = Some(t);
+            return;
+        }
+        if t.interaction() == Interaction::Wizard {
+            self.open_calibration(s, commands);
+            return;
+        }
         if let Some(stage) = t.stage()
             && !(t == Smooth && self.stage == WorkflowStage::Mesh)
         {
             self.set_stage(stage, s, commands);
+            if self.stage != stage {
+                return;
+            }
+            if stage == WorkflowStage::Export {
+                self.ribbon.export_tool = Some(t);
+            }
         }
         if !matches!(t, Fit | Grid | ResetView | UV | Color | Matcap | Solid) {
             self.finish_operation(s, commands, false);

@@ -1,10 +1,28 @@
 use super::*;
+use crate::panels::Workspace;
 use crate::preferences::{config_path, save_atomic};
 use egui::containers::menu::{MenuConfig, SubMenuButton};
-use std::io;
+use std::{collections::HashMap, io};
+
+// Bare keys remain global for compatibility. Keep workspace prefixes stable
+// independently of the translated names shown by the editor.
+const WORKSPACES: [(Workspace, &str); 4] = [
+    (Workspace::Scan, "Scan"),
+    (Workspace::Studio, "Studio"),
+    (Workspace::Export, "Export"),
+    (Workspace::Calibration, "Calibration"),
+];
+
+type Scope = Option<Workspace>;
+type Lists = HashMap<Scope, Vec<Tool>>;
+
+fn allowed(t: Tool, scope: Scope) -> bool {
+    t.workspace() != Some(Workspace::Scan) || scope == Some(Workspace::Scan)
+}
 
 pub(super) struct Pins {
-    pub list: Vec<Tool>,
+    lists: Lists,
+    edit_global: bool,
     path: Option<PathBuf>,
     read_error: Option<io::Error>,
 }
@@ -19,55 +37,93 @@ impl Default for Pins {
     }
 }
 impl Pins {
+    fn defaults() -> Lists {
+        Lists::from([(None, DEFAULT.to_vec())])
+    }
+
     fn load(path: Option<PathBuf>) -> Self {
-        let (list, read_error) = match path.as_deref().map(Self::read) {
-            Some(Ok(list)) => (list, None),
-            Some(Err(e)) if e.kind() != io::ErrorKind::NotFound => (DEFAULT.to_vec(), Some(e)),
-            _ => (DEFAULT.to_vec(), None),
+        let (lists, read_error) = match path.as_deref().map(Self::read) {
+            Some(Ok(lists)) => (lists, None),
+            Some(Err(e)) if e.kind() != io::ErrorKind::NotFound => (Self::defaults(), Some(e)),
+            _ => (Self::defaults(), None),
         };
         Self {
-            list,
+            lists,
+            edit_global: false,
             path,
             read_error,
         }
     }
-    fn read(path: &std::path::Path) -> io::Result<Vec<Tool>> {
-        let mut list = Vec::new();
-        for key in std::fs::read_to_string(path)?.lines() {
-            let &t = ALL
-                .iter()
-                .find(|t| t.key() == key)
-                .ok_or(io::ErrorKind::InvalidData)?;
-            if list.contains(&t) {
-                return Err(io::ErrorKind::InvalidData.into());
+
+    fn read(path: &std::path::Path) -> io::Result<Lists> {
+        let mut lists = Lists::new();
+        let invalid = io::ErrorKind::InvalidData;
+        for line in std::fs::read_to_string(path)?.lines() {
+            let (scope, key) = match line.split_once(':') {
+                Some((prefix, key)) => {
+                    let &(workspace, _) = WORKSPACES
+                        .iter()
+                        .find(|(_, name)| *name == prefix)
+                        .ok_or(invalid)?;
+                    (Some(workspace), key)
+                }
+                None => (None, line),
+            };
+            let &t = ALL.iter().find(|t| t.key() == key).ok_or(invalid)?;
+            let list = lists.entry(scope).or_default();
+            if !allowed(t, scope) || list.contains(&t) {
+                return Err(invalid.into());
             }
             list.push(t);
         }
-        Ok(list)
+        Ok(lists)
     }
-    fn toggle(&mut self, t: Tool) {
-        if self.list.contains(&t) {
-            self.list.retain(|&x| x != t)
+
+    fn list(&self, scope: Scope) -> &[Tool] {
+        self.lists.get(&scope).map_or(&[], Vec::as_slice)
+    }
+
+    pub(super) fn visible(&self, workspace: Workspace) -> Vec<Tool> {
+        let global = self.list(None);
+        global
+            .iter()
+            .chain(
+                self.list(Some(workspace))
+                    .iter()
+                    .filter(|t| !global.contains(t)),
+            )
+            .copied()
+            .collect()
+    }
+
+    fn toggle(&mut self, scope: Scope, t: Tool) {
+        if !allowed(t, scope) {
+            return;
+        }
+        let list = self.lists.entry(scope).or_default();
+        if list.contains(&t) {
+            list.retain(|&x| x != t)
         } else {
-            self.list.push(t)
+            list.push(t)
         }
     }
+
     fn save(&self) -> io::Result<()> {
         if let Some(err) = &self.read_error {
             return Err(io::Error::new(err.kind(), err.to_string()));
         }
-        let data = self
-            .list
-            .iter()
-            .map(|t| t.key())
-            .collect::<Vec<_>>()
-            .join("\n");
         if cfg!(test) && self.path.is_none() {
             return Ok(());
         }
+        let mut lines: Vec<_> = self.list(None).iter().map(|t| t.key().to_owned()).collect();
+        for (workspace, prefix) in WORKSPACES {
+            for t in self.list(Some(workspace)) {
+                lines.push(format!("{prefix}:{}", t.key()));
+            }
+        }
         save_atomic(
-            self.path.as_ref().ok_or(std::io::ErrorKind::NotFound)?,
-            data.as_bytes(),
+            self.path.as_ref().ok_or(io::ErrorKind::NotFound)?,
+            lines.join("\n").as_bytes(),
         )
     }
 }
@@ -92,9 +148,13 @@ impl RaptorStudioApp {
                 self.settings
                     .tr("Auf Standard zurücksetzen", "Reset to defaults"),
             )
+            .on_hover_text(self.settings.tr(
+                "Globale Favoriten und alle Arbeitsbereiche zurücksetzen",
+                "Reset global favorites and all workspaces",
+            ))
             .clicked()
         {
-            self.ribbon.pins.list = DEFAULT.to_vec();
+            self.ribbon.pins.lists = Pins::defaults();
             self.persist(ui);
         }
     }
@@ -137,6 +197,9 @@ impl RaptorStudioApp {
                     .show(ui, |ui| {
                         let mut any = false;
                         for &t in items {
+                            if !allowed(t, Some(self.stage.workspace())) {
+                                continue;
+                            }
                             let item = t.item();
                             if ![item.label.0, item.label.1]
                                 .iter()
@@ -174,7 +237,15 @@ impl RaptorStudioApp {
         let item = t.item();
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 3.;
-            let pinned = self.ribbon.pins.list.contains(&t);
+            let local = Some(self.stage.workspace());
+            let global_pin = self.ribbon.pins.list(None).contains(&t);
+            let local_pin = self.ribbon.pins.list(local).contains(&t);
+            let pinned = global_pin || local_pin;
+            let scope = if global_pin || (!local_pin && t.workspace().is_none()) {
+                None
+            } else {
+                local
+            };
             let reason = self.missing(t, s);
             let label = self.text(item.label);
             let main = ui.add_enabled(
@@ -202,6 +273,7 @@ impl RaptorStudioApp {
                 .ui(ui, |ui| {
                     ui.set_min_width(212.);
                     ui.strong(label);
+                    ui.label(self.scope_name(scope));
                     let toggle = if pinned {
                         self.settings
                             .tr("Aus Favoriten entfernen", "Remove from favorites")
@@ -210,7 +282,7 @@ impl RaptorStudioApp {
                             .tr("Zu Favoriten hinzufügen", "Add to favorites")
                     };
                     if ui.button(toggle).clicked() {
-                        self.ribbon.pins.toggle(t);
+                        self.ribbon.pins.toggle(scope, t);
                         self.persist(ui);
                     }
                     ui.separator();
@@ -218,12 +290,23 @@ impl RaptorStudioApp {
                         .button(self.settings.tr("Favoriten bearbeiten", "Edit favorites"))
                         .clicked()
                     {
+                        self.ribbon.pins.edit_global = scope.is_none();
                         self.ribbon.editing = true;
                         Popup::close_all(ui.ctx());
                     }
                     self.reset_button(ui);
                 });
         });
+    }
+
+    fn scope_name(&self, scope: Scope) -> &'static str {
+        match scope {
+            None => "Global",
+            Some(Workspace::Scan) => "Scan",
+            Some(Workspace::Studio) => "Studio",
+            Some(Workspace::Export) => "Export",
+            Some(Workspace::Calibration) => self.settings.tr("Kalibrierung", "Calibration"),
+        }
     }
 
     pub(super) fn edit_favorites(&mut self, ctx: &egui::Context) {
@@ -237,59 +320,158 @@ impl RaptorStudioApp {
             .collapsible(false)
             .resizable(false)
             .show(ctx, |ui| {
-                self.reset_button(ui);
-                ui.separator();
-                ScrollArea::vertical().max_height(430.).show(ui, |ui| {
-                    let list = self.ribbon.pins.list.clone();
-                    for (i, &t) in list
-                        .iter()
-                        .chain(ALL.iter().filter(|t| !list.contains(t)))
-                        .enumerate()
-                    {
-                        ui.push_id(t, |ui| {
-                            ui.horizontal(|ui| {
-                                let mut pinned = i < list.len();
-                                if ui
-                                    .allocate_ui(vec2(225., 24.), |ui| {
-                                        ui.checkbox(&mut pinned, self.text(t.item().label))
-                                    })
-                                    .inner
-                                    .changed()
-                                {
-                                    self.ribbon.pins.toggle(t);
-                                    self.persist(ui);
-                                }
-                                if i < list.len() {
-                                    for (symbol, to) in [("↑", i.saturating_sub(1)), ("↓", i + 1)]
-                                    {
-                                        if ui
-                                            .add_enabled(
-                                                i != to && to < list.len(),
-                                                Button::new(symbol),
-                                            )
-                                            .clicked()
-                                        {
-                                            self.ribbon.pins.list.swap(i, to);
-                                            self.persist(ui);
-                                        }
-                                    }
-                                }
-                            })
-                        });
+                let local = Some(self.stage.workspace());
+                ui.horizontal(|ui| {
+                    ui.label(self.settings.tr("Geltungsbereich:", "Scope:"));
+                    for scope in [None, local] {
+                        let name = self.scope_name(scope);
+                        ui.selectable_value(
+                            &mut self.ribbon.pins.edit_global,
+                            scope.is_none(),
+                            name,
+                        );
                     }
                 });
+                let scope = if self.ribbon.pins.edit_global {
+                    None
+                } else {
+                    local
+                };
+                self.reset_button(ui);
+                ui.separator();
+                ScrollArea::vertical()
+                    .id_salt(scope)
+                    .max_height(430.)
+                    .show(ui, |ui| {
+                        let list = self.ribbon.pins.list(scope).to_vec();
+                        for (i, &t) in list
+                            .iter()
+                            .chain(
+                                ALL.iter()
+                                    .filter(|&&t| allowed(t, scope) && !list.contains(&t)),
+                            )
+                            .enumerate()
+                        {
+                            ui.push_id((scope, t), |ui| {
+                                ui.horizontal(|ui| {
+                                    let mut pinned = i < list.len();
+                                    if ui
+                                        .allocate_ui(vec2(225., 24.), |ui| {
+                                            ui.checkbox(&mut pinned, self.text(t.item().label))
+                                        })
+                                        .inner
+                                        .changed()
+                                    {
+                                        self.ribbon.pins.toggle(scope, t);
+                                        self.persist(ui);
+                                    }
+                                    if i < list.len() {
+                                        for (symbol, to) in
+                                            [("↑", i.saturating_sub(1)), ("↓", i + 1)]
+                                        {
+                                            if ui
+                                                .add_enabled(
+                                                    i != to && to < list.len(),
+                                                    Button::new(symbol),
+                                                )
+                                                .clicked()
+                                            {
+                                                self.ribbon
+                                                    .pins
+                                                    .lists
+                                                    .entry(scope)
+                                                    .or_default()
+                                                    .swap(i, to);
+                                                self.persist(ui);
+                                            }
+                                        }
+                                    }
+                                })
+                            });
+                        }
+                    });
             });
         self.ribbon.editing = open;
     }
 }
 
 #[test]
+fn workspace_pins_round_trip_alongside_legacy_globals() {
+    let path = std::env::temp_dir().join(format!("workspace-pins-{}", std::process::id()));
+    std::fs::write(&path, "Grid\nGenerate\nStudio:Fit\nExport:Redo\n").unwrap();
+    let pins = Pins::load(Some(path.clone()));
+    assert!(pins.read_error.is_none());
+    assert_eq!(
+        pins.visible(Workspace::Studio),
+        [Tool::Grid, Tool::Generate, Tool::Fit]
+    );
+    assert_eq!(
+        pins.visible(Workspace::Export),
+        [Tool::Grid, Tool::Generate, Tool::Redo]
+    );
+    assert_eq!(
+        pins.visible(Workspace::Calibration),
+        [Tool::Grid, Tool::Generate]
+    );
+    pins.save().unwrap();
+    let saved = std::fs::read_to_string(&path).unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert_eq!(saved, "Grid\nGenerate\nStudio:Fit\nExport:Redo");
+}
+
+#[test]
+fn scan_tools_are_only_available_in_the_scan_scope() {
+    let mut pins = Pins::default();
+    let scan = Tool::ScanDiagnostics;
+    for scope in [
+        None,
+        Some(Workspace::Studio),
+        Some(Workspace::Export),
+        Some(Workspace::Calibration),
+    ] {
+        assert!(!allowed(scan, scope));
+        pins.toggle(scope, scan);
+        assert!(!pins.list(scope).contains(&scan));
+    }
+    pins.toggle(Some(Workspace::Scan), scan);
+    for (workspace, _) in WORKSPACES {
+        assert_eq!(
+            pins.visible(workspace).contains(&scan),
+            workspace == Workspace::Scan
+        );
+    }
+}
+
+#[test]
+fn overlapping_pins_appear_once_and_can_be_unpinned_independently() {
+    let mut pins = Pins::default();
+    pins.toggle(Some(Workspace::Studio), Tool::Grid);
+    assert_eq!(pins.visible(Workspace::Studio), DEFAULT);
+    pins.toggle(None, Tool::Grid);
+    assert_eq!(
+        pins.visible(Workspace::Studio),
+        [Tool::Fit, Tool::Undo, Tool::Grid]
+    );
+    assert_eq!(pins.visible(Workspace::Scan), [Tool::Fit, Tool::Undo]);
+}
+
+#[test]
 fn pins_do_not_replace_invalid_files() {
     let path = std::env::temp_dir().join(format!("invalid-pins-{}", std::process::id()));
-    for data in [b"\xff".as_slice(), b"unknown-tool"] {
+    for data in [
+        b"\xff".as_slice(),
+        b"unknown-tool",
+        b"Grid\nGrid",
+        b"Extra:Grid",
+        b"Scan:",
+        b"ScanDiagnostics",
+        b"Studio:ScanDiagnostics",
+        b"Studio:Grid\nStudio:Grid",
+        b"Scan:Grid\nExport:unknown",
+    ] {
         std::fs::write(&path, data).unwrap();
         let mut pins = Pins::load(Some(path.clone()));
-        pins.toggle(Tool::Grid);
+        pins.toggle(None, Tool::Grid);
         let result = pins.save();
         let saved = std::fs::read(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
@@ -303,14 +485,14 @@ fn pins_are_ordered_per_user_and_empty_is_not_reset() {
     let path = std::env::temp_dir().join(format!("ribbon-test-{}", std::process::id()));
     let load = || Pins::load(Some(path.clone()));
     let mut p = load();
-    assert_eq!(p.list, DEFAULT);
-    p.toggle(Tool::Grid);
-    p.toggle(Tool::Grid);
+    assert_eq!(p.list(None), DEFAULT);
+    p.toggle(None, Tool::Grid);
+    p.toggle(None, Tool::Grid);
     p.save().unwrap();
-    assert_eq!(load().list, [Tool::Fit, Tool::Undo, Tool::Grid]);
-    p.list.clear();
+    assert_eq!(load().list(None), [Tool::Fit, Tool::Undo, Tool::Grid]);
+    p.lists.clear();
     p.save().unwrap();
-    assert!(load().list.is_empty());
+    assert!(load().list(None).is_empty());
     assert!(ALL.contains(&Tool::Grid));
     std::fs::remove_file(path).unwrap();
 }

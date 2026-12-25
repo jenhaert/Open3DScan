@@ -7,11 +7,15 @@ pub(crate) mod catalog;
 mod favorites;
 mod inspector;
 mod presets;
-use catalog::{ALL, Group, Tool, groups};
+use crate::panels::Workspace;
+use catalog::{ALL, Group, Interaction, Owner, Tool, groups};
 
 #[derive(Default)]
 pub(super) struct Ribbon {
     query: String,
+    scan_tool: Option<Tool>,
+    export_tool: Option<Tool>,
+    last_studio: Option<WorkflowStage>,
     pins: favorites::Pins,
     editing: bool,
     inspector: inspector::Inspector,
@@ -58,7 +62,11 @@ impl RaptorStudioApp {
                 });
         });
     }
-    pub(super) fn studio_ribbon(
+    pub(super) fn scan_section(&self) -> Tool {
+        self.ribbon.scan_tool.unwrap_or(Tool::Device)
+    }
+
+    pub(super) fn workspace_ribbon(
         &mut self,
         ui: &mut Ui,
         s: &AppStateSnapshot,
@@ -75,7 +83,23 @@ impl RaptorStudioApp {
             .scene
             .iter()
             .any(|n| n.kind == SceneNodeKind::Mesh && n.triangle_count > 0);
-        let available = |st| Self::stage_enabled(st, cloud, mesh, !s.scene.is_empty());
+        let workspace = self.stage.workspace();
+        let available = |st| {
+            (st == WorkflowStage::Scan || !capture_active(s))
+                && Self::stage_enabled(st, cloud, mesh, !s.scene.is_empty())
+        };
+        if workspace == Workspace::Studio {
+            self.ribbon.last_studio = Some(self.stage);
+        }
+        let studio = self
+            .ribbon
+            .last_studio
+            .filter(|st| available(*st))
+            .unwrap_or(if cloud || mesh || s.scene.is_empty() {
+                WorkflowStage::Edit
+            } else {
+                WorkflowStage::Metrology
+            });
         egui::Panel::top("studio_tools")
             .frame(Frame::new().fill(PANEL_BG))
             .exact_size(TABS + ROW)
@@ -97,17 +121,20 @@ impl RaptorStudioApp {
                 ui.painter().text(
                     anchor.center() + vec2(0., 17.),
                     Align2::CENTER_CENTER,
-                    "Studio  ▾",
+                    match self.stage {
+                        WorkflowStage::Scan => "Scan  ▾",
+                        WorkflowStage::Export => "Export  ▾",
+                        _ => "Studio  ▾",
+                    },
                     FontId::proportional(14.),
                     TEXT_PRIMARY,
                 );
                 Popup::menu(&mode).show(|ui| {
-                    for st in [WorkflowStage::Scan, self.stage, WorkflowStage::Export] {
-                        let label = if st == self.stage {
-                            "Studio"
-                        } else {
-                            self.settings.stage(st, true)
-                        };
+                    for (st, label) in [
+                        (WorkflowStage::Scan, "Scan"),
+                        (studio, "Studio"),
+                        (WorkflowStage::Export, "Export"),
+                    ] {
                         if ui
                             .add_enabled(
                                 available(st),
@@ -118,6 +145,20 @@ impl RaptorStudioApp {
                             next = Some(st);
                             ui.close();
                         }
+                    }
+                    ui.separator();
+                    let wizard = Tool::CalibrationWizard;
+                    let reason = self.missing(wizard, s);
+                    let button = ui.add_enabled(
+                        reason.is_none(),
+                        Button::new(self.text(wizard.item().label)),
+                    );
+                    if button.clicked() {
+                        action = Some(wizard);
+                        ui.close();
+                    }
+                    if let Some(reason) = reason {
+                        button.on_disabled_hover_text(reason);
                     }
                 });
                 mode.on_hover_text(
@@ -146,9 +187,30 @@ impl RaptorStudioApp {
                 ui.scope_builder(egui::UiBuilder::new().max_rect(tabs), |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 3.;
+                        if workspace != Workspace::Studio {
+                            let section = if workspace == Workspace::Scan {
+                                self.scan_section()
+                            } else {
+                                self.ribbon.export_tool.unwrap_or(Tool::ExportObject)
+                            };
+                            for Group(label, tiles, _) in groups(self.stage) {
+                                if ui
+                                    .selectable_label(tiles.contains(&section), self.text(*label))
+                                    .clicked()
+                                {
+                                    if workspace == Workspace::Scan {
+                                        self.ribbon.scan_tool = Some(tiles[0]);
+                                    } else if !tiles.contains(&section) {
+                                        self.finish_operation(s, commands, false);
+                                        self.ribbon.export_tool = Some(tiles[0]);
+                                    }
+                                }
+                            }
+                            return;
+                        }
                         for st in WorkflowStage::ALL
                             .into_iter()
-                            .filter(|&st| !groups(st).is_empty())
+                            .filter(|&st| st.workspace() == Workspace::Studio)
                         {
                             let title = if tabs.width() < 460. {
                                 ""
@@ -192,7 +254,7 @@ impl RaptorStudioApp {
         action: &mut Option<Tool>,
     ) {
         // Independent scroll regions keep favorites reachable even with many pins or a narrow window.
-        let pins = self.ribbon.pins.list.clone();
+        let pins = self.ribbon.pins.visible(self.stage.workspace());
         let width = (pins.len().max(1) as f32 * TILE + 14.).min(strip.width() * 0.43);
         let split = strip.right() - width;
         let cursor = s
@@ -208,7 +270,13 @@ impl RaptorStudioApp {
                 region.max.x = split;
             }
             // Cancel a held gesture when the target or its history cursor changes.
-            let id = (favorites, s.project_epoch, s.active_node, cursor);
+            let id = (
+                favorites,
+                self.stage,
+                s.project_epoch,
+                s.active_node,
+                cursor,
+            );
             ui.scope_builder(egui::UiBuilder::new().max_rect(region).id_salt(id), |ui| {
                 let scope = if favorites {
                     0
@@ -240,7 +308,15 @@ impl RaptorStudioApp {
     }
 
     fn workflow_groups(&mut self, ui: &mut Ui, s: &AppStateSnapshot, action: &mut Option<Tool>) {
+        let section = match self.stage {
+            WorkflowStage::Scan => Some(self.scan_section()),
+            WorkflowStage::Export => Some(self.ribbon.export_tool.unwrap_or(Tool::ExportObject)),
+            _ => None,
+        };
         for Group(title, tiles, extra) in groups(self.stage) {
+            if section.is_some_and(|id| !tiles.contains(&id)) {
+                continue;
+            }
             let items = tiles
                 .iter()
                 .flat_map(|&t| std::iter::once(t).chain(t.variants().iter().copied()))
@@ -311,6 +387,7 @@ impl RaptorStudioApp {
             );
             let enabled = reason.is_none();
             let active = self.inspected_tool() == Some(t)
+                || (self.stage == WorkflowStage::Scan && t == self.scan_section())
                 || match t {
                     Tool::Grid => self.viewport.show_grid,
                     Tool::Manual => self.interaction.hole_tool.active,

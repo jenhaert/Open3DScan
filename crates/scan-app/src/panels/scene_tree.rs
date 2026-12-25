@@ -3,13 +3,13 @@
 //! and vector Focus / Rename / Delete actions.
 
 use egui::{Color32, CornerRadius, Frame, Margin, RichText, Stroke, Vec2};
-use scan_api::{ExportFormat, ProjectCmd, SceneCmd, SceneNodeId, SceneNodeKind, UiCommand};
+use scan_api::{AppStateSnapshot, SceneCmd, SceneNodeId, SceneNodeKind, UiCommand};
 
 use super::PanelCtx;
 mod details;
 pub(crate) use details::feature_tree;
 use details::node_details;
-use super::file_dialog::{AsyncFileDialog, format_meta, sanitize_filename};
+use super::export::can_request_export;
 use crate::icons::Icon;
 use crate::theme::{
     ACCENT_ACTIVE_BG, ACCENT_CYAN, BORDER_SUBTLE, STATUS_BLUE, STATUS_GREEN, STATUS_RED,
@@ -21,6 +21,20 @@ use crate::ui_kit::{card, format_count, icon_button, section_title};
 mod tests {
     use super::*;
     use scan_api::*;
+
+    #[test]
+    fn outliner_export_rejects_replaced_project() {
+        let mut snap = scan_backend::MockScannerBackend::new().snapshot();
+        let target = snap.scene[0].id;
+        snap.active_node = Some(target);
+        let mut tree = SceneTreePanel::default();
+        tree.export_request = Some((snap.project_epoch, target));
+        snap.project_epoch += 1;
+        assert!(!tree.take_export_request(&snap));
+        tree.export_request = Some((snap.project_epoch, target));
+        assert!(tree.take_export_request(&snap));
+        assert!(!tree.take_export_request(&snap));
+    }
 
     #[test]
     fn features_and_mesh_filters_do_not_cross_trees() {
@@ -63,26 +77,20 @@ mod tests {
 #[derive(Default)]
 pub struct SceneTreePanel {
     renaming: Option<(SceneNodeId, String)>,
-    export_dialog: AsyncFileDialog<(SceneNodeId, ExportFormat)>,
+    export_request: Option<(u64, SceneNodeId)>,
 }
 
 impl SceneTreePanel {
-    pub fn ui(&mut self, ui: &mut egui::Ui, ctx: &mut PanelCtx<'_>) {
-        if let Some(res) = self.export_dialog.poll(ui.ctx())
-            && let Some(path) = res.path
-        {
-            let (target, format) = res.payload;
-            ctx.commands
-                .push(UiCommand::Project(ProjectCmd::ExportNode {
-                    target,
-                    format,
-                    path,
-                }));
-        }
+    pub(crate) fn take_export_request(&mut self, snap: &AppStateSnapshot) -> bool {
+        self.export_request.take().is_some_and(|(epoch, id)| {
+            epoch == snap.project_epoch && can_request_export(snap, id)
+        })
+    }
 
+    pub fn ui(&mut self, ui: &mut egui::Ui, ctx: &mut PanelCtx<'_>, de: bool) {
         card(ui, |ui| {
             ui.horizontal(|ui| {
-                section_title(ui, "Szene");
+                section_title(ui, if de { "Szene" } else { "Scene" });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     Frame::new()
                         .fill(WELL_BG)
@@ -267,12 +275,10 @@ impl SceneTreePanel {
                                             }
                                             *ctx.fit_node = Some(node.id);
                                         }
-                                        let is_mesh = node.kind == SceneNodeKind::Mesh;
                                         let node_id = node.id;
                                         let node_name = node.name.clone();
                                         let node_visible = node.visible;
                                         let node_kind = node.kind;
-                                        let dialog_busy = self.export_dialog.is_open();
                                         name_resp.context_menu(|ui| {
                                             ui.label(
                                                 RichText::new(&node_name)
@@ -282,48 +288,16 @@ impl SceneTreePanel {
                                             );
                                             ui.separator();
 
-                                            if ctx.snap.timelines.iter().any(|t|t.node==node_id) {
-                                                if ui.add_enabled(ctx.snap.device.connected && ctx.snap.active_job.is_none(),egui::Button::new("Weiter scannen · Laser")).clicked() {
-                                                    ctx.commands.push(UiCommand::Capture(scan_api::CaptureCmd::ContinueScan{node:node_id,epoch:ctx.snap.project_epoch}));
-                                                    ui.close();
-                                                }
-                                                ui.separator();
-                                            }
-                                            let export_options = [
-                                                (ExportFormat::Stl, "Export as STL…", is_mesh),
-                                                (ExportFormat::Ply, "Export as PLY…", true),
-                                                (ExportFormat::Obj, "Export as OBJ…", is_mesh),
-                                                (ExportFormat::Glb, "Export as GLB…", is_mesh),
-                                                (
-                                                    ExportFormat::DxfCrossSection,
-                                                    "Export as DXF…",
-                                                    true,
-                                                ),
-                                            ];
-                                            for (fmt, label, allowed) in export_options {
-                                                if ui
-                                                    .add_enabled(
-                                                        allowed && !dialog_busy,
-                                                        egui::Button::new(label),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    let (ext, filter_label) = format_meta(fmt);
-                                                    let suggested = format!(
-                                                        "{}.{ext}",
-                                                        sanitize_filename(&node_name)
-                                                    );
-                                                    self.export_dialog.pick_save(
-                                                        format!(
-                                                            "Export {node_name} ({filter_label})"
-                                                        ),
-                                                        &suggested,
-                                                        ext,
-                                                        filter_label,
-                                                        (node_id, fmt),
-                                                    );
-                                                    ui.close();
-                                                }
+                                            if ui.add_enabled(
+                                                can_request_export(ctx.snap, node_id),
+                                                egui::Button::new(if de { "Objekt exportieren…" } else { "Export object…" }),
+                                            ).on_disabled_hover_text(if de {
+                                                "Exportierbares Objekt auswählen und laufende Vorgänge beenden."
+                                            } else {
+                                                "Select an exportable object and finish any scan or job first."
+                                            }).clicked() {
+                                                self.export_request = Some((ctx.snap.project_epoch, node_id));
+                                                ui.close();
                                             }
 
                                             ui.separator();

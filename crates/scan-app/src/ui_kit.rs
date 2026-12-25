@@ -1,5 +1,7 @@
 //! Reusable Neutral Dark Studio UI primitives built on `egui`.
 
+pub mod fields;
+
 use egui::{
     Color32, CornerRadius, Frame, Margin, Rect, Response, RichText, Sense, Stroke, StrokeKind, Ui,
     Vec2,
@@ -448,9 +450,12 @@ pub fn labeled_slider<Num: egui::emath::Numeric>(
         });
     });
     let w = ui.available_width();
-    ui.spacing_mut().slider_width = w;
-    ui.add(egui::Slider::new(value, range).show_value(false))
-        .changed()
+    let old_width = std::mem::replace(&mut ui.spacing_mut().slider_width, w);
+    let changed = ui
+        .add(egui::Slider::new(value, range).show_value(false))
+        .changed();
+    ui.spacing_mut().slider_width = old_width;
+    changed
 }
 
 pub fn labeled_slider_log<Num: egui::emath::Numeric>(

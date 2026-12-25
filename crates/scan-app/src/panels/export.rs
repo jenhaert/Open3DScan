@@ -2,20 +2,28 @@
 
 use std::path::PathBuf;
 
+use crate::app::ribbon::catalog::Tool;
 use egui::RichText;
-use scan_api::{ExportFormat, ProjectCmd, SceneNodeId, SceneNodeKind, UiCommand};
+use scan_api::{
+    AppStateSnapshot, ExportFormat, ProjectCmd, ScanSessionState, SceneNode, SceneNodeId,
+    SceneNodeKind, UiCommand,
+};
+use serde_json::{Value, json};
 
 use super::PanelCtx;
 use super::file_dialog::{AsyncFileDialog, format_meta, sanitize_filename};
-use crate::theme::TEXT_MUTED;
-use crate::ui_kit::{card, primary_button, secondary_button, section_title, target_badge};
+use crate::theme::STATUS_YELLOW;
+use crate::ui_kit::{card, primary_button, secondary_button, section_title};
 
 enum ExportDialogAction {
     ExportNow {
         target: SceneNodeId,
         format: ExportFormat,
     },
-    PickExportPath,
+    PickExportPath {
+        target: SceneNodeId,
+        format: ExportFormat,
+    },
     SaveProject,
     OpenProject,
     ExportPortable,
@@ -30,7 +38,9 @@ pub struct ExportPanel {
     project_path: String,
     export_path: String,
     format: ExportFormat,
-    dialog: AsyncFileDialog<ExportDialogAction>,
+    dialog: AsyncFileDialog<(u64, ExportDialogAction)>,
+    error: Option<Message>,
+    de: bool,
 }
 
 impl Default for ExportPanel {
@@ -39,34 +49,172 @@ impl Default for ExportPanel {
         let dir = dialog.last_dir().to_path_buf();
         Self {
             project_path: dir.join("scan_session.raptor-proj").display().to_string(),
-            export_path: dir.join("raptor_export.ply").display().to_string(),
+            export_path: String::new(),
+            error: None,
+            de: false,
             format: ExportFormat::Ply,
             dialog,
         }
     }
 }
 
+type Message = (&'static str, &'static str);
+fn tr(de: bool, (german, english): Message) -> &'static str {
+    if de { german } else { english }
+}
+
+// 3MF and E57 have file filters, but no backend writer yet.
+const FORMATS: [ExportFormat; 5] = [
+    ExportFormat::Ply,
+    ExportFormat::Stl,
+    ExportFormat::Obj,
+    ExportFormat::Glb,
+    ExportFormat::DxfCrossSection,
+];
+fn active(s: &AppStateSnapshot) -> Option<&SceneNode> {
+    s.scene.iter().find(|n| Some(n.id) == s.active_node)
+}
+fn requirement(node: Option<&SceneNode>, format: ExportFormat) -> Option<Message> {
+    use SceneNodeKind::*;
+    let Some(node) = node else {
+        return Some(("Objekt auswählen.", "Select an object."));
+    };
+    match format {
+        ExportFormat::Ply => (!matches!(
+            node.kind,
+            PointCloud | Mesh | CadReference | FittedPrimitive
+        ))
+        .then_some((
+            "PLY benötigt eine Punktwolke oder ein Netz.",
+            "PLY requires a point cloud or mesh.",
+        )),
+        ExportFormat::Stl | ExportFormat::Obj | ExportFormat::Glb => {
+            (node.kind != Mesh).then_some((
+                "STL, OBJ und GLB benötigen ein Netz.",
+                "STL, OBJ and GLB require a mesh.",
+            ))
+        }
+        ExportFormat::DxfCrossSection => (!matches!(node.kind, PointCloud | CrossSection))
+            .then_some((
+                "DXF benötigt einen Querschnitt oder eine Punktwolke.",
+                "DXF requires a cross-section or point cloud.",
+            )),
+        _ => Some(("Format nicht unterstützt.", "Unsupported format.")),
+    }
+}
+pub(super) fn can_request_export(s: &AppStateSnapshot, target: SceneNodeId) -> bool {
+    if s.active_node != Some(target) || blocked(s).is_some() {
+        return false;
+    }
+    let node = active(s);
+    FORMATS.iter().any(|&format| requirement(node, format).is_none())
+}
+
+fn blocked(s: &AppStateSnapshot) -> Option<Message> {
+    if s.recording_raw {
+        Some(("Aufzeichnung zuerst beenden.", "Stop recording first."))
+    } else if s.active_job.is_some()
+        || matches!(
+            s.device.session_state,
+            ScanSessionState::Scanning | ScanSessionState::Paused
+        )
+    {
+        Some((
+            "Scan oder Auftrag zuerst beenden.",
+            "Finish the scan or job first.",
+        ))
+    } else {
+        None
+    }
+}
+
 impl ExportPanel {
-    /// Both real native-dialog completion and headless routing tests use this path.
+    pub(crate) fn parameters(&self, tool: Tool) -> Value {
+        if tool == Tool::ExportObject {
+            json!({"format":format_meta(self.format).0})
+        } else {
+            Value::Null
+        }
+    }
+    pub(crate) fn restore(&mut self, tool: Tool, data: &Value) -> bool {
+        if tool != Tool::ExportObject || !data.as_object().is_some_and(|o| o.len() == 1) {
+            return false;
+        }
+        let Some(format) = FORMATS
+            .into_iter()
+            .find(|&f| data["format"] == format_meta(f).0)
+        else {
+            return false;
+        };
+        self.select_format(format);
+        true
+    }
+    fn select_format(&mut self, format: ExportFormat) {
+        self.format = format;
+        if !self.export_path.is_empty() {
+            self.export_path = PathBuf::from(&self.export_path)
+                .with_extension(format_meta(format).0)
+                .display()
+                .to_string();
+        }
+    }
+    pub(crate) fn cancel_operation(&mut self, _tool: Tool, _ctx: &mut PanelCtx<'_>) {
+        // OK also closes the inspector. A launched dialog owns its own target.
+    }
+    pub(crate) fn poll_dialog(
+        &mut self,
+        ctx: &egui::Context,
+        snap: &AppStateSnapshot,
+        commands: &mut Vec<UiCommand>,
+    ) {
+        if let Some(result) = self.dialog.poll(ctx) {
+            self.apply_dialog_result(snap, result, commands);
+        }
+    }
     fn apply_dialog_result(
         &mut self,
-        result: super::file_dialog::DialogResult<ExportDialogAction>,
+        snap: &AppStateSnapshot,
+        result: super::file_dialog::DialogResult<(u64, ExportDialogAction)>,
         commands: &mut Vec<UiCommand>,
     ) {
         let Some(path) = result.path else {
             return;
         };
-        let command = match result.payload {
-            ExportDialogAction::ExportNow { target, format } => {
+        let (epoch, action) = result.payload;
+        self.error = if epoch != snap.project_epoch {
+            Some((
+                "Projekt gewechselt. Vorgang abgebrochen.",
+                "Project changed. Operation cancelled.",
+            ))
+        } else {
+            blocked(snap)
+        };
+        if self.error.is_some() {
+            return;
+        }
+        let command = match action {
+            ExportDialogAction::ExportNow { target, format }
+            | ExportDialogAction::PickExportPath { target, format } => {
+                if snap.active_node != Some(target) || requirement(active(snap), format).is_some() {
+                    self.error = Some((
+                        "Exportziel geändert. Export abgebrochen.",
+                        "Export target changed. Export cancelled.",
+                    ));
+                    return;
+                }
                 self.export_path = path.display().to_string();
+                if matches!(action, ExportDialogAction::PickExportPath { .. }) {
+                    self.select_format(self.format);
+                    return;
+                }
                 ProjectCmd::ExportNode {
                     target,
                     format,
                     path,
                 }
             }
-            ExportDialogAction::PickExportPath => {
-                self.export_path = path.display().to_string();
+            ExportDialogAction::SaveProject if !can_save_project(snap) => {
+                self.error = Some(("Projekt ist leer.", "Project is empty."));
                 return;
             }
             ExportDialogAction::SaveProject => {
@@ -86,216 +234,396 @@ impl ExportPanel {
         commands.push(UiCommand::Project(command));
     }
 
-    pub fn ui(&mut self, ui: &mut egui::Ui, ctx: &mut PanelCtx<'_>) {
-        if let Some(res) = self.dialog.poll(ui.ctx()) {
-            self.apply_dialog_result(res, ctx.commands);
+    pub(crate) fn apply_operation(&mut self, ctx: &mut PanelCtx<'_>, tool: Tool) -> bool {
+        tool == Tool::ExportObject && self.object_dialog(ctx.snap, false)
+    }
+    fn object_dialog(&mut self, s: &AppStateSnapshot, browse: bool) -> bool {
+        if self.dialog.is_open() {
+            return false;
         }
-
-        let active_node = ctx
-            .snap
-            .active_node
-            .and_then(|id| ctx.snap.scene.iter().find(|n| n.id == id));
-
-        target_badge(ui, "Export Target", active_node.map(|n| n.name.as_str()));
-        ui.add_space(8.0);
-
-        let dialog_busy = self.dialog.is_open();
-
-        // Card 1: Export Active Node
-        card(ui, |ui| {
-            section_title(ui, "Export 3D / CAD File");
-            ui.add_space(3.0);
-
-            let is_mesh = active_node.is_some_and(|n| n.kind == SceneNodeKind::Mesh);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                for (fmt, label, ext, enabled) in [
-                    (ExportFormat::Ply, "PLY", "ply", active_node.is_some()),
-                    (ExportFormat::Stl, "STL", "stl", is_mesh),
-                    (ExportFormat::Obj, "OBJ", "obj", is_mesh),
-                    (ExportFormat::Glb, "GLB", "glb", is_mesh),
-                    (
-                        ExportFormat::DxfCrossSection,
-                        "DXF",
-                        "dxf",
-                        active_node.is_some(),
-                    ),
-                ] {
-                    let resp = ui.add_enabled(
-                        enabled,
-                        egui::Button::selectable(
-                            self.format == fmt,
-                            RichText::new(label).monospace().size(11.5),
-                        ),
-                    );
-                    if resp.clicked() {
-                        self.format = fmt;
-                        let mut p = PathBuf::from(&self.export_path);
-                        p.set_extension(ext);
-                        self.export_path = p.display().to_string();
-                    } else if !enabled {
-                        resp.on_hover_text("Requires a Mesh node");
-                    }
-                }
-            });
-
-            if !is_mesh && active_node.is_some() {
-                ui.add_space(2.0);
-                ui.label(
-                    RichText::new("STL / OBJ / GLB require a generated Mesh.")
-                        .size(10.5)
-                        .color(TEXT_MUTED),
-                );
+        let node = active(s);
+        self.error = blocked(s).or_else(|| requirement(node, self.format));
+        let Some(node) = node.filter(|_| self.error.is_none()) else {
+            return false;
+        };
+        let format = self.format;
+        let target = node.id;
+        let (ext, en) = format_meta(format);
+        let filter = if self.de {
+            match format {
+                ExportFormat::Ply => "PLY-Punktwolke / Netz",
+                ExportFormat::Stl => "STL-Netz",
+                ExportFormat::Obj => "Wavefront OBJ-Netz",
+                ExportFormat::Glb => "glTF-Binärnetz",
+                ExportFormat::DxfCrossSection => "DXF-Querschnitt",
+                _ => en,
             }
-
-            ui.add_space(5.0);
-            ui.horizontal(|ui| {
-                let browse_w = 72.0;
-                let edit_w =
-                    (ui.available_width() - browse_w - ui.spacing().item_spacing.x).max(60.0);
-                ui.add(egui::TextEdit::singleline(&mut self.export_path).desired_width(edit_w));
-                if ui
-                    .add_enabled(
-                        !dialog_busy,
-                        egui::Button::new("Browse…").min_size(egui::vec2(browse_w, 0.0)),
-                    )
-                    .clicked()
-                {
-                    let (ext, filter_label) = format_meta(self.format);
-                    let suggested = active_node.map_or_else(
-                        || self.export_path.clone(),
-                        |n| format!("{}.{ext}", sanitize_filename(&n.name)),
-                    );
-                    self.dialog.pick_save(
-                        format!("Choose {filter_label} Export Path"),
-                        &suggested,
-                        ext,
-                        filter_label,
-                        ExportDialogAction::PickExportPath,
-                    );
-                }
-            });
-
-            let can_export = !dialog_busy
-                && match self.format {
-                    ExportFormat::Stl | ExportFormat::Obj | ExportFormat::Glb => is_mesh,
-                    _ => active_node.is_some(),
-                };
-            ui.add_space(6.0);
-            if primary_button(ui, "Export File…", can_export).clicked()
-                && let Some(node) = active_node
-            {
-                let (ext, filter_label) = format_meta(self.format);
-                let suggested = format!("{}.{ext}", sanitize_filename(&node.name));
-                self.dialog.pick_save(
-                    format!("Export {} ({filter_label})", node.name),
-                    &suggested,
-                    ext,
-                    filter_label,
-                    ExportDialogAction::ExportNow {
-                        target: node.id,
-                        format: self.format,
-                    },
-                );
-            }
-        });
-
-        ui.add_space(8.0);
-
-        card(ui, |ui| {
-            section_title(ui, "Portable Capture Project");
-            ui.label("Current scene + original raw + derived sidecars + calibration/history + integrity report. No files are overwritten.");
-            let can_export = !dialog_busy && !ctx.snap.recording_raw;
-            if primary_button(ui, "Export Portable…", can_export).clicked() {
-                self.dialog.pick_save(
-                    "Export Portable Capture Project",
-                    "capture.raptor-archive",
-                    "raptor-archive",
-                    "Open3DScan Portable Archive",
-                    ExportDialogAction::ExportPortable,
-                );
-            }
-            if secondary_button(
-                ui,
-                "Import Portable…",
-                !dialog_busy && !ctx.snap.recording_raw,
+        } else {
+            en
+        };
+        let suggested = if self.export_path.trim().is_empty() {
+            format!("{}.{ext}", sanitize_filename(&node.name))
+        } else {
+            self.export_path.clone()
+        };
+        let (title, action) = if browse {
+            (
+                tr(self.de, ("Exportpfad wählen", "Choose export path")),
+                ExportDialogAction::PickExportPath { target, format },
             )
-            .clicked()
+        } else {
+            (
+                tr(self.de, ("Exportieren", "Export")),
+                ExportDialogAction::ExportNow { target, format },
+            )
+        };
+        self.dialog.pick_save(
+            format!("{title}: {} ({filter})", node.name),
+            &suggested,
+            ext,
+            filter,
+            (s.project_epoch, action),
+        );
+        true
+    }
+    pub(crate) fn operation_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &mut PanelCtx<'_>,
+        tool: Tool,
+        de: bool,
+    ) {
+        self.de = de;
+        let busy = self.dialog.is_open();
+        let reason = blocked(ctx.snap);
+        ui.add_enabled_ui(!busy && reason.is_none(), |ui| {
+            card(ui, |ui| match tool {
+                Tool::ExportObject => self.object_ui(ui, ctx.snap),
+                Tool::ExportProject => self.project_ui(ui, ctx),
+                Tool::Portable => self.portable_ui(ui, ctx.snap),
+                _ => {}
+            })
+        });
+        if busy {
+            ui.weak(tr(de, ("Dateidialog geöffnet …", "File dialog open…")));
+        }
+        if let Some(message) = reason.or(self.error) {
+            ui.colored_label(STATUS_YELLOW, tr(de, message));
+        }
+    }
+    fn object_ui(&mut self, ui: &mut egui::Ui, s: &AppStateSnapshot) {
+        let de = self.de;
+        section_title(ui, tr(de, ("Dateiformat", "File format")));
+        let node = active(s);
+        ui.horizontal_wrapped(|ui| {
+            for format in FORMATS {
+                let missing = requirement(node, format);
+                let label = format_meta(format).0.to_ascii_uppercase();
+                let response = ui.add_enabled(
+                    missing.is_none(),
+                    egui::Button::selectable(self.format == format, label),
+                );
+                if response.clicked() {
+                    self.select_format(format);
+                    self.error = None;
+                }
+                if let Some(message) = missing {
+                    response.on_disabled_hover_text(tr(de, message));
+                }
+            }
+        });
+        let missing = requirement(node, self.format);
+        if let Some(message) = missing {
+            ui.colored_label(STATUS_YELLOW, tr(de, message));
+        }
+        let hint = node
+            .map(|n| {
+                format!(
+                    "{}.{}",
+                    sanitize_filename(&n.name),
+                    format_meta(self.format).0
+                )
+            })
+            .unwrap_or_default();
+        ui.add(
+            egui::TextEdit::singleline(&mut self.export_path)
+                .desired_width(ui.available_width())
+                .hint_text(hint),
+        );
+        if secondary_button(ui, tr(de, ("Durchsuchen …", "Browse…")), missing.is_none()).clicked()
+        {
+            self.object_dialog(s, true);
+        }
+        ui.small(tr(
+            de,
+            (
+                "OK oder Anwenden öffnet den Speicherdialog.",
+                "OK or Apply opens the save dialog.",
+            ),
+        ));
+    }
+    fn project_ui(&mut self, ui: &mut egui::Ui, ctx: &mut PanelCtx<'_>) {
+        let de = self.de;
+        let epoch = ctx.snap.project_epoch;
+        let filter = tr(de, ("Open3DScan-Projekt", "Open3DScan Project"));
+        section_title(
+            ui,
+            tr(de, ("Projekt (.raptor-proj)", "Project (.raptor-proj)")),
+        );
+        ui.add(
+            egui::TextEdit::singleline(&mut self.project_path).desired_width(ui.available_width()),
+        );
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(
+                    can_save_project(ctx.snap),
+                    egui::Button::new(tr(de, ("Speichern …", "Save…"))),
+                )
+                .on_disabled_hover_text(tr(de, ("Projekt ist leer.", "Project is empty.")))
+                .clicked()
             {
-                self.dialog.pick_open(
-                    "Import Portable Capture Project",
-                    "capture.raptor-archive",
-                    "raptor-archive",
-                    "Open3DScan Portable Archive",
-                    ExportDialogAction::ImportPortable,
+                self.error = None;
+                self.dialog.pick_save(
+                    tr(de, ("Projekt speichern", "Save Project")),
+                    &self.project_path,
+                    "raptor-proj",
+                    filter,
+                    (epoch, ExportDialogAction::SaveProject),
                 );
             }
-            ui.small("Import verifies every entry and opens a new sibling .imported folder. Existing destinations and duplicate basenames are rejected.");
-            if ctx.snap.recording_raw {
-                ui.label("Stop recording before exporting or importing.");
+            if ui.button(tr(de, ("Öffnen …", "Open…"))).clicked() {
+                self.error = None;
+                self.dialog.pick_open(
+                    tr(de, ("Projekt öffnen", "Open Project")),
+                    &self.project_path,
+                    "raptor-proj",
+                    filter,
+                    (epoch, ExportDialogAction::OpenProject),
+                );
             }
-            if let Some(report) = &ctx.snap.capture_integrity_report {
-                egui::CollapsingHeader::new("Capture Integrity Report")
-                    .default_open(true)
-                    .show(ui, |ui| {
-                        egui::ScrollArea::vertical()
-                            .max_height(240.0)
-                            .show(ui, |ui| {
-                                ui.label(RichText::new(report).monospace());
-                            });
-                    });
-            } else {
-                ui.small("No capture integrity report available yet.");
+            if ui.button(tr(de, ("Neu", "New"))).clicked() {
+                self.error = None;
+                ctx.commands
+                    .push(UiCommand::Project(ProjectCmd::NewProject));
             }
         });
-        ui.add_space(8.0);
-
-        // Card 2: Project Persistence
-        card(ui, |ui| {
-            section_title(ui, "Project (.raptor-proj)");
-            ui.add_space(3.0);
-            ui.add(
-                egui::TextEdit::singleline(&mut self.project_path)
-                    .desired_width(ui.available_width()),
+    }
+    fn portable_ui(&mut self, ui: &mut egui::Ui, s: &AppStateSnapshot) {
+        let de = self.de;
+        let filter = tr(
+            de,
+            ("Portables Open3DScan-Archiv", "Open3DScan Portable Archive"),
+        );
+        section_title(
+            ui,
+            tr(
+                de,
+                ("Portables Aufnahmeprojekt", "Portable Capture Project"),
+            ),
+        );
+        ui.label(tr(de,("Aktuelle Szene, Rohdaten, abgeleitete Dateien, Kalibrierung, Verlauf und Integritätsbericht. Keine Dateien werden überschrieben.","Current scene, original raw data, derived sidecars, calibration, history and integrity report. No files are overwritten.")));
+        if primary_button(
+            ui,
+            tr(de, ("Archiv exportieren …", "Export Portable…")),
+            true,
+        )
+        .clicked()
+        {
+            self.error = None;
+            self.dialog.pick_save(
+                tr(
+                    de,
+                    (
+                        "Portables Aufnahmeprojekt exportieren",
+                        "Export Portable Capture Project",
+                    ),
+                ),
+                "capture.raptor-archive",
+                "raptor-archive",
+                filter,
+                (s.project_epoch, ExportDialogAction::ExportPortable),
             );
-            ui.add_space(5.0);
-            ui.columns(3, |cols| {
-                if secondary_button(
-                    &mut cols[0],
-                    "Save…",
-                    !dialog_busy && can_save_project(ctx.snap),
-                )
-                .clicked()
-                {
-                    self.dialog.pick_save(
-                        "Save Project",
-                        &self.project_path,
-                        "raptor-proj",
-                        "Open3DScan Project",
-                        ExportDialogAction::SaveProject,
-                    );
-                }
-                if secondary_button(&mut cols[1], "Open…", !dialog_busy).clicked() {
-                    self.dialog.pick_open(
-                        "Open Project",
-                        &self.project_path,
-                        "raptor-proj",
-                        "Open3DScan Project",
-                        ExportDialogAction::OpenProject,
-                    );
-                }
-                if secondary_button(&mut cols[2], "New", true).clicked() {
-                    ctx.commands
-                        .push(UiCommand::Project(ProjectCmd::NewProject));
-                }
+        }
+        if secondary_button(
+            ui,
+            tr(de, ("Archiv importieren …", "Import Portable…")),
+            true,
+        )
+        .clicked()
+        {
+            self.error = None;
+            self.dialog.pick_open(
+                tr(
+                    de,
+                    (
+                        "Portables Aufnahmeprojekt importieren",
+                        "Import Portable Capture Project",
+                    ),
+                ),
+                "capture.raptor-archive",
+                "raptor-archive",
+                filter,
+                (s.project_epoch, ExportDialogAction::ImportPortable),
+            );
+        }
+        ui.small(tr(de,("Der Import prüft alle Einträge und öffnet einen neuen .imported-Ordner neben dem Archiv. Vorhandene Ziele und doppelte Dateinamen werden abgelehnt.","Import verifies every entry and opens a new sibling .imported folder. Existing destinations and duplicate basenames are rejected.")));
+        if let Some(report) = &s.capture_integrity_report {
+            egui::CollapsingHeader::new(tr(
+                de,
+                (
+                    "Integritätsbericht der Aufnahme",
+                    "Capture Integrity Report",
+                ),
+            ))
+            .default_open(true)
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(240.0)
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(report).monospace());
+                    });
             });
-        });
+        } else {
+            ui.small(tr(
+                de,
+                (
+                    "Noch kein Integritätsbericht vorhanden.",
+                    "No capture integrity report available yet.",
+                ),
+            ));
+        }
     }
 }
 #[cfg(test)]
 mod portable_ui_tests {
     use super::super::file_dialog::DialogResult;
     use super::*;
+    #[test]
+    fn german_operations_render_only_their_own_controls_without_dispatch() {
+        let mut panel = ExportPanel::default();
+        let snap = AppStateSnapshot::default();
+        let mut commands = Vec::new();
+        for (tool, expected, absent) in [
+            (Tool::ExportObject, "Durchsuchen", "Projekt ("),
+            (Tool::ExportProject, "Speichern", "Archiv importieren"),
+            (Tool::Portable, "Archiv importieren", "Durchsuchen"),
+        ] {
+            let mut output = egui::Context::default().run_ui(Default::default(), |ui| {
+                panel.operation_ui(
+                    ui,
+                    &mut PanelCtx {
+                        snap: &snap,
+                        commands: &mut commands,
+                        fit_node: &mut None,
+                        selected_points: 0,
+                        interaction: &mut Default::default(),
+                    },
+                    tool,
+                    true,
+                );
+            });
+            output.textures_delta.clear();
+            let labels: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::epaint::Shape::Text(t) => Some(t.galley.text()),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                labels.iter().any(|label| label.contains(expected)),
+                "{labels:?}"
+            );
+            assert!(!labels.iter().any(|label| label.contains(absent)));
+            assert!(commands.is_empty() && !panel.dialog.is_open());
+        }
+    }
+
+    #[test]
+    fn archive_completion_rechecks_recording() {
+        let mut panel = ExportPanel::default();
+        let snap = AppStateSnapshot {
+            recording_raw: true,
+            ..Default::default()
+        };
+        let mut commands = Vec::new();
+        panel.dialog.complete_for_test(DialogResult {
+            path: Some("capture.raptor-archive".into()),
+            payload: (snap.project_epoch, ExportDialogAction::ImportPortable),
+        });
+        panel.poll_dialog(&egui::Context::default(), &snap, &mut commands);
+        assert!(commands.is_empty());
+        assert!(panel.error.is_some());
+    }
+
+    #[test]
+    fn only_supported_formats_are_reusable_and_restore_is_atomic() {
+        let mut panel = ExportPanel::default();
+        for format in ["ply", "stl", "obj", "glb", "dxf"] {
+            let data = json!({"format":format});
+            assert!(panel.restore(Tool::ExportObject, &data));
+            assert_eq!(panel.parameters(Tool::ExportObject), data);
+        }
+        for bad in [
+            json!({"format":"ply","path":"other"}),
+            json!({"format":"e57"}),
+            json!({"format":"3mf"}),
+            Value::Null,
+        ] {
+            assert!(!panel.restore(Tool::ExportObject, &bad));
+            assert_eq!(panel.format, ExportFormat::DxfCrossSection);
+        }
+        for tool in [Tool::ExportProject, Tool::Portable] {
+            assert_eq!(panel.parameters(tool), Value::Null);
+            assert!(!panel.restore(tool, &json!({"format":"ply"})));
+        }
+    }
+
+    #[test]
+    fn object_completion_is_single_use_and_bound_to_target_and_project() {
+        use scan_api::ScannerBackend;
+        let mut snap = scan_backend::MockScannerBackend::new().snapshot();
+        let target = snap.scene[0].id;
+        snap.scene[0].kind = SceneNodeKind::PointCloud;
+        snap.active_node = Some(target);
+        let epoch = snap.project_epoch;
+        let mut panel = ExportPanel::default();
+        let mut commands = Vec::new();
+        let ctx = egui::Context::default();
+        let mut complete = |snap: &AppStateSnapshot, format| {
+            panel.dialog.complete_for_test(DialogResult {
+                path: Some("part.ply".into()),
+                payload: (epoch, ExportDialogAction::ExportNow { target, format }),
+            });
+            panel.poll_dialog(&ctx, snap, &mut commands);
+            panel.poll_dialog(&ctx, snap, &mut commands);
+            std::mem::take(&mut commands)
+        };
+        assert!(complete(&snap, ExportFormat::Stl).is_empty());
+        snap.scene[0].kind = SceneNodeKind::Mesh;
+        assert!(complete(&snap, ExportFormat::DxfCrossSection).is_empty());
+        snap.scene[0].kind = SceneNodeKind::CrossSection;
+        assert!(complete(&snap, ExportFormat::Ply).is_empty());
+        snap.scene[0].kind = SceneNodeKind::PointCloud;
+        snap.active_job = Some(scan_api::JobProgress {
+            label: "Processing".into(),
+            fraction: None,
+        });
+        assert!(!can_request_export(&snap, target));
+        assert!(complete(&snap, ExportFormat::Ply).is_empty());
+        snap.active_job = None;
+        snap.active_node = None;
+        assert!(!can_request_export(&snap, target));
+        assert!(complete(&snap, ExportFormat::Ply).is_empty());
+        snap.active_node = Some(target);
+        snap.project_epoch += 1;
+        assert!(complete(&snap, ExportFormat::Ply).is_empty());
+        snap.project_epoch = epoch;
+        assert!(
+            matches!(complete(&snap,ExportFormat::Ply).as_slice(), [UiCommand::Project(ProjectCmd::ExportNode{target:id,format:ExportFormat::Ply,path})] if *id == target && path == &PathBuf::from("part.ply"))
+        );
+    }
 
     #[test]
     fn completed_capture_without_scene_can_be_saved_from_export_panel() {
@@ -322,7 +650,7 @@ mod portable_ui_tests {
             .dialog
             .complete_for_test(super::super::file_dialog::DialogResult {
                 path: Some(PathBuf::from("offline.raptor-archive")),
-                payload: ExportDialogAction::ExportPortable,
+                payload: (snapshot.project_epoch, ExportDialogAction::ExportPortable),
             });
         let mut commands = Vec::new();
         let mut fit_node = None;
@@ -336,7 +664,8 @@ mod portable_ui_tests {
                 ..Default::default()
             },
             |ui| {
-                panel.ui(
+                panel.poll_dialog(ui.ctx(), &snapshot, &mut commands);
+                panel.operation_ui(
                     ui,
                     &mut PanelCtx {
                         snap: &snapshot,
@@ -345,6 +674,8 @@ mod portable_ui_tests {
                         selected_points: 0,
                         interaction: &mut interaction,
                     },
+                    Tool::Portable,
+                    false,
                 );
             },
         );
@@ -479,27 +810,13 @@ mod portable_ui_tests {
         let mut panel = ExportPanel::default();
         let ctx = egui::Context::default();
         let mut route = |action, path: PathBuf, backend: &mut scan_backend::MockScannerBackend| {
+            let snapshot = backend.snapshot();
             panel.dialog.complete_for_test(DialogResult {
                 path: Some(path),
-                payload: action,
+                payload: (snapshot.project_epoch, action),
             });
-            let snapshot = backend.snapshot();
             let mut commands = Vec::new();
-            let mut fit_node = None;
-            let mut interaction = crate::interaction::ViewportInteraction::default();
-            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                panel.ui(
-                    ui,
-                    &mut PanelCtx {
-                        snap: &snapshot,
-                        commands: &mut commands,
-                        fit_node: &mut fit_node,
-                        selected_points: 0,
-                        interaction: &mut interaction,
-                    },
-                );
-            });
-            output.textures_delta.clear();
+            panel.poll_dialog(&ctx, &snapshot, &mut commands);
             assert_eq!(commands.len(), 1);
             for command in commands {
                 backend.send(command).unwrap();
@@ -603,9 +920,13 @@ mod portable_ui_tests {
         let mut commands = Vec::new();
         let path = PathBuf::from("/chosen/session.raptor-archive");
         panel.apply_dialog_result(
+            &AppStateSnapshot::default(),
             DialogResult {
                 path: Some(path.clone()),
-                payload: ExportDialogAction::ExportPortable,
+                payload: (
+                    AppStateSnapshot::default().project_epoch,
+                    ExportDialogAction::ExportPortable,
+                ),
             },
             &mut commands,
         );
@@ -613,17 +934,25 @@ mod portable_ui_tests {
             matches!(&commands[0], UiCommand::Project(ProjectCmd::ExportPortable {out,extras}) if out==&path && extras.is_empty())
         );
         panel.apply_dialog_result(
+            &AppStateSnapshot::default(),
             DialogResult {
                 path: Some(path.clone()),
-                payload: ExportDialogAction::ImportPortable,
+                payload: (
+                    AppStateSnapshot::default().project_epoch,
+                    ExportDialogAction::ImportPortable,
+                ),
             },
             &mut commands,
         );
         assert!(matches!(&commands[1], UiCommand::Project(ProjectCmd::OpenProject(p)) if p==&path));
         panel.apply_dialog_result(
+            &AppStateSnapshot::default(),
             DialogResult {
                 path: None,
-                payload: ExportDialogAction::ExportPortable,
+                payload: (
+                    AppStateSnapshot::default().project_epoch,
+                    ExportDialogAction::ExportPortable,
+                ),
             },
             &mut commands,
         );

@@ -35,6 +35,32 @@ impl Page {
         Self::System,
         Self::About,
     ];
+    pub fn caption(self, de: bool) -> &'static str {
+        let t = |a: &'static str, b: &'static str| if de { a } else { b };
+        match self {
+            Page::Look => t("Darstellung", "Appearance"),
+            Page::Language => t("Sprache", "Language"),
+            Page::Navigation => t("3D-Navigation", "3D navigation"),
+            Page::Hotkeys => "Hotkeys",
+            Page::Calibration => t("Kalibrierung", "Calibration"),
+            Page::Scanner => t("Scanner", "Scanners"),
+            Page::Hardware => "Hardware",
+            Page::Performance => t("Leistung", "Performance"),
+            Page::Gpu => t("Grafik & GPU", "Graphics & GPU"),
+            Page::System => t("Systeminfo", "System info"),
+            Page::About => t("Über Open3DScan", "About Open3DScan"),
+        }
+    }
+
+    pub fn group(self, de: bool) -> &'static str {
+        match self {
+            Self::Scanner | Self::Hardware | Self::Calibration | Self::Performance | Self::Gpu => "HARDWARE",
+            Self::System | Self::About => "INFORMATION",
+            _ if de => "OBERFLÄCHE",
+            _ => "INTERFACE",
+        }
+    }
+
     pub fn matches(self, query: &str) -> bool {
         let tags = match self {
             Self::Look => {
@@ -63,7 +89,11 @@ impl Page {
             }
             Self::About => "über open3dscan about open3dscan mitwirkende credits contributors version buildnummer build number lizenz license git github",
         };
-        tags.contains(&query.trim().to_lowercase())
+        let query = query.trim().to_lowercase();
+        tags.contains(&query) || [true, false].into_iter().any(|de| {
+            self.caption(de).to_lowercase().contains(&query)
+                || self.group(de).to_lowercase().contains(&query)
+        })
     }
 }
 #[cfg(test)]
@@ -90,6 +120,12 @@ mod tests {
 
     #[test]
     fn search_matches_every_visible_page_label() {
+        for page in Page::ALL {
+            for de in [true, false] {
+                assert!(page.matches(page.caption(de)));
+                assert!(!page.group(de).is_empty());
+            }
+        }
         assert!(
             Page::ALL
                 .iter()

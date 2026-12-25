@@ -57,8 +57,19 @@ fn edit_reasons_and_exact_commands() {
             "Scan läuft" => s.device.session_state = ScanSessionState::Scanning,
             _ => {}
         }
+        let recording = capture_active(&s);
+        if recording {
+            assert!(crate::panels::edit::action_target(&s, SceneNodeKind::PointCloud)
+                .unwrap_err().contains(reason));
+        }
         *state.lock().unwrap() = s;
         let frame = app_frame_events(&mut app, &ctx, vec![]);
+        if recording {
+            assert_eq!(app.stage, WorkflowStage::Scan);
+            assert!(!frame.iter().any(|(t, _)| t == CLOUD || t == MESH));
+            assert!(control.lock().unwrap().edits.is_empty());
+            continue;
+        }
         assert!(
             frame.iter().any(|(t, p)| t.contains(reason) && p.y < 180.),
             "missing {reason}: {:?}",
@@ -69,6 +80,7 @@ fn edit_reasons_and_exact_commands() {
             assert!(control.lock().unwrap().edits.is_empty());
         }
     }
+    app.set_stage(WorkflowStage::Edit, &snap, &mut Vec::new());
     for (id, label, why) in [
         (21, CLOUD, "Netz auswählen"),
         (22, MESH, "Punktwolke auswählen"),

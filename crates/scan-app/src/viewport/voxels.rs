@@ -282,7 +282,7 @@ mod tests {
         assert!(focus(&mut camera, VoxelDisplay::Live, &snap, &nodes));
         assert_eq!(camera.target, [12.125, 2.125, 2.125]);
         let rect = Rect::from_min_size(Pos2::ZERO, vec2(640., 480.));
-        let rendered = egui::Context::default().run_ui(
+        let mut rendered = egui::Context::default().run_ui(
             egui::RawInput {
                 screen_rect: Some(rect),
                 events: vec![egui::Event::PointerMoved(rect.center())],
@@ -299,6 +299,7 @@ mod tests {
                 )
             },
         );
+        rendered.textures_delta.clear();
         let mut text = String::new();
         let mut edges = 0;
         for shape in rendered.shapes {
@@ -335,7 +336,7 @@ mod tests {
         assert!(focus(&mut camera, VoxelDisplay::Reference, &snap, &[]));
         let context = egui::Context::default();
         let rect = Rect::from_min_size(Pos2::ZERO, vec2(640.0, 480.0));
-        let rendered = context.run_ui(
+        let mut rendered = context.run_ui(
             egui::RawInput {
                 screen_rect: Some(rect),
                 ..Default::default()
@@ -351,6 +352,7 @@ mod tests {
                 );
             },
         );
+        rendered.textures_delta.clear();
         let edges = rendered
             .shapes
             .iter()

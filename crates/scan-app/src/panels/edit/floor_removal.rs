@@ -1,7 +1,7 @@
 //! Automatic floor detection or a plane explicitly defined by three viewport picks.
 use super::{EditCmd, PanelCtx, SceneNodeId, SinglePickMode, Value, json, number, tr};
 use crate::interaction::PickedPoint;
-use crate::ui_kit::{labeled_slider, secondary_button};
+use crate::ui_kit::{fields, secondary_button};
 
 const DISTANCE: std::ops::RangeInclusive<f64> = 0.2..=20.0;
 
@@ -75,22 +75,20 @@ impl FloorRemovalTool {
     }
 
     pub(super) fn ui(&mut self, ui: &mut egui::Ui, ctx: &mut PanelCtx<'_>, de: bool) {
-        labeled_slider(
+        fields::slider(
             ui,
             tr(de, "Ebenentoleranz", "Plane tolerance"),
             &mut self.distance_mm,
             DISTANCE,
             |v| format!("{v:.1} mm"),
         );
-        ui.radio_value(
+        fields::choice(
+            ui,
             &mut self.manual,
-            false,
-            tr(de, "Automatisch (RANSAC)", "Automatic (RANSAC)"),
-        );
-        ui.radio_value(
-            &mut self.manual,
-            true,
-            tr(de, "Drei-Punkt-Ebene", "Three-point plane"),
+            &[
+                (false, tr(de, "Automatisch (RANSAC)", "Automatic (RANSAC)")),
+                (true, tr(de, "Drei-Punkt-Ebene", "Three-point plane")),
+            ],
         );
         if !self.manual {
             clear(ctx);
@@ -134,7 +132,8 @@ impl FloorRemovalTool {
             let [x, y, z] = pt.pos_mm;
             ui.small(format!("{} · {src}: {x:.1}, {y:.1}, {z:.1} mm", i + 1));
         }
-        ui.checkbox(
+        fields::toggle(
+            ui,
             &mut self.remove_below,
             tr(
                 de,
@@ -145,11 +144,14 @@ impl FloorRemovalTool {
         let valid =
             compute_floor_plane(&state.floor_pick_points, state.floor_flip_normal).is_some();
         if state.floor_pick_points.len() == 3 && !valid {
-            ui.label(tr(
-                de,
-                "Drei Punkte wählen, die nicht auf einer Geraden liegen.",
-                "Choose three points that are not on a line.",
-            ));
+            fields::validation(
+                ui,
+                tr(
+                    de,
+                    "Drei Punkte wählen, die nicht auf einer Geraden liegen.",
+                    "Choose three points that are not on a line.",
+                ),
+            );
         } else if valid && self.remove_below {
             ui.small(tr(
                 de,

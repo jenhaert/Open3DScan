@@ -270,59 +270,61 @@ impl ViewportWidget {
                             {
                                 self.show_markers = !self.show_markers;
                             }
-                            if icon_toggle_button(
-                                ui,
-                                Icon::LaserLines,
-                                "",
-                                self.show_laser_lines,
-                                ACCENT_CYAN,
-                            )
-                            .on_hover_text("Toggle Live Laser Lines")
-                            .clicked()
-                            {
-                                self.show_laser_lines = !self.show_laser_lines;
-                            }
-                            let follow_label = if self.follow_scan {
-                                "Scanner Cam"
-                            } else {
-                                "Free Cam"
-                            };
-                            let follow_tip = if self.follow_scan {
-                                "Attached to scanner camera — click to detach (or orbit/pan/zoom)"
-                            } else {
-                                "Detached free camera — click to attach to scanner camera"
-                            };
-                            if icon_toggle_button(
-                                ui,
-                                Icon::Follow,
-                                follow_label,
-                                self.follow_scan,
-                                ACCENT_CYAN,
-                            )
-                            .on_hover_ui(|ui| { ui.label(hint(ui.ctx(), follow_tip, &[Action::Follow])); })
-                            .clicked()
-                            {
-                                self.follow_scan = !self.follow_scan;
-                            }
-                            if self.follow_scan {
-                                let roll_lbl = if self.scanner_cam_roll_quarters == 0 {
-                                    "↻".to_string()
-                                } else {
-                                    format!("↻{}°", u16::from(self.scanner_cam_roll_quarters) * 90)
-                                };
-                                if ui
-                                    .selectable_label(
-                                        self.scanner_cam_roll_quarters != 0,
-                                        RichText::new(roll_lbl).size(11.0),
-                                    )
-                                    .on_hover_text("Roll Scanner Cam view 90° clockwise (0°/90°/180°/270°)")
-                                    .clicked()
+                            if !show_selection_tools {
+                                if icon_toggle_button(
+                                    ui,
+                                    Icon::LaserLines,
+                                    "",
+                                    self.show_laser_lines,
+                                    ACCENT_CYAN,
+                                )
+                                .on_hover_text("Toggle Live Laser Lines")
+                                .clicked()
                                 {
-                                    self.scanner_cam_roll_quarters =
-                                        (self.scanner_cam_roll_quarters + 1) % 4;
+                                    self.show_laser_lines = !self.show_laser_lines;
                                 }
+                                let follow_label = if self.follow_scan {
+                                    "Scanner Cam"
+                                } else {
+                                    "Free Cam"
+                                };
+                                let follow_tip = if self.follow_scan {
+                                    "Attached to scanner camera — click to detach (or orbit/pan/zoom)"
+                                } else {
+                                    "Detached free camera — click to attach to scanner camera"
+                                };
+                                if icon_toggle_button(
+                                    ui,
+                                    Icon::Follow,
+                                    follow_label,
+                                    self.follow_scan,
+                                    ACCENT_CYAN,
+                                )
+                                .on_hover_ui(|ui| { ui.label(hint(ui.ctx(), follow_tip, &[Action::Follow])); })
+                                .clicked()
+                                {
+                                    self.follow_scan = !self.follow_scan;
+                                }
+                                if self.follow_scan {
+                                    let roll_lbl = if self.scanner_cam_roll_quarters == 0 {
+                                        "↻".to_string()
+                                    } else {
+                                        format!("↻{}°", u16::from(self.scanner_cam_roll_quarters) * 90)
+                                    };
+                                    if ui
+                                        .selectable_label(
+                                            self.scanner_cam_roll_quarters != 0,
+                                            RichText::new(roll_lbl).size(11.0),
+                                        )
+                                        .on_hover_text("Roll Scanner Cam view 90° clockwise (0°/90°/180°/270°)")
+                                        .clicked()
+                                    {
+                                        self.scanner_cam_roll_quarters =
+                                            (self.scanner_cam_roll_quarters + 1) % 4;
+                                    }
+                                }
+                                ui.separator();
                             }
-                            ui.separator();
                             if icon_toggle_button(ui, Icon::Focus, "Fit", false, ACCENT_CYAN)
                                 .on_hover_ui(|ui| { ui.label(hint(ui.ctx(), "Frame Active Node", &[Action::Fit])); })
                                 .clicked()

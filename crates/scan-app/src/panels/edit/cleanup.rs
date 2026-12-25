@@ -1,6 +1,6 @@
 //! One cleanup threshold at a time. Preview highlights use the cloud selection buffer.
 use super::{EditCmd, PanelCtx, SceneNodeId, Tool, UiCommand, tr};
-use crate::ui_kit::{format_count, labeled_slider};
+use crate::ui_kit::{fields, format_count};
 use std::{
     ops::RangeInclusive,
     time::{Duration, Instant},
@@ -61,7 +61,7 @@ impl CleanupTool {
     ) {
         let threshold = match tool {
             Tool::Outliers => {
-                labeled_slider(
+                fields::slider(
                     ui,
                     tr(de, "Ausreißergrenze", "Outlier threshold"),
                     &mut self.std_ratio,
@@ -71,7 +71,7 @@ impl CleanupTool {
                 self.std_ratio
             }
             Tool::Islands => {
-                labeled_slider(
+                fields::slider(
                     ui,
                     tr(de, "Mindestanteil pro Insel", "Minimum island ratio"),
                     &mut self.min_ratio,
@@ -81,7 +81,7 @@ impl CleanupTool {
                 self.min_ratio
             }
             Tool::Quality => {
-                labeled_slider(
+                fields::slider(
                     ui,
                     tr(de, "Mindestqualität", "Minimum scan quality"),
                     &mut self.min_quality,
@@ -109,7 +109,7 @@ impl CleanupTool {
             ));
             return;
         }
-        ui.checkbox(&mut live, tr(de, "Vorschau im Modell", "Live preview"));
+        fields::toggle(ui, &mut live, tr(de, "Vorschau im Modell", "Live preview"));
         if !live {
             self.cancel(ctx);
             return;
