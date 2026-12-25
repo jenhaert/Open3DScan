@@ -1,5 +1,5 @@
-//! Scan inspector: fixed session transport and one scrollable ribbon section.
-use crate::app::ribbon::catalog::Tool;
+//! Fixed transport above one continuous parameter list or separate diagnostics.
+use crate::app::ribbon::catalog::{SCAN_PARAMETERS, Tool};
 
 use std::path::PathBuf;
 
@@ -26,6 +26,7 @@ enum PrimaryScanMode {
 mod timeline;
 
 pub(crate) struct ScanPanel {
+    pub(crate) jump_to: Option<Tool>,
     timeline_preview: timeline::Preview,
     primary_mode: PrimaryScanMode,
     use_markers: bool,
@@ -309,6 +310,7 @@ fn preset_name(p: &ScanPreset, de: bool) -> &str {
 impl Default for ScanPanel {
     fn default() -> Self {
         Self {
+            jump_to: None,
             primary_mode: PrimaryScanMode::BlueLight,
             use_markers: true,
             color_mapping: false,
@@ -401,7 +403,14 @@ impl ScanPanel {
             color_mapping,
         )));
     }
-    pub fn ui(&mut self, ui: &mut egui::Ui, ctx: &mut PanelCtx<'_>, tool: Tool, de: bool) {
+    pub fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &mut PanelCtx<'_>,
+        tool: Tool,
+        de: bool,
+        profile: &mut scan_backend::CaptureProfile,
+    ) {
         let dev = &ctx.snap.device;
 
         let current = (
@@ -441,18 +450,42 @@ impl ScanPanel {
         }
         ui.push_id(("scan_transport", &dev.active_scanner_id), |ui| self.transport(ui, ctx, de));
         ui.add_space(6.);
+        let diagnostics = tool == Tool::ScanDiagnostics;
+        let jump = self.jump_to.take();
         egui::ScrollArea::vertical()
-            .id_salt(("scan_section", tool))
+            .id_salt(("scan_list", diagnostics))
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.push_id(tool, |ui| match tool {
-                    Tool::CaptureSetup => self.capture_setup(ui, ctx, de),
-                    Tool::Exposure => self.exposure(ui, ctx, de),
-                    Tool::Fusion => self.fusion(ui, ctx, de),
-                    Tool::ScanProfiles => self.profiles(ui, ctx, de),
-                    Tool::ScanDiagnostics => self.diagnostics(ui, ctx, de),
-                    _ => self.device(ui, ctx, de),
-                });
+                if diagnostics {
+                    ui.push_id(tool, |ui| self.diagnostics(ui, ctx, de));
+                    return;
+                }
+                for &section in SCAN_PARAMETERS {
+                    if jump == Some(section) {
+                        ui.scroll_to_cursor(Some(egui::Align::Min));
+                    }
+                    ui.push_id(section, |ui| match section {
+                        Tool::CaptureMode => {
+                            card(ui, |ui| {
+                                section_title(ui, tr(de, "Aufnahmeprofil", "Capture profile"));
+                                let active = locked(&ctx.snap.device) || ctx.snap.recording_raw;
+                                ui.add_enabled_ui(!active, |ui| {
+                                    crate::settings::capture_options(ui, profile, de);
+                                });
+                                if active {
+                                    ui.small(tr(de, "Profilwechsel nach Stopp", "Stop to change profile"));
+                                }
+                            });
+                        }
+                        Tool::Device => self.device(ui, ctx, de),
+                        Tool::CaptureSetup => self.capture_setup(ui, ctx, de),
+                        Tool::Exposure => self.exposure(ui, ctx, de),
+                        Tool::Fusion => self.fusion(ui, ctx, de),
+                        Tool::MarkerMap => self.marker_map(ui, ctx, de),
+                        Tool::ScanProfiles => self.profiles(ui, ctx, de),
+                        _ => unreachable!("not a scan parameter"),
+                    });
+                }
             });
     }
 
@@ -1778,52 +1811,45 @@ impl ScanPanel {
                 });
             },
         );
+    }
 
-        ui.add_space(8.0);
-
-        // Card 5: Collapsible Global Marker Map
-        collapsible_card(
-            ui,
-            "scan_global_markers",
-            tr(de, "Globale Markerkarte", "Global Marker Map"),
-            false,
-            |ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.markers_path)
-                        .desired_width(ui.available_width()),
-                );
-                ui.add_space(4.0);
-                ui.columns(3, |cols| {
-                    if secondary_button(&mut cols[0], tr(de, "Speichern", "Save Map"), true)
-                        .clicked()
-                    {
-                        ctx.commands
-                            .push(UiCommand::Capture(CaptureCmd::SaveGlobalMarkers(
-                                PathBuf::from(&self.markers_path),
-                            )));
-                    }
-                    if secondary_button(&mut cols[1], tr(de, "Laden", "Load Map"), !locked(dev))
-                        .clicked()
-                    {
-                        ctx.commands
-                            .push(UiCommand::Capture(CaptureCmd::LoadGlobalMarkers(
-                                PathBuf::from(&self.markers_path),
-                            )));
-                    }
-                    if danger_button(&mut cols[2], tr(de, "Löschen", "Reset"), !locked(dev))
-                        .on_hover_text(tr(
-                            de,
-                            "Alle geladenen und gescannten Referenzmarker löschen",
-                            "Clear all loaded / scanned reference markers from memory",
-                        ))
-                        .clicked()
-                    {
-                        ctx.commands
-                            .push(UiCommand::Capture(CaptureCmd::ClearGlobalMarkers));
-                    }
-                });
-            },
-        );
+    fn marker_map(&mut self, ui: &mut egui::Ui, ctx: &mut PanelCtx<'_>, de: bool) {
+        let dev = &ctx.snap.device;
+        card(ui, |ui| {
+            section_title(ui, tr(de, "Globale Markerkarte", "Global Marker Map"));
+            ui.add(
+                egui::TextEdit::singleline(&mut self.markers_path)
+                    .desired_width(ui.available_width()),
+            );
+            ui.add_space(4.0);
+            ui.columns(3, |cols| {
+                if secondary_button(&mut cols[0], tr(de, "Speichern", "Save Map"), true).clicked() {
+                    ctx.commands
+                        .push(UiCommand::Capture(CaptureCmd::SaveGlobalMarkers(
+                            PathBuf::from(&self.markers_path),
+                        )));
+                }
+                if secondary_button(&mut cols[1], tr(de, "Laden", "Load Map"), !locked(dev))
+                    .clicked()
+                {
+                    ctx.commands
+                        .push(UiCommand::Capture(CaptureCmd::LoadGlobalMarkers(
+                            PathBuf::from(&self.markers_path),
+                        )));
+                }
+                if danger_button(&mut cols[2], tr(de, "Löschen", "Reset"), !locked(dev))
+                    .on_hover_text(tr(
+                        de,
+                        "Alle geladenen und gescannten Referenzmarker löschen",
+                        "Clear all loaded / scanned reference markers from memory",
+                    ))
+                    .clicked()
+                {
+                    ctx.commands
+                        .push(UiCommand::Capture(CaptureCmd::ClearGlobalMarkers));
+                }
+            });
+        });
     }
 }
 
@@ -1847,9 +1873,11 @@ mod profile_sync_tests {
     }
 
     #[test]
-    fn transport_precedes_section() {
+    fn transport_precedes_all_parameters_or_separate_diagnostics() {
         let mut panel = ScanPanel::default();
         for (tool, title) in [
+            (Tool::CaptureMode, "CAPTURE PROFILE"),
+            (Tool::MarkerMap, "GLOBAL MARKER MAP"),
             (Tool::Device, "SCANNER"),
             (Tool::CaptureSetup, "SCAN MODE"),
             (Tool::Exposure, "SENSOR & OPTICS"),
@@ -1874,6 +1902,7 @@ mod profile_sync_tests {
                     },
                     tool,
                     false,
+                    &mut Default::default(),
                 );
             });
             output.textures_delta.clear();
@@ -1889,7 +1918,30 @@ mod profile_sync_tests {
             assert_eq!(labels.first(), Some(&"Pause"));
             assert_eq!(labels.get(1), Some(&"Stop"));
             assert!(labels.contains(&title), "{tool:?}: {labels:?}");
-            assert_eq!(labels.contains(&"SCAN MODE"), tool == Tool::CaptureSetup);
+            // The noise filter also has a Classic option. Check the profile row as a unit.
+            assert_eq!(
+                labels.windows(3).any(|w| w == ["Classic", "Laser+", "High-End"]),
+                tool != Tool::ScanDiagnostics
+            );
+            for heading in [
+                "SCANNER",
+                "SCAN MODE",
+                "SENSOR & OPTICS",
+                "LIVE FUSION",
+                "SCAN PRESETS",
+                "GLOBAL MARKER MAP",
+                "CAPTURE PROFILE",
+            ] {
+                assert_eq!(
+                    labels.iter().filter(|&&s| s == heading).count(),
+                    usize::from(tool != Tool::ScanDiagnostics),
+                    "{tool:?}: {heading}"
+                );
+            }
+            assert_eq!(
+                labels.contains(&"DIAGNOSTICS"),
+                tool == Tool::ScanDiagnostics
+            );
         }
     }
 
@@ -1904,7 +1956,7 @@ mod profile_sync_tests {
                 panel.ui(ui, &mut PanelCtx {
                     snap, commands: &mut commands, fit_node: &mut None,
                     selected_points: 0, interaction: &mut Default::default(),
-                }, Tool::Device, true);
+                }, Tool::Device, true, &mut Default::default());
             });
             output.textures_delta.clear();
             assert!(commands.is_empty());
@@ -1968,6 +2020,7 @@ mod profile_sync_tests {
                             },
                             Tool::Fusion,
                             true,
+                            &mut Default::default(),
                         );
                     },
                 );

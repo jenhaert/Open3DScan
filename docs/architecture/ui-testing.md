@@ -4,6 +4,7 @@ Use offline Cargo commands from the repository root when dependencies are cached
 
 ## Required negative tests
 
+- With an isolated mock configuration switch Classic → High-End → Laser+. Check the saved profile, return from Diagnostics, check the selection again and verify it is locked during recording and pause. Jump to the marker map, scroll freely, and confirm the transport stays fixed.
 - Try leaving Scan by menu, category, shortcut, global result and pinned operation in both scanning and paused states. Repeat for raw recording. Stop must remain accessible. On an idle transition check the worker receives exactly one physical Start suspension and one release upon return. Reject a failed queue request.
 - In **each** Studio category and Export check for leaked scanner identity, transport, tracking banner, laser display and live camera controls. Open the catalog, search both languages and check pin management. Clicking a stale Scan ID must not navigate, arm or send a command.
 - Enter calibration without a valid device and verify it is unavailable. Test wizard progress from synthetic state. Never run physical calibration as part of a layout test.

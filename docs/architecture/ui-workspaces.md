@@ -4,7 +4,7 @@
 
 | Workspace | Navigation and responsibility | Exclusions |
 | --- | --- | --- |
-| Scan | Setup (device, mode, profiles), acquisition settings (exposure, fusion), diagnostics. Keep transport accessible inside Scan. Live preview and physical start belong here. | No generic Apply button for a live hardware update. Never start automatically on a section change. |
+| Scan | One continuous list: capture profile, scanner, mode, exposure, fusion, global marker map and profiles. Only diagnostics has a separate tab. Keep transport fixed above the list. Live preview and physical start belong here. | No generic Apply button for a live hardware update. Never start automatically on a section change. |
 | Studio | Edit, Align, Mesh, Texture, Measure. Inspect the active geometry and edit retained data. | No live device HUD, scanner camera attachment, scene-tree resume shortcut or hardware Start. |
 | Export | Objects and Projects. Export an eligible target, manage a project or transfer portable archives. | No capture. Selecting a category must not open a file dialog or overwrite data. |
 | Calibration | Dedicated wizard with board, poses, solution and result. Require verified scanner identity, ready state and no active laser at entry. | No ordinary scan controls. Do not enable physical Start on return to a non-Scan workspace. |

@@ -99,11 +99,13 @@ tools! {
  Undo Shell Immediate Undo "Rückgängig" "Undo" "Letzte Änderung zurücknehmen" "Undo the last change";
  Redo Shell Immediate Redo "Wiederholen" "Redo" "Änderung erneut anwenden" "Redo the change";
  ResetView Shell Immediate Reset "Kamera zurücksetzen" "Reset camera" "Standardansicht wiederherstellen" "Restore the default camera";
+ CaptureMode Scan Live Settings "Aufnahmeprofil" "Capture profile" "Klassisch, Laser+ oder High-End für die nächste Sitzung" "Classic, Laser+ or High-End for the next session";
  Device Scan Live Scan "Scanner" "Scanner" "Scanner auswählen und Verbindung prüfen" "Select scanner and check connection";
  CaptureSetup Scan Live LaserLines "Scanmodus" "Scan mode" "Modus, Tracking und Farbe einstellen" "Configure mode, tracking and color";
  Exposure Scan Live Camera "Belichtung" "Exposure" "Belichtung und Beleuchtung anpassen" "Adjust exposure and lighting";
  Fusion Scan Live Grid "Fusion" "Fusion" "Auflösung und Filter einstellen" "Configure resolution and filters";
- ScanProfiles Scan Live Save "Scanprofile" "Scan profiles" "Aufnahmeprofile verwalten" "Manage capture profiles";
+ MarkerMap Scan Live Markers "Markerkarte" "Marker map" "Globale Markerkarte speichern, laden oder löschen" "Save, load or clear the global marker map";
+ ScanProfiles Scan Live Save "Scanvorlagen" "Scan presets" "Scanvorlagen verwalten" "Manage scan presets";
  ScanDiagnostics Scan Live Terminal "Diagnose" "Diagnostics" "Scanner und Aufnahme prüfen" "Inspect scanner and capture";
  ExportObject Export Operation Export "Objekt exportieren" "Export object" "Format für das aktive Objekt wählen" "Choose a format for the active object";
  ExportProject Export Guided Save "Projekt" "Project" "Projekte öffnen, speichern und verwalten" "Open, save and manage projects";
@@ -113,6 +115,16 @@ tools! {
  Diagnostics Shell Immediate Terminal "Systeminfo" "System info" "Version und Grafikgeräte prüfen" "Check version and graphics devices";
 }
 use Tool::*;
+
+pub(crate) const SCAN_PARAMETERS: &[Tool] = &[
+    CaptureMode,
+    Device,
+    CaptureSetup,
+    Exposure,
+    Fusion,
+    MarkerMap,
+    ScanProfiles,
+];
 pub(super) struct Group(pub Text, pub &'static [Tool], pub &'static [Tool]);
 // Primary tiles, followed by catalog-only entries. Variants belong to their parent.
 pub(super) fn groups(stage: WorkflowStage) -> &'static [Group] {
@@ -165,12 +177,7 @@ pub(super) fn groups(stage: WorkflowStage) -> &'static [Group] {
             Group(("Ergebnisse", "Results"), &[Variants], &[]),
         ],
         Scan => &[
-            Group(
-                ("Einrichtung", "Setup"),
-                &[Device, CaptureSetup, ScanProfiles],
-                &[],
-            ),
-            Group(("Aufnahme", "Acquisition"), &[Exposure, Fusion], &[]),
+            Group(("Scannen", "Scan"), SCAN_PARAMETERS, &[]),
             Group(("Diagnose", "Diagnostics"), &[ScanDiagnostics], &[]),
         ],
         Export => &[
