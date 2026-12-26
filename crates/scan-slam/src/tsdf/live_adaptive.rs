@@ -789,7 +789,11 @@ impl LiveAdaptiveTsdf {
                     if odd {
                         s.fine_users = s.fine_users.saturating_sub(1);
                     }
-                    s.fine_users == 0
+                    // Mirror the demote rule exactly: observed coarse samples are
+                    // shared stencil points of surviving neighbours. Deleting them
+                    // tears a hole into the neighbouring marching-cubes stencil,
+                    // which surfaces as spurious geometry at the root boundary.
+                    s.fine_users == 0 && (s.frames == 0 || odd)
                 }
             };
             if remove {
@@ -802,6 +806,10 @@ impl LiveAdaptiveTsdf {
                 self.oldest.remove(&(*first_frame, key));
             }
         }
+        // Drop the evicted root's cached preview surface so it cannot linger as
+        // a stale ghost in the live mesh.
+        self.preview.points.remove(&key);
+        self.preview.changed.remove(&key);
         if was_refined {
             self.refined_roots = self.refined_roots.saturating_sub(1);
             for n in neighbors(key) {
@@ -1316,12 +1324,34 @@ mod tests {
         assert!(field.promote([0, 0, 0], &mut Vec::new()));
         let coarse = root_samples([0, 0, 0], false)[0];
         field.samples.get_mut(&coarse).unwrap().frames = 3;
-        let before = field.samples.len();
         let cached_before = field.cached_points;
         field.drop_root([0, 0, 0]);
         assert!(!field.roots.contains_key(&[0, 0, 0]));
         assert_eq!(field.refined_roots, 0);
-        assert!(field.samples.len() < before || before == 0);
+        // Observed coarse samples survive the new demote-mirroring rule.
+        assert!(field.samples.contains_key(&coarse));
         assert!(field.cached_points <= cached_before);
+    }
+
+    #[test]
+    fn eviction_keeps_observed_boundary_samples_of_surviving_neighbours() {
+        let mut cfg = LiveAdaptiveConfig::default();
+        cfg.max_roots = 2;
+        let mut field = LiveAdaptiveTsdf::new(cfg).unwrap();
+        assert!(field.admit_root([0, 0, 0], &[]));
+        assert!(field.admit_root([1, 0, 0], &[]));
+        // Lattice point shared by root 0 and root 1 (even offsets, observed).
+        let boundary = [4, 0, 0];
+        field.samples.insert(boundary, LiveSample::default());
+        field.samples.get_mut(&boundary).unwrap().frames = 7;
+        field.roots.get_mut(&[0, 0, 0]).unwrap().frames = 1;
+        field.roots.get_mut(&[1, 0, 0]).unwrap().frames = 9;
+        assert!(field.admit_root([2, 0, 0], &[]));
+        assert!(!field.roots.contains_key(&[0, 0, 0]));
+        // The survivor's marching-cubes stencil must stay intact: the shared
+        // observed sample survives, otherwise the neighbour grows spurious
+        // geometry at the root boundary (live "points below the part" bug).
+        assert!(field.samples.contains_key(&boundary));
+        assert_eq!(field.samples[&boundary].frames, 7);
     }
 }
