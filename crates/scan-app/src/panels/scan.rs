@@ -786,6 +786,14 @@ impl ScanPanel {
             }
 
             if scanning || armed {
+                if ctx.snap.laser_plus {
+                    if dev.scan_mode == ScanMode::BlueLaser7Line && dev.tracking_mode == TrackingMode::Marker
+                        && matches!(dev.live_resolution, scan_api::ResolutionMode::Fixed { .. }) {
+                        ui.small("Laser+ · Nach dem Scan Projekt speichern");
+                    } else {
+                        ui.colored_label(STATUS_YELLOW, "Laser+ inaktiv · 7 Linien, Marker und festes Raster nötig");
+                    }
+                }
                 if ctx.snap.recording_raw {
                     ui.small("RAW · Aufnahme läuft");
                 } else {
@@ -820,6 +828,23 @@ impl ScanPanel {
                     ui.small(format!("Aktiv: {} / {} · {:.3} mm · {:?}",t.cursor,t.frames,t.voxel_mm,t.noise));
                     ui.add_enabled(idle,egui::Slider::new(&mut frame,1..=t.frames).text("Schritt"));
                     let step=&t.steps[frame-1];
+                    if let Some(detail) = step.laser {
+                        egui::CollapsingHeader::new(format!("Laser+ · {} Punkte", detail.counts.iter().sum::<u32>()))
+                            .id_salt(("laser_step", epoch, node.0)).show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                for (i, count) in detail.counts.iter().enumerate() {
+                                    ui.small(format!("L{}: {count}", i + 1));
+                                }
+                            });
+                            let [x,y,z] = detail.camera_mm;
+                            ui.small(format!("Kamera: {x:.2} / {y:.2} / {z:.2} mm"));
+                            if let Some(rms) = detail.marker_rms_mm {
+                                ui.small(format!("Marker-RMS: {rms:.3} mm"));
+                            } else {
+                                ui.small("Marker-RMS nicht verfügbar");
+                            }
+                        });
+                    }
                     if step.parent>0 {
                         let dt=step.timestamp_us.saturating_sub(t.steps[step.parent-1].timestamp_us);
                         ui.horizontal_wrapped(|ui| {
@@ -1291,6 +1316,14 @@ impl ScanPanel {
                     ui.selectable_value(&mut automatic, true, "Auto");
                     ui.selectable_value(&mut automatic, false, "Manuell");
                 });
+                // Switching to manual seeds the limit with the flat auto value:
+                // currently available RAM minus the 20% margin.
+                if !automatic
+                    && manual_mb == scan_api::DEFAULT_FUSION_RAM_MB
+                    && dev.available_mb > 0
+                {
+                    manual_mb = (u64::from(dev.available_mb) * 80 / 100).min(u32::MAX as u64) as u32;
+                }
                 if !automatic {
                     ui.horizontal(|ui| {
                         ui.label("Volumenlimit");

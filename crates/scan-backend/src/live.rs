@@ -221,6 +221,8 @@ pub struct LiveScannerBackend {
     /// inflated RMS): TSDF fusion is held back so a wrong pose cannot double-image the
     /// object in the volume.
     last_marker_fit_weak: bool,
+    /// Throttle for the adaptive-volume capacity warning (10 s).
+    last_capacity_warn: Option<std::time::Instant>,
     is_armed_preview: bool,
     stereo_after_us: i64,
     imu: ImuIntegrator,
@@ -382,6 +384,7 @@ impl LiveScannerBackend {
             last_emitter_reassert_us: 0,
             empty_laser_window: None,
             last_marker_fit_weak: false,
+            last_capacity_warn: None,
             is_armed_preview: false,
             stereo_after_us: 0,
             imu: ImuIntegrator::default(),
@@ -995,30 +998,44 @@ impl LiveScannerBackend {
     fn apply_memory_reading(&mut self, reading: Option<scan_api::memory::MemoryReading>) {
         let dev = &mut self.state.device;
         let manual = (!dev.fusion_ram_auto).then_some(dev.fusion_ram_mb);
-        let baseline = self.memory_baseline;
-        let (budget, growth) = if let Some(mem) = reading {
+        let budget = if let Some(mem) = reading {
             self.memory_seen = true;
-            if self.session.is_some() && baseline.is_none() {
+            if self.session.is_some() && self.memory_baseline.is_none() {
                 self.memory_baseline = Some(mem.rss_mib);
             }
             dev.available_mb = mem.available_mib;
             dev.process_rss_mb = mem.rss_mib;
-            let start = baseline.unwrap_or(mem.rss_mib);
-            (mem.budget(start,manual,dev.reserve_pct), mem.rss_mib.saturating_sub(start))
+            mem.budget(manual, dev.reserve_pct)
         } else {
             dev.available_mb = 0;
             dev.process_rss_mb = 0;
             if cfg!(target_os = "linux") || self.memory_seen {
-                (0, 0)
+                0
             } else {
-                (manual.unwrap_or(scan_api::DEFAULT_FUSION_RAM_MB).min(scan_api::DEFAULT_FUSION_RAM_MB), 0)
+                manual.unwrap_or(scan_api::DEFAULT_FUSION_RAM_MB).min(scan_api::DEFAULT_FUSION_RAM_MB)
             }
         };
         dev.volume_budget_mb = budget;
         if u64::from(budget) >= self.fixed_required_mib {
             self.fixed_required_mib = 0;
         }
-        dev.memory_blocked = growth >= u64::from(budget) || self.fixed_required_mib != 0;
+        let growth = match (self.memory_baseline, reading) {
+            (Some(base), Some(mem)) => mem.rss_mib.saturating_sub(base),
+            _ => 0,
+        };
+        // Adaptive mode self-limits by evicting stale cells: block only with no
+        // usable memory at all. The fixed volume has no such limiter — its real
+        // RSS growth past the budget still blocks. A vanished reading never
+        // reopens the fusion once a reading was seen (or on Linux at all).
+        dev.memory_blocked = if reading.is_some() {
+            if self.scan_used_adaptive {
+                budget == 0
+            } else {
+                growth >= u64::from(budget)
+            }
+        } else {
+            cfg!(target_os = "linux") || self.memory_seen
+        } || self.fixed_required_mib != 0;
         self.pipeline.profile.tsdf.max_voxels = scan_api::max_voxels_for_ram_mb(budget);
     }
 
@@ -1177,11 +1194,11 @@ impl LiveScannerBackend {
         self.calibration_records = cal_records;
         self.note_rgb_restriction(true);
         self.session = Some(sess);
-        let classic = crate::CLASSIC_CAPTURE.load(std::sync::atomic::Ordering::Relaxed);
+        let capture_profile = *crate::CAPTURE.lock().unwrap();
         let detail = format!("Fusion: {:?}, noise={:?}, stripe_support={}",
             self.state.device.live_resolution, self.state.device.noise_filter, self.use_stripe_support());
         push_log(&mut self.state, &mut self.events, LogLevel::Info, detail);
-        if let Err(error) = self.ensure_capture_recording(classic) {
+        if let Err(error) = self.ensure_capture_recording(capture_profile) {
             if let Some(mut sess) = self.session.take() { sess.stop(); }
             self.capture_failure = Some(error.clone());
             let _ = self.stop_recording();
@@ -1620,12 +1637,17 @@ impl LiveScannerBackend {
                         })));
     }
 
-    fn ensure_capture_recording(&mut self, classic: bool) -> Result<(), String> {
+    fn ensure_capture_recording(&mut self, profile: crate::CaptureProfile) -> Result<(), String> {
+        self.state.laser_plus = profile == crate::CaptureProfile::LaserPlus;
         if self.recorder.is_some() { return Ok(()); }
-        if classic {
+        if profile != crate::CaptureProfile::HighEnd {
             self.state.capture_integrity_report = self.rgb_compatibility_warning().map(str::to_owned);
-            push_log(&mut self.state, &mut self.events, LogLevel::Info,
-                "Klassisch: Live-Punktwolke ohne automatisches RAW- und Frame-Archiv.");
+            let msg = if self.state.laser_plus {
+                "Laser+: Linien-IDs und Pose bei 7 Linien mit Markern und festem Raster. Kein automatisches RAW-Archiv."
+            } else {
+                "Klassisch: Live-Punktwolke ohne automatisches RAW- und Frame-Archiv."
+            };
+            push_log(&mut self.state, &mut self.events, LogLevel::Info, msg);
             return Ok(());
         }
         let base = std::env::var_os("XDG_DATA_HOME").map(std::path::PathBuf::from)
@@ -2164,6 +2186,7 @@ impl LiveScannerBackend {
                     self.arm_target(Some(pending))?;
                 }
                 CaptureCmd::SeekScan{node,epoch,frame} => self.seek_scan(node,epoch,frame)?,
+                CaptureCmd::BalanceScan { node, epoch, cursor, cap } => self.balance_scan(node, epoch, cursor, cap)?,
                 CaptureCmd::StartScan => self.arm_scanner()?,
                 CaptureCmd::PauseScan => self.pause_to_armed()?,
                 CaptureCmd::ToggleScan => self.toggle_physical_start_pause(),
@@ -2457,6 +2480,15 @@ impl LiveScannerBackend {
         {
             let frame = inbox.adaptive_frame.unwrap_or_default();
             let coarse_mm = self.fusion.voxel_size_mm();
+            if frame.capacity_limited
+                && self
+                    .last_capacity_warn
+                    .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(10))
+            {
+                self.last_capacity_warn = Some(std::time::Instant::now());
+                push_log(&mut self.state, &mut self.events, LogLevel::Warn,
+                    "Adaptives Volumen-Budget erschöpft — Eviction kann nicht mehr freigeben (alle Zellen gepinnt oder Sample-Limit). Volumenlimit manuell erhöhen");
+            }
             self.state.device.live_adaptive_stats = Some(LiveAdaptiveStats {
                 shift_rejections: inbox.shift_rejections,
                 coarse_mm, fine_mm: coarse_mm * 0.5,
@@ -3309,6 +3341,7 @@ impl LiveScannerBackend {
         let front_offset_mm = self.state.device.capabilities.optical_to_front_mm as f64;
         let mut stereo_marker_zs: Vec<f64> = Vec::new();
         let mut frame_stereo_markers = None;
+        let mut marker_rms_mm = None;
         {
             // Keep the last locked pose as local-tracking prior across brief blinks,
             // but clear it once tracking is genuinely Lost so full-360° relocalization can run.
@@ -3557,6 +3590,9 @@ impl LiveScannerBackend {
                             self.scan_start_rot.get_or_insert(r_rel);
                         }
                         self.current_marker_pose = Some(m.pose);
+                        if !was_empty && m.matched_known > 0 {
+                            marker_rms_mm = Some(m.rms_mm);
+                        }
                         self.last_marker_fit_weak =
                             m.rms_mm > 0.8 || m.matched_known * 5 < markers_3d.len().max(1) * 3;
                         self.last_marker_timestamp = Some(timestamp_us);
@@ -4259,12 +4295,15 @@ impl LiveScannerBackend {
         let mut points = Vec::with_capacity(pts_mm.len());
         let mut normals = Vec::with_capacity(pts_mm.len());
         let mut view_dirs = Vec::with_capacity(pts_mm.len());
+        let mut line_ids = (self.state.laser_plus && self.state.device.scan_mode == ScanMode::BlueLaser7Line)
+            .then(|| Vec::with_capacity(pts_mm.len()));
         // Keep the full stereo evidence for registration, AE and the raw archive.
         // Apply the software selection only at the fusion boundary.
         for (idx, p) in pts_mm.iter().enumerate() {
             if is_laser_mode && !self.laser_profile.includes(filtered_laser_pts[idx].plane_index) {
                 continue;
             }
+            if let Some(ids) = &mut line_ids { ids.push(filtered_laser_pts[idx].plane_index); }
             if let Some(rgb) = &mut colors {
                 rgb[points.len()] = rgb[idx];
             }
@@ -4311,6 +4350,7 @@ impl LiveScannerBackend {
                 points[dst] = points[src];
                 normals[dst] = normals[src];
                 view_dirs[dst] = view_dirs[src];
+                if let Some(ids) = &mut line_ids { ids[dst] = ids[src]; }
                 if let Some(rgb) = &mut colors { rgb[dst] = rgb[src]; }
             }
             points.truncate(keep.len());
@@ -4327,7 +4367,24 @@ impl LiveScannerBackend {
         if self.capture_stop.pending() { return; }
         let marker_holes = self.current_marker_holes();
         if self.resuming && (self.visible_marker_indices.len()<4 || self.last_marker_fit_weak || marker_pose.is_none()) {return;}
-        let timeline=self.stamp(timestamp_us,&marker_holes);
+        let mut timeline = self.stamp(timestamp_us, &marker_holes);
+        if let (Some(stamp), Some(mut ids)) = (&mut timeline, line_ids) {
+            ids.truncate(points.len());
+            let mut pose = [0.; 12];
+            let r = registered.pose.r;
+            for col in 0..3 {
+                let axis = mat3_mul_vec(&world_rot, [r[0][col], -r[1][col], -r[2][col]]);
+                pose[3*col..3*col+3].copy_from_slice(&axis);
+            }
+            pose[9..].copy_from_slice(&cam_world);
+            let d = crate::timeline::LaserDetail { pose, marker_rms_mm, ids };
+            if d.valid(points.len()) {
+                stamp.laser = Some(Box::new(d));
+            } else {
+                push_log(&mut self.state, &mut self.events, LogLevel::Warn,
+                    "Laser+: ungültige Zuordnung, Messschritt ohne Zusatzdaten.");
+            }
+        }
         if !self.fusion.try_integrate(IntegrateJob {
             timeline,
             manual_mode: self.state.device.manual_mode,
@@ -5521,7 +5578,7 @@ mod capture_rc_tests {
         let sink = Arc::new(std::sync::Mutex::new(None));
         let mut b = LiveScannerBackend::offline();
         b.session = Some(Box::new(FakeSession { sink: sink.clone(), disconnected: false }));
-        b.ensure_capture_recording(true).unwrap();
+        b.ensure_capture_recording(crate::CaptureProfile::Classic).unwrap();
         assert!(b.session.is_some() && sink.lock().unwrap().is_none());
         assert!(b.recorder.is_none() && b.derived_archive.is_none());
         assert!(!b.state.recording_raw && b.capture_raw_path.is_none());
@@ -5534,7 +5591,7 @@ mod capture_rc_tests {
         let mut b = LiveScannerBackend::offline();
         b.session = Some(Box::new(FakeSession { sink, disconnected:false }));
         b.state.device.exposure_us = 2345;
-        b.ensure_capture_recording(false).unwrap();
+        b.ensure_capture_recording(crate::CaptureProfile::HighEnd).unwrap();
         let path = b.capture_raw_path.clone().unwrap();
         assert!(b.state.recording_raw);
         b.stop_recording().unwrap();
@@ -5851,7 +5908,13 @@ mod scheduling_tests {
         let mut b = LiveScannerBackend::offline();
         b.apply_memory_reading(None);
         assert_eq!(b.state.device.memory_blocked, cfg!(target_os = "linux"));
+        b.apply_memory_reading(Some(MemoryReading { available_mib: 32000, rss_mib: 100 }));
+        assert!(!b.state.device.memory_blocked);
+        // Flat model: 3000 MiB available yields a 2400 MiB budget — usable.
         b.apply_memory_reading(Some(MemoryReading { available_mib: 3000, rss_mib: 100 }));
+        assert!(!b.state.device.memory_blocked);
+        // Essentially no memory: nothing usable, integration blocks.
+        b.apply_memory_reading(Some(MemoryReading { available_mib: 1, rss_mib: 100 }));
         assert!(b.state.device.memory_blocked);
         b.apply_memory_reading(None);
         b.apply_memory_reading(None);
@@ -5869,7 +5932,7 @@ mod scheduling_tests {
         b.reset_live_fusion(0.5).unwrap();
         b.state.device.session_state = ScanSessionState::Scanning;
         b.memory_baseline = Some(100);
-        let reading = |mb| Some(MemoryReading { available_mib: 4096 + 2 * mb, rss_mib: 100 });
+        let reading = |mb| Some(MemoryReading { available_mib: (mb * 5 + 3) / 4, rss_mib: 100 });
         let mut seed = adaptive_test_job(0);
         for (i, point) in seed.points.iter_mut().enumerate() {
             point[0] = i as f64 * 32.0;
@@ -5934,7 +5997,9 @@ mod scheduling_tests {
         b.apply_memory_reading(Some(MemoryReading{available_mib:64000,rss_mib:100}));
         assert_eq!(b.state.device.volume_budget_mb,16384);
         b.state.device.session_state=ScanSessionState::Scanning;
-        b.apply_memory_reading(Some(MemoryReading{available_mib:3500,rss_mib:200}));
+        // Flat model: 3500 available is a legitimate ~2800 MiB budget. Blocking
+        // needs real scarcity: growth (100) past the shrunken budget (80).
+        b.apply_memory_reading(Some(MemoryReading{available_mib:100,rss_mib:200}));
         assert!(b.state.device.memory_blocked);
         assert_eq!(b.state.device.session_state,ScanSessionState::Scanning);
         assert!(b.send(UiCommand::Capture(CaptureCmd::SetNoiseFilter(scan_api::NoiseFilter::Off))).is_err());

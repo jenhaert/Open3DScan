@@ -459,8 +459,9 @@ impl LiveAdaptiveTsdf {
         // stripe by a whole root in all directions permanently consumed the
         // budget needed by later stripes. Splat support may still cross into
         // neighboring observed roots through their shared canonical samples.
+        let group_keys: Vec<Key> = groups.keys().copied().collect();
         groups.retain(|&key, _| {
-            let admitted = self.admit_root(key);
+            let admitted = self.admit_root(key, &group_keys);
             report.capacity_limited |= !admitted;
             admitted
         });
@@ -740,11 +741,11 @@ impl LiveAdaptiveTsdf {
         (agree >= 12 && agree * 5 >= groups.len() * 4).then_some(median)
     }
 
-    fn admit_root(&mut self, root: Key) -> bool {
+    fn admit_root(&mut self, root: Key, exclude: &[Key]) -> bool {
         if self.roots.contains_key(&root) {
             return true;
         }
-        if self.roots.len() == self.cfg.max_roots {
+        if self.roots.len() == self.cfg.max_roots && !self.evict_one_root(exclude) {
             return false;
         }
         if self.samples.len() >= self.cfg.max_samples {
@@ -752,6 +753,66 @@ impl LiveAdaptiveTsdf {
         }
         self.roots.insert(root, Root::default());
         true
+    }
+
+    /// Recycle budget by dropping the least valuable unpinned root: coarse
+    /// never-refined cells with the fewest observations first — isolated noise
+    /// (table floor, wrap artifacts) dies before object detail. Roots observed
+    /// in the current frame are never evicted.
+    fn evict_one_root(&mut self, exclude: &[Key]) -> bool {
+        let candidate = self
+            .roots
+            .iter()
+            .filter(|(k, r)| !r.pinned && !exclude.contains(k))
+            .min_by_key(|(k, r)| (u8::from(r.refined), r.frames, **k))
+            .map(|(k, _)| *k);
+        let Some(key) = candidate else {
+            return false;
+        };
+        self.drop_root(key);
+        true
+    }
+
+    /// Remove a root and every piece of state that hangs off it: its samples
+    /// (unless a neighbouring refined root still owns them via fine_users),
+    /// its cached observations, and its refinement halo bookkeeping.
+    fn drop_root(&mut self, key: Key) {
+        let Some(root) = self.roots.remove(&key) else {
+            return;
+        };
+        let was_refined = root.refined;
+        for k in root_samples(key, true) {
+            let odd = k.iter().any(|v| v % 2 != 0);
+            let remove = match self.samples.get_mut(&k) {
+                None => false,
+                Some(s) => {
+                    if odd {
+                        s.fine_users = s.fine_users.saturating_sub(1);
+                    }
+                    s.fine_users == 0
+                }
+            };
+            if remove {
+                self.samples.remove(&k);
+            }
+        }
+        if let Some(list) = self.cache.remove(&key) {
+            self.cached_points = self.cached_points.saturating_sub(list.len());
+            if let Some((first_frame, _)) = list.front() {
+                self.oldest.remove(&(*first_frame, key));
+            }
+        }
+        if was_refined {
+            self.refined_roots = self.refined_roots.saturating_sub(1);
+            for n in neighbors(key) {
+                if let Some(count) = self.fine_halo.get_mut(&n) {
+                    *count -= 1;
+                    if *count == 0 {
+                        self.fine_halo.remove(&n);
+                    }
+                }
+            }
+        }
     }
 
     fn promote(&mut self, root: Key, replay: &mut Vec<Key>) -> bool {
@@ -1207,7 +1268,7 @@ mod tests {
         let left = [0, 0, 0];
         let right = [1, 0, 0];
         for root in [left, right] {
-            assert!(field.admit_root(root));
+            assert!(field.admit_root(root, &[]));
             assert!(field.promote(root, &mut Vec::new()));
         }
         field.samples.get_mut(&[2, 2, 2]).unwrap().frames = 1;
@@ -1216,5 +1277,51 @@ mod tests {
         field.demote(right);
         assert_eq!(field.samples.len(), 1);
         assert_eq!(field.samples[&[2, 2, 2]].frames, 1);
+    }
+
+    #[test]
+    fn root_budget_recycles_by_evicting_least_observed_noise() {
+        let mut cfg = LiveAdaptiveConfig::default();
+        cfg.max_roots = 2;
+        let mut field = LiveAdaptiveTsdf::new(cfg).unwrap();
+        assert!(field.admit_root([0, 0, 0], &[]));
+        assert!(field.admit_root([1, 0, 0], &[]));
+        field.roots.get_mut(&[0, 0, 0]).unwrap().frames = 5;
+        field.roots.get_mut(&[1, 0, 0]).unwrap().frames = 1;
+        // The 1-frame root is the noise cell: eviction frees it for the newcomer.
+        assert!(field.admit_root([2, 0, 0], &[]));
+        assert!(!field.roots.contains_key(&[1, 0, 0]));
+        assert!(field.roots.contains_key(&[0, 0, 0]));
+        assert!(field.roots.contains_key(&[2, 0, 0]));
+
+        // Pinned roots survive; the next-least-valuable cell goes instead.
+        field.roots.get_mut(&[0, 0, 0]).unwrap().pinned = true;
+        field.roots.get_mut(&[2, 0, 0]).unwrap().frames = 9;
+        assert!(field.admit_root([3, 0, 0], &[]));
+        assert!(field.roots.contains_key(&[0, 0, 0]));
+        assert!(!field.roots.contains_key(&[2, 0, 0]));
+
+        // Roots observed in the current frame are never evicted for a sibling.
+        field.roots.get_mut(&[3, 0, 0]).unwrap().frames = 2;
+        assert!(!field.admit_root([4, 0, 0], &[[3, 0, 0]]));
+        assert!(field.roots.contains_key(&[3, 0, 0]));
+    }
+
+    #[test]
+    fn drop_root_cleans_samples_cache_and_refinement_state() {
+        let mut cfg = LiveAdaptiveConfig::default();
+        cfg.max_roots = 4;
+        let mut field = LiveAdaptiveTsdf::new(cfg).unwrap();
+        assert!(field.admit_root([0, 0, 0], &[]));
+        assert!(field.promote([0, 0, 0], &mut Vec::new()));
+        let coarse = root_samples([0, 0, 0], false)[0];
+        field.samples.get_mut(&coarse).unwrap().frames = 3;
+        let before = field.samples.len();
+        let cached_before = field.cached_points;
+        field.drop_root([0, 0, 0]);
+        assert!(!field.roots.contains_key(&[0, 0, 0]));
+        assert_eq!(field.refined_roots, 0);
+        assert!(field.samples.len() < before || before == 0);
+        assert!(field.cached_points <= cached_before);
     }
 }
