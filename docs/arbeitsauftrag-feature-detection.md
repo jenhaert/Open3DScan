@@ -8,7 +8,7 @@ Implementiere im bestehenden 3D-Viewport einen nicht destruktiven Arbeitsablauf:
 
 **Leitfall:** An einem gefrästen Block erkennt die Software eine Fase fälschlich als Kante. Der Anwender markiert die Fase, korrigiert die Klasse und sperrt sie gegen Glättung und Reduzierung. Er glättet die angrenzende Fläche, prüft den Querschnitt und speichert die Variante. Nach erneutem Öffnen bleiben Zuordnung, Sperre und Rezept editierbar.
 
-## AP 0 – Verbindliche Rust-Neuimplementierung der ScanRuler-Funktionen
+## AP 0 – Verbindliche Rust-Neuimplementierung der Scan Analyse Funktionen
 
 **Umfang:** Alle für diesen Auftrag ausgewählten Verfahren aus ScanRuler fachlich auswerten und in Open3DScan eigenständig in Rust implementieren. Kein Port der gesamten ScanRuler-Anwendung. Keine TypeScript-/JavaScript-Laufzeit, kein Node-Dienst und keine neue C++-Brücke für Detektion, Ausgleich oder Filterwahl. Die vorhandene Offline-CAD-Schnittstelle für Volumenoperationen und STEP ist davon getrennt. Auch ein optionales ML-Modell darf für den geometrischen Rust-Pfad nicht erforderlich sein.
 

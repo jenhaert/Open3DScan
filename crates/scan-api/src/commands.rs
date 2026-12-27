@@ -24,6 +24,9 @@ pub enum UiCommand {
 /// Hardware discovery, scan modes, laser/LED parameters, and capture session controls.
 #[derive(Debug, Clone)]
 pub enum CaptureCmd {
+    /// Passive hotplug refresh; safe for automatic setup checks.
+    RefreshPresence,
+    /// Explicitly read the selected scanner's versions and factory calibration.
     RefreshDevice,
     SelectScanner(ScannerId),
     /// Read local preferences only for the already active, disarmed scanner.
@@ -53,11 +56,16 @@ pub enum CaptureCmd {
     /// Manual two-level volume: coarse edge in mm, detail is exactly half.
     SetManualResolution(f32),
     SetButtonConfig(ButtonMappingConfig),
+    /// One-shot, time-limited permission to arm from the selected scanner's Start key.
+    ListenForStart(ScannerId),
+    CancelStartListener,
     StartScan,
     /// Resume the chosen retained marker scan, never a new node.
     ContinueScan { node: SceneNodeId, epoch: u64 },
     /// One-based journal ID; archived suffixes remain addressable.
     SeekScan { node: SceneNodeId, epoch: u64, frame: usize },
+    /// Offline reconstruction of the selected journal branch as a separate cloud.
+    BalanceScan { node: SceneNodeId, epoch: u64, cursor: usize, cap: u8 },
     PauseScan,
     /// Same semantics as the physical scanner Start button: armed → active scanning,
     /// scanning → pause, paused → resume. Lets the user drive pause/resume from the UI
@@ -166,6 +174,16 @@ pub enum EditCmd {
 /// Surface reconstruction, mesh repair, decimation, and UV texture mapping commands.
 #[derive(Debug, Clone)]
 pub enum MeshCmd {
+    SmoothFusion {
+        source: SceneNodeId,
+        project_epoch: u64,
+        recipe: crate::FusionRecipe,
+        action: crate::FusionAction,
+    },
+    SolidCopy {
+        target: SceneNodeId, project_epoch: u64, grid_mm: f32, base_mm: f32,
+        trim_mm: f32, keep: f32, gap_mm: f32, preserve: bool, pca: bool, end_arc: bool,
+    },
     RepairCopy { target: SceneNodeId, project_epoch: u64 },
     /// Explicit meshing override. Zero disables filling; not applicable to edits.
     WithHoleLimit { max_perimeter_mm: f32, command: Box<MeshCmd> },

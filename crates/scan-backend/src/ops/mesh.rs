@@ -7,6 +7,11 @@ pub(super) mod archive_codec;
 #[path = "mesh_safety.rs"]
 mod safety;
 mod holes;
+pub(super) mod fusion;
+#[cfg(test)]
+mod solid_tests;
+#[cfg(test)]
+mod fusion_tests;
 #[cfg(feature = "experimental-t14")]
 mod measured;
 
@@ -172,6 +177,48 @@ pub fn handle_mesh_cmd(
         other => (other,None),
     };
     let cmd = match cmd {
+        MeshCmd::SmoothFusion { source, project_epoch, recipe, action } => {
+            offline(project_epoch)?;
+            return fusion::handle(store, state, events, source, recipe, action);
+        }
+        MeshCmd::SolidCopy { target, project_epoch, grid_mm, base_mm, trim_mm, keep, gap_mm, preserve, pca, end_arc } => {
+            offline(project_epoch)?;
+            let mut node = state.scene.iter().find(|n| n.id == target && !n.locked && n.visible
+                && n.kind == SceneNodeKind::Mesh && state.active_node == Some(target))
+                .ok_or("Sichtbares, entsperrtes Netz auswählen")?.clone();
+            store.next_id.checked_add(1).ok_or("Node ID capacity exhausted")?;
+            let source = store.meshes.get(&target).ok_or("Netz fehlt")?;
+            let mut faces = source.indices.clone();
+            if let Some(quads) = &source.quad_indices {
+                for &[a,b,c,d] in quads { faces.extend([[a,b,c],[a,c,d]]); }
+            }
+            let settings = scan_geom::solid::Settings { grid_mm, base_mm, trim_mm, keep, gap_mm, preserve, pca, end_arc };
+            let ((positions,indices),report) = scan_geom::solid::reconstruct(&source.positions,&faces,&settings)?;
+            node.vertex_count = positions.len();
+            node.triangle_count = indices.len();
+            node.bounds_mm = compute_bounds(&positions);
+            let mesh = Arc::new(MeshBuffer {
+                normals: scan_geom::recompute_normals(&positions,&indices),
+                uvs: compute_planar_uvs(&positions), colors_rgba: vec![[164,190,204,255];positions.len()],
+                positions, indices, revision: 1, ..Default::default()
+            });
+            let before = store.capture_snapshot(state, "Körper als Kopie");
+            let id = store.alloc_id();
+            node.id = id;
+            node.name = format!("{} · Körper {} (rekonstruiert)",node.name,id.0);
+            store.meshes.insert(id,mesh);
+            state.scene.iter_mut().find(|n| n.id == target).unwrap().visible = false;
+            state.scene.push(node);
+            state.active_node = Some(id);
+            state.selected_archived_variant = None;
+            state.selected_archive_detail = None;
+            state.shading_mode = ShadingMode::Solid;
+            store.push_undo(before,state);
+            events.push(BackendEvent::NodeUpdated(target));
+            events.push(BackendEvent::NodeCreated(id));
+            push_log(state,events,LogLevel::Info,format!("Körper {} · {report}",id.0));
+            return Ok(());
+        }
         MeshCmd::RepairCopy { target, project_epoch } => {
             offline(project_epoch)?;
             let mut node = state.scene.iter().find(|n| n.id == target && !n.locked && n.visible
@@ -255,7 +302,7 @@ pub fn handle_mesh_cmd(
         MeshCmd::GoalMesh { source, goals: recipe.goals, topology: Some(recipe.topology), method: Some(recipe.method) }
     } else { cmd };
     match cmd {
-        MeshCmd::WithHoleLimit { .. } => unreachable!(),
+        MeshCmd::WithHoleLimit { .. } | MeshCmd::SolidCopy { .. } | MeshCmd::SmoothFusion { .. } => unreachable!(),
         MeshCmd::RepairCopy { .. } | MeshCmd::Precision { .. } | MeshCmd::FeatureMesh { .. } | MeshCmd::DetectFeatures { .. } | MeshCmd::RemoveFeatures { .. } => unreachable!(),
         MeshCmd::DetachPrecision { project_epoch, index, expected } => {
             if state.project_epoch != project_epoch || state.precision_history.get(index) != Some(&expected) {
@@ -848,7 +895,7 @@ pub fn handle_mesh_cmd(
                     if used_retained && sources.iter().all(|s| s.original) {
                         "TSDF-Volume"
                     } else if used_retained {
-                        "TSDF + importierte Punktwolke (ohne Scan-Historie)"
+                        "Abgeleitetes TSDF oder Mischquelle (keine Originalmessreferenz)"
                     } else {
                         "Punktwolke"
                     },

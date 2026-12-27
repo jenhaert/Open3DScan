@@ -8,6 +8,121 @@ use std::sync::{Arc, Mutex};
 #[path = "edit_actions_tests.rs"]
 mod edit_actions_tests;
 
+#[test]
+fn catalog_has_separate_overflow_and_action() {
+    let ctx = egui::Context::default();
+    let mut app = RaptorStudioApp::new(
+        &eframe::CreationContext::_new_kittest(ctx.clone()),
+        Box::new(SnapshotBackend(
+            Arc::new(Mutex::new(fixture())),
+            Default::default(),
+        )),
+        WindowState::default(),
+        None,
+    );
+    app.stage = WorkflowStage::Edit;
+    let mut click_label = |label: &str| {
+        app_frame(&mut app, &ctx);
+        let shapes = app_frame_events(&mut app, &ctx, vec![]);
+        let pos = shapes
+            .iter()
+            .find(|(t, _)| t == label)
+            .unwrap_or_else(|| panic!("missing {label}"))
+            .1;
+        for pressed in [true, false] {
+            app_frame_events(
+                &mut app,
+                &ctx,
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+        app_frame(&mut app, &ctx);
+        app_frame(&mut app, &ctx)
+    };
+    assert!(click_label("Werkzeuge suchen").contains("⋯"));
+    let menu = click_label("⋯");
+    assert!(menu.contains("Zu Favoriten hinzufügen"), "{menu}");
+    assert!(menu.contains("Auf Standard zurücksetzen"));
+    assert!(menu.contains("Lasso"));
+    let pinned = click_label("Zu Favoriten hinzufügen");
+    assert!(pinned.contains("Aus Favoriten entfernen"));
+    assert!(pinned.contains("★"));
+    let unpinned = click_label("Aus Favoriten entfernen");
+    assert!(unpinned.contains("Zu Favoriten hinzufügen"));
+    assert!(unpinned.contains("Rechteck"));
+    click_label("Zu Favoriten hinzufügen");
+    assert!(click_label("Auf Standard zurücksetzen").contains("Zu Favoriten hinzufügen"));
+    assert!(!click_label("Koordinaten").contains("⋯"));
+    assert_eq!(app.stage, WorkflowStage::Align);
+}
+
+#[test]
+fn studio_tabs_and_favorites_keep_their_position_on_hover() {
+    let ctx = egui::Context::default();
+    let mut app = RaptorStudioApp::new(
+        &eframe::CreationContext::_new_kittest(ctx.clone()),
+        Box::new(SnapshotBackend(
+            Arc::new(Mutex::new(fixture())),
+            Default::default(),
+        )),
+        WindowState::default(),
+        None,
+    );
+    let mut baseline = None;
+    for stage in [
+        WorkflowStage::Edit,
+        WorkflowStage::Align,
+        WorkflowStage::Mesh,
+        WorkflowStage::Texture,
+        WorkflowStage::Metrology,
+    ] {
+        app.stage = stage;
+        let positions = |frame: Vec<(String, Pos2)>| {
+            [
+                "Bearbeiten",
+                "Ausrichten",
+                "Netz",
+                "Textur",
+                "Messen",
+                "Werkzeuge suchen",
+                "Favoriten",
+            ]
+            .map(|name| {
+                frame
+                    .iter()
+                    .find(|(t, _)| t == name)
+                    .unwrap_or_else(|| panic!("missing {name}"))
+                    .1
+            })
+        };
+        app_frame(&mut app, &ctx);
+        assert!(
+            !app_frame(&mut app, &ctx).contains("Bodenraster umschalten"),
+            "tooltip without hovering the grid"
+        );
+        let before = positions(app_frame_events(&mut app, &ctx, vec![]));
+        assert_eq!(before, *baseline.get_or_insert(before));
+        for pos in before {
+            assert_eq!(
+                before,
+                positions(app_frame_events(
+                    &mut app,
+                    &ctx,
+                    vec![egui::Event::PointerMoved(pos)]
+                ))
+            );
+        }
+    }
+}
+
 #[derive(Default)]
 struct Control {
     fail_enqueue: bool,
@@ -22,7 +137,11 @@ impl ScannerBackend for SnapshotBackend {
         self.0.lock().unwrap().clone()
     }
     fn send(&mut self, command: UiCommand) -> Result<(), String> {
-        if matches!(command, UiCommand::Mesh(MeshCmd::SmoothMesh { .. }) | UiCommand::Edit(EditCmd::RemoveOutliers { .. })) {
+        if matches!(command, UiCommand::Capture(CaptureCmd::ListenForStart(_) | CaptureCmd::CancelStartListener | CaptureCmd::StartScan | CaptureCmd::StopScan)) {
+            self.1.lock().unwrap().edits.push(command);
+            return Ok(());
+        }
+        if matches!(command, UiCommand::Mesh(MeshCmd::SmoothMesh { .. }) | UiCommand::Edit(EditCmd::RemoveOutliers { .. }) | UiCommand::Capture(CaptureCmd::BalanceScan { .. })) {
             self.1.lock().unwrap().edits.push(command);
             return Ok(());
         }
@@ -112,6 +231,13 @@ fn app_frame_events(
         },
     );
     out.textures_delta.clear();
+    for shape in &out.shapes {
+        if let egui::epaint::Shape::Text(t) = &shape.shape
+            && t.galley.text() == "Löcher automatisch schließen"
+        {
+            assert!(t.galley.rows.len() <= 2, "tile intrudes into group footer");
+        }
+    }
     out.shapes
         .iter()
         .filter_map(|s| match &s.shape {
@@ -122,6 +248,81 @@ fn app_frame_events(
             _ => None,
         })
         .collect()
+}
+
+#[test]
+fn passive_idle_start_key_requires_click_and_leaving_scan_cancels_it() {
+    let ctx = egui::Context::default();
+    let mut snap = fixture();
+    snap.device.connected = true;
+    snap.device.session_state = ScanSessionState::Ready;
+    let id = ScannerId("test:idle".into());
+    snap.device.active_scanner_id = Some(id.clone());
+    let state = Arc::new(Mutex::new(snap));
+    let control = Arc::new(Mutex::new(Control::default()));
+    let mut app = RaptorStudioApp::new(
+        &eframe::CreationContext::_new_kittest(ctx.clone()),
+        Box::new(SnapshotBackend(state.clone(), control.clone())),
+        WindowState::default(), None,
+    );
+    app.stage = WorkflowStage::Scan;
+    app_frame(&mut app, &ctx);
+    let shapes = app_frame_events(&mut app, &ctx, vec![]);
+    assert!(control.lock().unwrap().edits.is_empty());
+    let pos = shapes.iter().find(|(t, _)| t == "Starttaste für 60 s aktivieren").unwrap().1;
+    for pressed in [true, false] {
+        app_frame_events(&mut app, &ctx, vec![egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }]);
+    }
+    assert!(matches!(control.lock().unwrap().edits.as_slice(),
+        [UiCommand::Capture(CaptureCmd::ListenForStart(target))] if target == &id));
+    state.lock().unwrap().device.idle_start_seconds = 58;
+    assert!(app_frame(&mut app, &ctx).contains("58 s"));
+    let mut cmds = Vec::new();
+    app.set_stage(WorkflowStage::Edit, &state.lock().unwrap(), &mut cmds);
+    assert!(cmds.iter().any(|c| matches!(c, UiCommand::Capture(CaptureCmd::CancelStartListener))));
+}
+
+#[test]
+fn studio_release_stops_only_on_click_and_keeps_the_current_tool() {
+    let ctx = egui::Context::default();
+    let mut snap = fixture();
+    snap.device.connected = true;
+    let state = Arc::new(Mutex::new(snap));
+    let control = Arc::new(Mutex::new(Control::default()));
+    let mut app = RaptorStudioApp::new(
+        &eframe::CreationContext::_new_kittest(ctx.clone()),
+        Box::new(SnapshotBackend(state.clone(), control.clone())),
+        WindowState::default(), None,
+    );
+    const RELEASE: &str = "Stoppen und Scanner freigeben";
+    for (stage, session) in [
+        (WorkflowStage::Edit, ScanSessionState::Paused),
+        (WorkflowStage::Mesh, ScanSessionState::Scanning),
+        (WorkflowStage::Metrology, ScanSessionState::Paused),
+        (WorkflowStage::Export, ScanSessionState::Scanning),
+    ] {
+        state.lock().unwrap().device.session_state = session;
+        app.stage = WorkflowStage::Scan;
+        assert!(!app_frame(&mut app, &ctx).contains(RELEASE));
+        let mut commands = Vec::new();
+        app.set_stage(stage, &state.lock().unwrap(), &mut commands);
+        assert!(!commands.iter().any(|cmd| matches!(cmd, UiCommand::Capture(CaptureCmd::StopScan))));
+        app_frame(&mut app, &ctx);
+        let pos = app_frame_events(&mut app, &ctx, vec![]).into_iter()
+            .find(|(t, _)| t == RELEASE).expect("missing Studio release button").1;
+        assert!(control.lock().unwrap().edits.is_empty());
+        for pressed in [true, false] {
+            app_frame_events(&mut app, &ctx, vec![egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }]);
+        }
+        assert_eq!(app.stage, stage);
+        assert!(matches!(control.lock().unwrap().edits.as_slice(), [UiCommand::Capture(CaptureCmd::StopScan)]));
+        control.lock().unwrap().edits.clear();
+        state.lock().unwrap().device.session_state = ScanSessionState::Ready;
+        assert!(!app_frame(&mut app, &ctx).contains(RELEASE));
+        assert!(control.lock().unwrap().edits.is_empty());
+    }
 }
 
 #[test]

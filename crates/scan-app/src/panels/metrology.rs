@@ -44,6 +44,15 @@ fn diameter_control_converts_once_and_can_be_disabled() {
 }
 
 impl MetrologyPanel {
+    pub(crate) fn slice(&self, target: scan_api::SceneNodeId) -> UiCommand {
+        let mut plane_normal = [0.0; 3];
+        plane_normal[self.slice_axis] = 1.0;
+        UiCommand::Metrology(MetrologyCmd::SliceCrossSection {
+            target,
+            plane_normal,
+            offset_mm: self.slice_offset_mm,
+        })
+    }
     pub fn ui(&mut self, ui: &mut egui::Ui, ctx: &mut PanelCtx<'_>) {
         let active_node = ctx
             .snap
@@ -329,17 +338,7 @@ impl MetrologyPanel {
             if secondary_button(ui, "Slice Cross-Section", active.is_some()).clicked()
                 && let Some(target) = active
             {
-                let plane_normal = match self.slice_axis {
-                    0 => [1.0, 0.0, 0.0],
-                    1 => [0.0, 1.0, 0.0],
-                    _ => [0.0, 0.0, 1.0],
-                };
-                ctx.commands
-                    .push(UiCommand::Metrology(MetrologyCmd::SliceCrossSection {
-                        target,
-                        plane_normal,
-                        offset_mm: self.slice_offset_mm,
-                    }));
+                ctx.commands.push(self.slice(target));
             }
         });
 

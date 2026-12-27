@@ -131,6 +131,7 @@ pub(crate) struct SceneSnapshot {
 /// Mutable scene store shared by both live and mock backends.
 #[derive(Default)]
 pub struct SceneStore {
+    fusion_draft: Option<mesh::fusion::Draft>,
     pub(crate) timelines: HashMap<SceneNodeId, crate::timeline::Shared>,
     pub clouds: HashMap<SceneNodeId, Arc<PointCloudBuffer>>,
     pub meshes: HashMap<SceneNodeId, Arc<MeshBuffer>>,
@@ -326,6 +327,7 @@ impl SceneStore {
     }
 
     pub(crate) fn push_undo(&mut self, snap: SceneSnapshot, state: &mut AppStateSnapshot) {
+        self.clear_fusion_preview(state);
         self.undo_stack.push(snap);
         if self.undo_stack.len() > MAX_UNDO_STEPS {
             self.undo_stack.remove(0);
@@ -334,7 +336,13 @@ impl SceneStore {
         self.sync_history_flags(state);
     }
 
+    fn clear_fusion_preview(&mut self, state: &mut AppStateSnapshot) {
+        self.fusion_draft = None;
+        state.fusion_preview = None;
+    }
+
     pub fn clear_history(&mut self, state: &mut AppStateSnapshot) {
+        self.clear_fusion_preview(state);
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.sync_history_flags(state);
@@ -351,6 +359,7 @@ impl SceneStore {
         state: &mut AppStateSnapshot,
         events: &mut Vec<BackendEvent>,
     ) {
+        self.clear_fusion_preview(state);
         self.clouds = snap.clouds;
         self.volumes = snap.volumes;
         self.volume_poses = snap.volume_poses;

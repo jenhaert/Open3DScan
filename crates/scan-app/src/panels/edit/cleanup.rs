@@ -21,6 +21,7 @@ enum CleanupPreviewMode {
 }
 
 pub struct CleanupTool {
+    density_cap: u8,
     outlier_std_ratio: f32,
     isolated_min_ratio: f32,
     min_quality: f32,
@@ -34,6 +35,7 @@ pub struct CleanupTool {
 impl Default for CleanupTool {
     fn default() -> Self {
         Self {
+            density_cap: 3,
             outlier_std_ratio: 2.0,
             isolated_min_ratio: 0.05,
             min_quality: 0.20,
@@ -47,27 +49,20 @@ impl Default for CleanupTool {
 }
 
 impl CleanupTool {
-    pub(super) fn outlier_action(
-        &mut self,
-        ui: &mut egui::Ui,
-        snap: &scan_api::AppStateSnapshot,
-        commands: &mut Vec<UiCommand>,
-    ) {
-        let target = super::action_target(snap, scan_api::SceneNodeKind::PointCloud);
-        if let Some(target) = super::action_button(
-            ui,
-            "Ausreißer entfernen",
-            target,
-            format!("Grenze {:.2} σ", self.outlier_std_ratio),
-        ) {
-            commands.push(UiCommand::Edit(EditCmd::RemoveOutliers {
-                target,
-                std_ratio: self.outlier_std_ratio,
-            }));
-            if self.live_preview {
-                self.preview_dirty = true;
-            }
+    pub(super) fn balance(&self, node: SceneNodeId, epoch: u64, cursor: usize) -> UiCommand {
+        UiCommand::Capture(scan_api::CaptureCmd::BalanceScan {
+            node, epoch, cursor, cap: self.density_cap,
+        })
+    }
+
+    pub(super) fn outliers(&mut self, target: SceneNodeId) -> UiCommand {
+        if self.live_preview {
+            self.preview_dirty = true;
         }
+        UiCommand::Edit(EditCmd::RemoveOutliers {
+            target,
+            std_ratio: self.outlier_std_ratio,
+        })
     }
 
     fn emit_preview(&mut self, target: SceneNodeId, commands: &mut Vec<UiCommand>) {
@@ -102,6 +97,18 @@ impl CleanupTool {
             if self.live_preview {
                 self.preview_dirty = true;
             }
+        }
+
+        if let Some(t) = ctx.snap.timelines.iter().find(|t| Some(t.node) == target_id) {
+            card(ui, |ui| {
+                section_title(ui, "Messdichte · Stillstand");
+                labeled_slider(ui, "Wiederholungen zulassen", &mut self.density_cap, 3..=12,
+                    |n| format!("{n} Schritte"));
+                ui.small(format!("Schritt {} · Raster {:.3} mm · niedrigeres Limit wirkt stärker.", t.cursor, t.voxel_mm));
+                ui.small("Die Kopie übernimmt Zuschnitt, Cleanup und Ausrichtung. Die bearbeitete Quelle und ihr Messverlauf bleiben erhalten.");
+                ui.small("Bei Laser+ werden die Linien getrennt gezählt. Sonst zählen nur Ort, Zeit und Blickrichtung.");
+            });
+            ui.add_space(8.0);
         }
 
         card(ui, |ui| {

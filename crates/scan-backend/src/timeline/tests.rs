@@ -13,7 +13,54 @@ fn sample(t: &mut Timeline, x: f64) {
         };
         4
     ];
-    t.push(20000, false, pts, rays, None, markers);
+    t.push(20000, false, pts, rays, None, markers, None);
+}
+
+#[test]
+fn laser_plus_preserves_mixed_steps_and_rejects_misaligned_ids() {
+    let mut t = Timeline::new(0.5, 2., [7; 32], NoiseFilter::Classic);
+    sample(&mut t, 0.);
+    let legacy = pack(b"source", &t).unwrap();
+    assert!(legacy.starts_with(MAGIC));
+    let (_, mut t) = unpack(&legacy).unwrap();
+    sample(&mut t, 1.);
+    let detail = LaserDetail {
+        pose: [1.,0.,0., 0.,1.,0., 0.,0.,1., 2.,3.,4.],
+        marker_rms_mm: Some(0.12),
+        ids: (0..100).map(|i| i % 7).collect(),
+    };
+    Arc::get_mut(&mut t.frames[1]).unwrap().laser = Some(Box::new(detail.clone()));
+    let (src, saved) = unpack(&pack(b"source", &t).unwrap()).unwrap();
+    assert_eq!(src, b"source");
+    assert!(saved.preview()[0].laser.is_none());
+    assert_eq!(saved.frames[1].laser.as_deref(), Some(&detail));
+    assert_eq!(saved.preview()[1].laser.unwrap().counts, [15,15,14,14,14,14,14]);
+    let d = Arc::get_mut(&mut t.frames[1]).unwrap().laser.as_mut().unwrap();
+    d.ids.pop();
+    assert!(pack(&[], &t).is_err());
+    Arc::get_mut(&mut t.frames[1]).unwrap().laser.as_mut().unwrap().ids.push(7);
+    assert!(pack(&[], &t).is_err());
+}
+
+#[test]
+fn density_balance_caps_only_same_line_view_and_continuous_visits() {
+    let mut t = Timeline::new(0.5, 2., [0; 32], NoiseFilter::Off);
+    let ray = [0., 0., 1.];
+    for (time, id, dir) in [
+        (0, 0, ray), (20000, 0, ray), (40000, 0, ray), (60000, 0, ray),
+        (80000, 1, ray), (100000, 0, [0.6, 0., 0.8]), (500000, 0, ray),
+    ] {
+        let detail = LaserDetail { pose: [0.; 12], marker_rms_mm: None, ids: vec![id; 2] };
+        t.push(time, false, vec![[0.12,0.,0.], [0.15,0.,0.]], vec![dir; 2],
+            Some(vec![[1,2,3]; 2]), vec![], Some(Box::new(detail)));
+    }
+    let (_, total, suppressed) = t.balanced(3).unwrap();
+    assert_eq!((total, suppressed), (14, 2));
+    assert_eq!(t.frames[3].points.len(), 2);
+    t.cursor = 3;
+    let (_, total, suppressed) = t.balanced(3).unwrap();
+    assert_eq!((total, suppressed), (6, 0));
+    assert!(t.balanced(0).is_err());
 }
 
 #[test]

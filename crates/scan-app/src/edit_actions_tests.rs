@@ -5,6 +5,35 @@ const CLOUD: &str = "Ausreißer entfernen";
 const MESH: &str = "Ganzes Netz glätten";
 
 #[test]
+fn density_balance_requires_selected_timeline_in_edit_ribbon() {
+    let mut snap = fixture();
+    snap.archived_variants.clear();
+    let node = snap.scene[0].id;
+    snap.active_node = Some(node);
+    snap.scene[0].kind = SceneNodeKind::PointCloud;
+    let ctx = egui::Context::default();
+    let state = Arc::new(Mutex::new(snap.clone()));
+    let control = Arc::new(Mutex::new(Control::default()));
+    let mut app = RaptorStudioApp::new(
+        &eframe::CreationContext::_new_kittest(ctx.clone()),
+        Box::new(SnapshotBackend(state.clone(), control.clone())),
+        WindowState::default(), None,
+    );
+    app.stage = WorkflowStage::Edit;
+    let label = "Messdichte ausgleichen";
+    press(&mut app, &ctx, label);
+    assert!(control.lock().unwrap().edits.is_empty());
+    state.lock().unwrap().timelines.push(ScanTimeline {
+        node, cursor: 9, frames: 10, voxel_mm: 0.5, noise: NoiseFilter::Classic,
+        steps: Arc::new(vec![ScanStep { parent: 0, timestamp_us: 0, sample: vec![], laser: None }; 10]),
+    });
+    press(&mut app, &ctx, label);
+    assert!(matches!(control.lock().unwrap().edits.as_slice(),
+        [UiCommand::Capture(CaptureCmd::BalanceScan { node: id, epoch, cursor: 9, cap: 3 })]
+            if *id == node && *epoch == snap.project_epoch));
+}
+
+#[test]
 fn edit_reasons_and_exact_commands() {
     let mut snap = fixture();
     for id in [21, 22] {

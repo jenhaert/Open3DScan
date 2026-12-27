@@ -64,16 +64,19 @@ fn scrub_follows_selected_branch_without_modifying_measurements() {
         ScanStep {
             parent: 0,
             timestamp_us: 0,
+            laser: None,
             sample: vec![[1.; 3]],
         },
         ScanStep {
             parent: 1,
             timestamp_us: 1,
+            laser: None,
             sample: vec![[2.; 3]],
         },
         ScanStep {
             parent: 1,
             timestamp_us: 2,
+            laser: None,
             sample: vec![[3.; 3]],
         },
     ]);

@@ -34,18 +34,21 @@ impl Default for AlignPanel {
 }
 
 impl AlignPanel {
+    pub(crate) fn select(&mut self, multi: bool, interaction: &mut crate::interaction::ViewportInteraction) {
+        self.tab = if multi { AlignTab::MultiScan } else { AlignTab::CoordSystem };
+        interaction.single_pick_mode = SinglePickMode::None;
+        interaction.preview_transform = None;
+        if !multi {
+            interaction.split_align.active = false;
+        }
+    }
     pub fn ui(&mut self, ui: &mut egui::Ui, ctx: &mut PanelCtx<'_>) {
         let tabs = [
             (AlignTab::CoordSystem, "Coordinate System"),
             (AlignTab::MultiScan, "Multi-Scan Align"),
         ];
         if let Some(next) = segmented_pills(ui, self.tab, &tabs) {
-            self.tab = next;
-            ctx.interaction.single_pick_mode = SinglePickMode::None;
-            ctx.interaction.preview_transform = None;
-            if next == AlignTab::CoordSystem {
-                ctx.interaction.split_align.active = false;
-            }
+            self.select(next == AlignTab::MultiScan, ctx.interaction);
         }
         ui.add_space(8.0);
 

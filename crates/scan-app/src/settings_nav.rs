@@ -53,7 +53,7 @@ impl Page {
                 "scanner scanners geräte devices tastenbelegung buttons profil profile belichtung exposure gain verstärkung tracking scanmodus usb raptor"
             }
             Self::Performance => {
-                "leistung performance vorschau preview hardware notebook workstation schieberegler slider profil profilwahl mesh raw voxel fps"
+                "leistung performance vorschau preview hardware notebook workstation schieberegler slider profil profilwahl mesh raw voxel fps aufnahme capture klassisch classic laser+ high-end"
             }
             Self::Gpu => {
                 "grafik & gpu graphics & gpu grafikprozessor amd intel nvidia cpu vulkan pipeline adapter berechnung compute 3d scan ansicht renderer kurztest benchmark"

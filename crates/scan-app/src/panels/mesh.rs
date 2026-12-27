@@ -22,6 +22,8 @@ use super::PanelCtx;
 pub(crate) mod variants;
 mod precision;
 mod features;
+mod solid;
+mod fusion;
 use crate::theme::{
     ACCENT_CYAN, BORDER_SUBTLE, STATUS_GREEN, STATUS_RED, STATUS_YELLOW, TEXT_MUTED, TEXT_SECONDARY,
 };
@@ -64,6 +66,8 @@ fn reconstruction(command: MeshCmd, limit: Option<f32>) -> UiCommand {
 }
 
 pub struct MeshPanel {
+    fusion: fusion::Editor,
+    solid: solid::Editor,
     gap_mode: GapMode,
     gap_mm: f32,
     precision: precision::Editor,
@@ -100,6 +104,8 @@ impl Default for MeshPanel {
             #[cfg(feature = "experimental-t14")]
             measured_dialog: Default::default(),
             variants: variants::SavedVariants::default(),
+            solid: Default::default(),
+            fusion: Default::default(),
             precision: Default::default(),
             gap_mode: GapMode::Profile,
             gap_mm: 6.,
@@ -251,21 +257,31 @@ impl MeshPanel {
         commands: &mut Vec<UiCommand>,
         label: &str,
     ) {
-        let target = super::edit::action_target(snap, SceneNodeKind::Mesh).and_then(|node| {
-            if self.smooth_iterations == 0 {
-                Err("Glättung aus – unter Netz eine Stärke wählen.".into())
-            } else {
-                Ok(node)
-            }
-        });
+        let target = self.smooth_target(snap);
         let settings = format!("Taubin · {} Durchläufe · λ {:.2}", self.smooth_iterations, self.smooth_lambda);
         if let Some(target) = super::edit::action_button(ui, label, target, settings) {
-            commands.push(UiCommand::Mesh(MeshCmd::SmoothMesh {
-                target,
-                iterations: self.smooth_iterations,
-                lambda: self.smooth_lambda,
-            }));
+            commands.push(self.smooth_command(target));
         }
+    }
+
+    pub(crate) fn smooth_target<'a>(&self, snap: &'a scan_api::AppStateSnapshot) -> Result<&'a scan_api::SceneNode, String> {
+        let node = super::edit::action_target(snap, SceneNodeKind::Mesh)?;
+        if self.smooth_iterations == 0 {
+            return Err("Glättung aus – unter Netz eine Stärke wählen.".into());
+        }
+        Ok(node)
+    }
+
+    pub(crate) fn smooth_command(&self, target: scan_api::SceneNodeId) -> UiCommand {
+        UiCommand::Mesh(MeshCmd::SmoothMesh {
+            target,
+            iterations: self.smooth_iterations,
+            lambda: self.smooth_lambda,
+        })
+    }
+
+    pub(crate) fn precision_open(&self) -> bool {
+        self.precision.open
     }
 
     fn gap_limit(&self) -> Option<f32> {
@@ -276,7 +292,7 @@ impl MeshPanel {
         }
     }
 
-    fn goal_mesh_command(&self, source: scan_api::SceneNodeId) -> UiCommand {
+    pub(crate) fn goal_mesh_command(&self, source: scan_api::SceneNodeId) -> UiCommand {
         reconstruction(MeshCmd::GoalMesh {
             source,
             goals: self.goals,
@@ -285,7 +301,7 @@ impl MeshPanel {
         },self.gap_limit())
     }
 
-    fn fill_holes_command(&self, target: scan_api::SceneNodeId) -> UiCommand {
+    pub(crate) fn fill_holes_command(&self, target: scan_api::SceneNodeId) -> UiCommand {
         UiCommand::Mesh(MeshCmd::FillHoles {
             target,
             params: HoleFillParams {
@@ -295,60 +311,6 @@ impl MeshPanel {
         })
     }
 
-    pub(crate) fn ui_ribbon(
-        &self,
-        ui: &mut egui::Ui,
-        snap: &scan_api::AppStateSnapshot,
-        mesh: Option<&scan_api::MeshBuffer>,
-        hole_tool: &mut crate::hole_tool::HoleTool,
-        commands: &mut Vec<UiCommand>,
-    ) {
-        let ready = snap.active_job.is_none()
-            && snap.device.session_state != scan_api::ScanSessionState::Scanning;
-        let source = source_cloud(snap);
-        let target = crate::hole_tool::HoleTool::target(snap);
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("NETZWERKZEUGE").strong().color(ACCENT_CYAN));
-            ui.separator();
-            if ui
-                .add_enabled(
-                    ready && source.is_some() && !self.precision.open,
-                    egui::Button::new(RichText::new("Vernetzen").strong()),
-                )
-                .on_disabled_hover_text("Eine Quell-Punktwolke wählen und laufende Verarbeitung abwarten.")
-                .clicked()
-                && let Some(source) = source
-            {
-                commands.push(self.goal_mesh_command(source.id));
-            }
-            if ui
-                .add_enabled(
-                    ready && target.is_some(),
-                    egui::Button::new("Löcher automatisch schließen"),
-                )
-                .on_hover_text("Verwendet Lochumfang und Füllmethode aus „Netz reparieren“.")
-                .on_disabled_hover_text("Ein bearbeitbares, ungesperrtes Netz wählen und laufende Verarbeitung abwarten.")
-                .clicked()
-                && let Some(target) = target
-            {
-                commands.push(self.fill_holes_command(target.id));
-            }
-            if ui.add_enabled(mesh.is_some() || hole_tool.active,
-                egui::Button::new("Löcher füllen").selected(hole_tool.active))
-                .on_hover_text("Lochrand im 3D-View auswählen, Vorschau prüfen und einzeln füllen.")
-                .on_disabled_hover_text("Ein sichtbares, bearbeitbares Netz auswählen.")
-                .clicked()
-            {
-                if hole_tool.active { hole_tool.close(); } else { hole_tool.active = true; }
-                ui.ctx().request_repaint();
-            }
-            ui.separator();
-            ui.label(RichText::new("Geplant").small().color(TEXT_MUTED));
-            ui.add_enabled(false, egui::Button::new("Pinsel glätten"))
-                .on_disabled_hover_text("Punktuell über die Oberfläche malen; noch nicht verfügbar.");
-        });
-        hole_tool.controls(ui, mesh, commands);
-    }
 
     /// Called after every application snapshot, including while this panel is hidden.
     pub fn sync_snapshot(&mut self, snap: &scan_api::AppStateSnapshot) {
@@ -563,10 +525,18 @@ impl MeshPanel {
                     ctx.interaction.hole_tool.close();
                     ctx.commands.push(UiCommand::Mesh(MeshCmd::RepairCopy { target: node.id, project_epoch: ctx.snap.project_epoch }));
                 }
+                self.solid.ui(ui, ctx, node.id, ready);
             });
         }
 
         target_badge(ui, "Source Scan", active_cloud.map(|n| n.name.as_str()));
+        if let Some(node) = active_cloud {
+            self.fusion.ui(ui, ctx, node);
+            if ctx.snap.fusion_preview.as_ref().is_some_and(|p| p.source == node.id) {
+                ui.small("Vor der Vernetzung Vorschau übernehmen oder verwerfen.");
+                ui.disable();
+            }
+        }
         if active_cloud.is_some() {
             card(ui, |ui| {
                 section_title(ui,"Lochfüllung beim Vernetzen");
@@ -874,7 +844,7 @@ impl MeshPanel {
                         if rep.used_retained_volume {
                             "TSDF-Volume"
                         } else {
-                            "Punktwolke (Fallback)"
+                            "Abgeleitete Fusion oder Punktwolke"
                         }
                     ))
                     .size(10.5)

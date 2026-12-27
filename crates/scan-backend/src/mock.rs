@@ -231,7 +231,7 @@ impl ScannerBackend for MockScannerBackend {
     fn send(&mut self, cmd: UiCommand) -> Result<(), String> {
         match cmd {
             UiCommand::Capture(c) => match c {
-                CaptureCmd::RefreshDevice => {
+                CaptureCmd::RefreshPresence | CaptureCmd::RefreshDevice => {
                     push_log(
                         &mut self.state,
                         &mut self.events,
@@ -354,7 +354,7 @@ impl ScannerBackend for MockScannerBackend {
                 CaptureCmd::SetButtonConfig(cfg) => {
                     self.state.device.button_config = cfg;
                 }
-                CaptureCmd::ContinueScan { .. } | CaptureCmd::SeekScan { .. } => {
+                CaptureCmd::ContinueScan { .. } | CaptureCmd::SeekScan { .. } | CaptureCmd::BalanceScan { .. } => {
                     return Err("Timeline requires a recorded live marker scan".into());
                 }
                 CaptureCmd::StartScan => {
@@ -443,7 +443,8 @@ impl ScannerBackend for MockScannerBackend {
                         "Cleared mock global marker map",
                     );
                 }
-                CaptureCmd::SetIdleButtonsSuspended(_) => {}
+                CaptureCmd::SetIdleButtonsSuspended(_) | CaptureCmd::ListenForStart(_)
+                | CaptureCmd::CancelStartListener => {}
             },
             UiCommand::Scene(s) => match s {
                 SceneCmd::SelectNode(id) => self.state.active_node = id,

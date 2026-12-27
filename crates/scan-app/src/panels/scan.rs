@@ -700,7 +700,7 @@ impl ScanPanel {
                     {
                         self.request_settings = true;
                     }
-                    if icon_button(ui, Icon::Refresh, TEXT_MUTED, "Refresh USB scanner").clicked() {
+                    if icon_button(ui, Icon::Refresh, TEXT_MUTED, "Scanner abfragen · Firmware und Werkskalibrierung lesen").clicked() {
                         ctx.commands
                             .push(UiCommand::Capture(CaptureCmd::RefreshDevice));
                     }
@@ -878,10 +878,21 @@ impl ScanPanel {
                 {
                     ctx.commands.push(UiCommand::Capture(CaptureCmd::StartScan));
                 }
+                if ready && let Some(id) = &dev.active_scanner_id {
+                    if dev.idle_start_seconds > 0 {
+                        if ui.small_button(format!("Starttaste deaktivieren · noch {} s", dev.idle_start_seconds)).clicked() {
+                            ctx.commands.push(UiCommand::Capture(CaptureCmd::CancelStartListener));
+                        }
+                    } else if ui.add_enabled(!pending, egui::Button::new("Starttaste für 60 s aktivieren").small())
+                        .on_hover_text("Optional: Die Taste am Scanner öffnet die beleuchtete Vorschau. Sonst bleibt der Scanner im Leerlauf frei.").clicked() {
+                        ctx.commands.push(UiCommand::Capture(CaptureCmd::ListenForStart(id.clone())));
+                    }
+                }
             } else {
                 ui.columns(2, |cols| {
                     if scanning {
-                        if secondary_button(&mut cols[0], "Pause", true).clicked() {
+                        if secondary_button(&mut cols[0], "Pause", true)
+                            .on_hover_text("Pause hält die Kameras bereit. Mit Stop / Disarm den Scanner freigeben.").clicked() {
                             ctx.commands.push(UiCommand::Capture(CaptureCmd::PauseScan));
                         }
                         if danger_button(&mut cols[1], "Stop / Disarm", true).clicked() {

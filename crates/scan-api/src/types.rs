@@ -355,6 +355,8 @@ pub struct DeviceStatus {
     pub live_adaptive_stats: Option<LiveAdaptiveStats>,
     pub live_voxels: Option<LiveVoxelPreview>,
     pub connected: bool,
+    /// Remaining time for an explicitly requested idle Start key listener.
+    pub idle_start_seconds: u64,
     pub active_scanner_id: Option<ScannerId>,
     /// Loaded mode, factory geometry and any applied CBR1 differences. Empty if unavailable.
     pub factory_calibration_text: String,
@@ -433,6 +435,7 @@ impl Default for DeviceStatus {
     fn default() -> Self {
         Self {
             connected: false,
+            idle_start_seconds: 0,
             active_scanner_id: None,
             factory_calibration_text: String::new(),
             driver_id: "creality-raptor".into(),
@@ -964,10 +967,19 @@ pub struct LaserLineSegment {
     pub color: [f32; 4],
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LaserSummary {
+    /// Full-resolution counts by calibrated plane (before preview sampling).
+    pub counts: [u32; 7],
+    pub marker_rms_mm: Option<f64>,
+    pub camera_mm: [f64; 3],
+}
+
 #[derive(Debug, Clone)]
 pub struct ScanStep {
     pub parent: usize,
     pub timestamp_us: i64,
+    pub laser: Option<LaserSummary>,
     pub sample: Vec<[f32;3]>,
 }
 
@@ -981,6 +993,44 @@ pub struct ScanTimeline {
     pub noise: NoiseFilter,
 }
 
+/// Single offline step on retained measured TSDF samples, not a meshing preset.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FusionRecipe {
+    pub flat: f32,
+    pub round: f32,
+    pub edge: f32,
+    pub detail: f32,
+    pub anchor: f32,
+    pub limit_mm: f32,
+}
+
+impl Default for FusionRecipe {
+    fn default() -> Self {
+        Self { flat: 0.65, round: 0.35, edge: 0.9, detail: 0.75, anchor: 0.7, limit_mm: 0.05 }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FusionAction {
+    Preview,
+    Apply(u64),
+    Discard,
+}
+
+#[derive(Debug, Clone)]
+pub struct FusionPreview {
+    pub source: SceneNodeId,
+    pub project_epoch: u64,
+    pub source_revision: u64,
+    pub recipe: FusionRecipe,
+    /// False colors show displacement in mm; never write them as scan colors.
+    pub cloud: std::sync::Arc<PointCloudBuffer>,
+    pub changed_voxels: usize,
+    pub supported: usize,
+    pub peak_mm: f32,
+    pub rms_mm: f32,
+}
+
 /// Complete read-only UI state snapshot polled each frame by `egui`.
 #[derive(Debug, Clone, Default)]
 pub struct AppStateSnapshot {
@@ -990,6 +1040,8 @@ pub struct AppStateSnapshot {
     pub device: DeviceStatus,
     pub available_scanners: Vec<DiscoveredScannerInfo>,
     pub recording_raw: bool,
+    /// Session setting: record laser provenance in eligible timeline steps.
+    pub laser_plus: bool,
     /// Automatic post-seal capture inspection; None until a capture finishes.
     pub capture_integrity_report: Option<String>,
     pub project_path: Option<PathBuf>,
@@ -1025,6 +1077,7 @@ pub struct AppStateSnapshot {
     /// from CAD construction; fits are recomputed on demand, never smoothed.
     pub cylinder_measurements: Vec<CylinderMeasurementReport>,
     pub precision_preview: Option<PrecisionPreview>,
+    pub fusion_preview: Option<FusionPreview>,
     pub precision_history: Vec<PrecisionRevision>,
     pub feature_maps: Vec<std::sync::Arc<FeatureMap>>,
     pub feature_meshes: Vec<FeatureMesh>,

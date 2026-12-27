@@ -282,9 +282,9 @@ pub fn paint_tracking_banner(
             Color32::from_rgba_unmultiplied(44, 38, 18, 228),
             STATUS_YELLOW,
             if has_scans {
-                "READY — click \"Create New Scan\" or press physical Start button on scanner"
+                "READY — click \"Create New Scan\" to arm the scanner"
             } else {
-                "ARM SCANNER — click \"Arm Scanner\" or press physical Start button on scanner"
+                "READY — click \"Arm Scanner\" to start the preview"
             },
         )
     } else if session_state == ScanSessionState::Disconnected && is_scan_stage {

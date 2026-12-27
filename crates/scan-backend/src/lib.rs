@@ -15,11 +15,23 @@ mod surface;
 mod timeline;
 pub mod worker;
 
-/// Studio opt-in. Read only on arm; never interrupt an existing recording.
-static CLASSIC_CAPTURE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CaptureProfile {
+    #[default]
+    HighEnd,
+    Classic,
+    LaserPlus,
+}
+
+// Read once on arm; changing the preference never interrupts a recording.
+static CAPTURE: std::sync::Mutex<CaptureProfile> = std::sync::Mutex::new(CaptureProfile::HighEnd);
+
+pub fn set_capture_profile(profile: CaptureProfile) {
+    *CAPTURE.lock().unwrap() = profile;
+}
 
 pub fn set_classic_capture(classic: bool) {
-    CLASSIC_CAPTURE.store(classic, std::sync::atomic::Ordering::Relaxed);
+    set_capture_profile(if classic { CaptureProfile::Classic } else { CaptureProfile::HighEnd });
 }
 
 /// Presentation only. Default keeps CLI and non-Studio clients at native cadence.

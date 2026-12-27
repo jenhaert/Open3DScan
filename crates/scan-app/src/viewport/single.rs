@@ -47,9 +47,10 @@ impl ViewportWidget {
             .map(|b| b.selected.iter().filter(|&&s| s).count())
             .unwrap_or(0);
 
-        let pick_mode = interaction.single_pick_mode;
-        let hole_mode = interaction.hole_tool.active;
-        let selection_active = show_selection_tools
+        let preview = snap.timeline_preview.is_some();
+        let pick_mode = if preview { SinglePickMode::None } else { interaction.single_pick_mode };
+        let hole_mode = !preview && interaction.hole_tool.active;
+        let selection_active = show_selection_tools && !preview
             && snap.selection_tool != SelectionTool::None
             && pick_mode == SinglePickMode::None && !hole_mode;
         let shift_held = ui.input(|i| i.modifiers.shift);

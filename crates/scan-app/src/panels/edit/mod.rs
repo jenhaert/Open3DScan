@@ -21,7 +21,7 @@ pub struct EditPanel {
 }
 
 // Both entry points resolve only the explicit selection, never the first matching node.
-pub(super) fn action_target(
+pub(crate) fn action_target(
     snap: &scan_api::AppStateSnapshot,
     kind: SceneNodeKind,
 ) -> Result<&scan_api::SceneNode, String> {
@@ -91,17 +91,12 @@ pub(super) fn action_button(
 }
 
 impl EditPanel {
-    pub(crate) fn ui_ribbon(
-        &mut self,
-        ui: &mut egui::Ui,
-        snap: &scan_api::AppStateSnapshot,
-        mesh: &super::mesh::MeshPanel,
-        commands: &mut Vec<UiCommand>,
-    ) {
-        ui.columns(2, |cols| {
-            self.cleanup.outlier_action(&mut cols[0], snap, commands);
-            mesh.smooth_action(&mut cols[1], snap, commands, "Ganzes Netz glätten");
-        });
+    pub(crate) fn outliers(&mut self, target: scan_api::SceneNodeId) -> UiCommand {
+        self.cleanup.outliers(target)
+    }
+
+    pub(crate) fn balance(&self, node: scan_api::SceneNodeId, epoch: u64, cursor: usize) -> UiCommand {
+        self.cleanup.balance(node, epoch, cursor)
     }
 
     pub fn ui(&mut self, ui: &mut egui::Ui, ctx: &mut PanelCtx<'_>) {

@@ -85,6 +85,7 @@ impl LiveScannerBackend {
         Some(Stamp {
             log: log.clone(),
             timestamp,
+            laser: None,
             markers: holes.iter().take(self.marker_map.len()).copied().collect(),
         })
     }
@@ -96,7 +97,9 @@ impl LiveScannerBackend {
         }
     }
 
-    fn checked_log(&self, id: SceneNodeId, epoch: u64) -> Result<Timeline, String> {
+    // Read-only replay may use an edited cloud. Replacing the source in place
+    // (seek/resume) additionally requires the sealed geometry below.
+    fn replay_log(&self, id: SceneNodeId, epoch: u64) -> Result<Timeline, String> {
         if self.session.is_some()
             || self.final_surface.is_some()
             || self.capture_finish.is_some()
@@ -121,7 +124,9 @@ impl LiveScannerBackend {
                 "Nur unveränderte, entsperrte Scanquellen unterstützen die Zeitleiste".into(),
             );
         }
-        let cloud = self.store.clouds.get(&id).ok_or("Punktwolke fehlt")?;
+        if !self.store.clouds.contains_key(&id) {
+            return Err("Punktwolke fehlt".into());
+        }
         let t = self
             .store
             .timelines
@@ -130,21 +135,26 @@ impl LiveScannerBackend {
             .lock()
             .unwrap()
             .clone();
-        if t.cursor == 0
-            || geometry(cloud) != t.geometry
+        if t.cursor == 0 || t.cursor > t.frames.len() {
+            return Err("Kein gültiger Messstand".into());
+        }
+        if let Some(s) = self.store.merged_sources.get(&id)
+            && (s.len() != 1 || s[0].origin != id || !s[0].original)
+        {
+            return Err("Keine eindeutige Einzelquelle für diesen Messverlauf".into());
+        }
+        Ok(t)
+    }
+
+    fn checked_log(&self, id: SceneNodeId, epoch: u64) -> Result<Timeline, String> {
+        let t = self.replay_log(id, epoch)?;
+        if geometry(&self.store.clouds[&id]) != t.geometry
             || self.store.volume_poses.contains_key(&id)
+            || self.store.merged_sources.get(&id).is_some_and(|s| s[0].pose != Pose3::identity())
         {
             return Err(
                 "Geometrie oder Marker verändert – zuerst Bearbeitung rückgängig machen".into(),
             );
-        }
-        if let Some(s) = self.store.merged_sources.get(&id)
-            && (s.len() != 1
-                || s[0].origin != id
-                || !s[0].original
-                || s[0].pose != Pose3::identity())
-        {
-            return Err("Keine unveränderte Einzelquelle".into());
         }
         Ok(t)
     }
@@ -254,6 +264,98 @@ impl LiveScannerBackend {
         }
     }
 
+    pub(super) fn balance_scan(
+        &mut self, id: SceneNodeId, epoch: u64, cursor: usize, cap: u8,
+    ) -> Result<(), String> {
+        let t = self.replay_log(id, epoch)?;
+        if self.state.active_node != Some(id) || t.cursor != cursor
+            || matches!(self.state.device.session_state, ScanSessionState::Scanning | ScanSessionState::Paused)
+        {
+            return Err("Auswahl oder Messstand geändert – Scan erneut wählen".into());
+        }
+        let index = self.state.scene.iter().position(|n| n.id == id && n.visible)
+            .ok_or("Scan zuerst einblenden")?;
+        let current = &self.store.clouds[&id];
+        if current.positions.is_empty() {
+            return Err("Keine verbleibenden Punkte für den Dichteausgleich".into());
+        }
+        let sources = self.store.sources_for(id);
+        let [source] = sources.as_slice() else {
+            return Err("Fusionsquelle für den Messverlauf fehlt".into());
+        };
+        let pose = source.pose;
+        let edited = geometry(current) != t.geometry || pose != Pose3::identity();
+        let (mut volume, total, skipped) = t.balanced(cap)?;
+        if skipped == 0 {
+            return Err("Keine passenden Wiederholungen – keine Kopie erforderlich".into());
+        }
+        let (weight, obs, faces) = t.thresholds();
+        let holes = &t.frames[cursor - 1].markers;
+        if !holes.is_empty() { volume.fill_marker_holes(holes, weight); }
+        let mesh = volume.extract_mesh_filtered(weight, obs, faces);
+        if mesh.vertices.is_empty() || mesh.vertices.len() != mesh.quality.len() {
+            return Err("Zu wenig Unterstützung nach dem Ausgleich – höheres Limit wählen".into());
+        }
+        let mut cloud = PointCloudBuffer {
+            positions: mesh.vertices,
+            normals: mesh.normals,
+            colors_rgba: mesh.colors.into_iter().map(|[r,g,b]| [r,g,b,255]).collect(),
+            quality: Some(mesh.quality),
+            markers: current.markers.clone(),
+            point_spacing_mm: t.voxel,
+            revision: 1,
+            ..Default::default()
+        };
+        if edited {
+            let original = {
+                let v = source.volume.lock().map_err(|_| "Fusionsquelle gesperrt")?;
+                if v.voxel_size_mm != t.voxel {
+                    return Err("Raster passt nicht zum Messverlauf".into());
+                }
+                let mut original = v.extract_mesh_filtered(weight, obs, faces);
+                if original.vertices.is_empty() && t.noise == scan_api::NoiseFilter::Classic {
+                    original = v.extract_mesh(1.);
+                }
+                original.vertices
+            };
+            transfer_edits(&mut cloud, original, &source.support)?;
+        }
+        if pose != Pose3::identity() {
+            for p in &mut cloud.positions {
+                *p = pose.transform_point(p.map(f64::from)).map(|v| v as f32);
+            }
+            for n in &mut cloud.normals {
+                *n = pose.transform_normal(n.map(f64::from)).map(|v| v as f32);
+            }
+        }
+        let cloud = Arc::new(cloud);
+        // Publish only the finished reconstruction. Do not attach the unfiltered
+        // timeline: seeking it would silently replace the balanced volume.
+        let undo = self.store.capture_snapshot(&self.state, "Messdichte ausgleichen");
+        let mut node = self.state.scene[index].clone();
+        let result = self.store.alloc_id();
+        node.id = result;
+        node.name = format!("{} · Dichte {cap} · Schritt {cursor}", node.name);
+        self.state.scene[index].visible = false;
+        self.state.scene.push(node);
+        self.store.volumes.insert(result, Arc::new(Mutex::new(volume)));
+        if pose != Pose3::identity() {
+            self.store.volume_poses.insert(result, pose);
+        }
+        self.store.clouds.insert(result, cloud.clone());
+        crate::ops::update_node_cloud_stats(&mut self.state, result, &cloud);
+        self.state.active_node = Some(result);
+        self.state.markers = cloud.markers.clone();
+        self.state.device.detected_markers = cloud.markers.len();
+        self.state.shading_mode = scan_api::ShadingMode::Solid;
+        self.store.push_undo(undo, &mut self.state);
+        self.events.push(BackendEvent::NodeUpdated(id));
+        self.events.push(BackendEvent::NodeCreated(result));
+        push_log(&mut self.state, &mut self.events, LogLevel::Info,
+            format!("Dichtekopie: {skipped} von {total} Messbeiträgen ausgelassen, {} Oberflächenpunkte. Original erhalten.", cloud.positions.len()));
+        Ok(())
+    }
+
     pub(super) fn seek_scan(
         &mut self,
         id: SceneNodeId,
@@ -297,6 +399,42 @@ impl LiveScannerBackend {
         Ok(())
     }
 }
+
+/// Transfer the deletion mask in fusion coordinates. A nearest search on the
+/// surviving points alone would bring back isolated deletions and narrow cuts.
+/// Match against the complete pre-edit surface, never against display indices.
+fn transfer_edits(
+    copy: &mut PointCloudBuffer,
+    original: Vec<[f32; 3]>,
+    support: &[[f32; 3]],
+) -> Result<(), String> {
+    use scan_slam::tracker::SpatialPointGrid;
+
+    let pitch = f64::from(copy.point_spacing_mm);
+    let points: Vec<_> = original.into_iter().map(|p| p.map(f64::from)).collect();
+    let grid = SpatialPointGrid::build(&points, pitch);
+    let mut kept = vec![false; points.len()];
+    // Rigid alignment and its inverse round through f32. No arbitrary snapping
+    // to other surfaces when the retained volume does not match the scan.
+    for &p in support {
+        let (index, _) = grid.nearest_within(&points, p.map(f64::from), (0.02 * pitch).powi(2))
+            .ok_or("Bearbeitung passt nicht zur gespeicherten Scanoberfläche")?;
+        kept[index] = true;
+    }
+    if kept.iter().all(|&k| k) && !kept.is_empty() {
+        return Ok(()); // Only markers or pose changed.
+    }
+    let indices: Vec<_> = copy.positions.iter().enumerate().filter_map(|(i, &p)| {
+        let (owner, _) = grid.nearest_within(&points, p.map(f64::from), pitch * pitch)?;
+        kept[owner].then_some(i)
+    }).collect();
+    if indices.is_empty() {
+        return Err("Nach Ausgleich und Zuschnitt bleibt keine Oberfläche übrig".into());
+    }
+    crate::ops::filter_cloud_by_indices(copy, &indices);
+    Ok(())
+}
+
 impl Pending {
     pub fn compatible(
         &self,
