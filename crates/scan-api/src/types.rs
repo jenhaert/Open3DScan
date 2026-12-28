@@ -392,6 +392,13 @@ pub struct MarkerAssessment {
     pub views: u32,
 }
 
+/// A validated idle read. Keep firmware slot indices; optional zeros mean no reading.
+#[derive(Debug, Clone)]
+pub struct IdleTemperature {
+    pub at: std::time::Instant,
+    pub slots_c: [f32; 10],
+}
+
 #[derive(Debug, Clone)]
 pub struct DeviceStatus {
     pub manual_mode: bool,
@@ -416,6 +423,8 @@ pub struct DeviceStatus {
     pub session_state: ScanSessionState,
     pub idle_start_enabled: bool,
     pub quiet_fan: bool,
+    /// Only present while the quiet-mode safety monitor is running.
+    pub idle_temperatures: Option<std::sync::Arc<Vec<IdleTemperature>>>,
     /// Aiming may already be illuminated; no fresh decoded stereo pair yet.
     pub waiting_for_stereo: bool,
     pub tracking_health: TrackingHealth,
@@ -506,6 +515,7 @@ impl Default for DeviceStatus {
             session_state: ScanSessionState::Disconnected,
             idle_start_enabled: false,
             quiet_fan: false,
+            idle_temperatures: None,
             waiting_for_stereo: false,
             tracking_health: TrackingHealth::Idle,
             laser_enabled: false,

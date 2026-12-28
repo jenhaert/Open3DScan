@@ -525,11 +525,27 @@ impl LiveScannerBackend {
         }
     }
 
+    fn reset_capture_diagnostics(&mut self) {
+        self.fps_frames = 0;
+        self.fps_accum = 0.;
+        self.last_health_counts = (0, 0);
+        self.closed_transport = (0, 0, 0, 0);
+        self.performance_capture_counts = (0, 0);
+        let d = &mut self.state.device;
+        d.fps = 0.;
+        d.ir1_missing_estimate = 0;
+        d.dropped_packets = 0;
+        d.rejected_frames = 0;
+        d.skipped_fusion = 0;
+        d.unpaired_frames = 0;
+    }
+
     fn try_activate_discovered(&mut self, dev: DiscoveredScanner) -> Result<(), String> {
         if self.device.as_ref().is_none_or(|old| {
             old.info.id != dev.info.id || old.info.driver_id != dev.info.driver_id || old.usb != dev.usb
         }) {
             self.restore_fan()?;
+            self.reset_capture_diagnostics();
         }
         self.activate_discovered(dev);
         Ok(())
@@ -763,6 +779,7 @@ impl LiveScannerBackend {
             .cloned();
 
         let Some(dev) = preferred else {
+            self.reset_capture_diagnostics();
             self.session = None;
             self.idle_hid = None;
             self.device = None;
@@ -1330,9 +1347,7 @@ impl LiveScannerBackend {
         self.auto_exposure.reset();
         self.last_ir1_wrap_at = None;
         self.empty_laser_window = None;
-        self.last_health_counts = (0, 0);
-        self.closed_transport = (0, 0, 0, 0);
-        self.state.device.ir1_missing_estimate = 0;
+        self.reset_capture_diagnostics();
         self.map_seeded_at = None;
         self.visible_marker_indices.clear();
         self.observed_marker_holes.clear();
@@ -1346,11 +1361,6 @@ impl LiveScannerBackend {
         self.state.device.hybrid_checks = 0;
         self.state.device.hybrid_vetoes = 0;
         self.performance = Performance::default();
-        self.performance_capture_counts = (0, 0);
-        self.state.device.dropped_packets = 0;
-        self.state.device.rejected_frames = 0;
-        self.state.device.skipped_fusion = 0;
-        self.state.device.unpaired_frames = 0;
         self.ae_settle_until_us = 0;
         self.last_reg_imu_rot = None;
         self.texture_tracker.reset();
@@ -5484,6 +5494,16 @@ impl ScannerBackend for LiveScannerBackend {
         let mut s=self.state.clone();
         s.device.idle_start_enabled = self.idle_hid.is_some();
         s.device.quiet_fan = self.quiet_fan.is_some();
+        if s.device.connected && s.device.session_state == ScanSessionState::Ready
+            && self.session.is_none() && self.recorder.is_none()
+            && let Some(fan) = &self.quiet_fan
+        {
+            s.device.idle_temperatures = fan.temperatures();
+            // QuietFan verifies this version on the pinned FD even after passive discovery.
+            if s.device.idle_temperatures.is_some() {
+                s.device.firmware_version = "1.5.9".into();
+            }
+        }
         s.active_job = self.mesh_jobs.active_job();
         if self.session.is_none() && !self.resuming {
             if self.final_surface.is_some() && self.active_scan_node != s.active_node {
@@ -7002,6 +7022,20 @@ mod scheduling_tests {
         assert!(b.idle_hid.is_none());
         b.emitter_shutdown_unconfirmed = true;
         assert!(b.send(listen).is_err());
+    }
+
+    #[test]
+    fn raptor_diagnostics_reset_on_usb_replacement() {
+        let mut b = LiveScannerBackend::offline();
+        let mut dev = b.registry.discover_from_usb(&[raptor_without_cameras()]).remove(0);
+        b.try_activate_discovered(dev.clone()).unwrap();
+        b.state.device.fps = 12.;
+        b.fps_frames = 6;
+        b.state.device.dropped_packets = 42;
+        dev.usb.dev_num += 1;
+        b.try_activate_discovered(dev).unwrap();
+        let d = b.snapshot().device;
+        assert_eq!((d.fps, b.fps_frames, d.dropped_packets), (0., 0, 0));
     }
 
     #[test]

@@ -24,6 +24,7 @@ enum PrimaryScanMode {
 }
 
 mod timeline;
+mod raptor;
 mod markers;
 mod transport;
 use transport::Action;
@@ -1880,8 +1881,10 @@ impl ScanPanel {
 
     fn diagnostics(&mut self, ui: &mut egui::Ui, ctx: &mut PanelCtx<'_>, de: bool) {
         let dev = &ctx.snap.device;
-        card(ui, |ui| {
-            section_title(ui, tr(de, "Diagnose", "Diagnostics"));
+        collapsible_card(ui, "scan_diagnostics", tr(de, "Diagnose", "Diagnostics"), true, |ui| {
+            if dev.connected && dev.driver_id == "creality-raptor" {
+                raptor::show(ui, dev, de);
+            }
             ui.small(if de { format!("IR1 verpasst ≈ {} · Verworfene Puffer {}",
                     dev.ir1_missing_estimate, dev.rejected_frames)} else { format!("IR1 missed ≈ {} · Rejected buffers {}",
                     dev.ir1_missing_estimate, dev.rejected_frames)})
@@ -2165,6 +2168,8 @@ mod profile_sync_tests {
         ] {
             let mut snap = scan_api::AppStateSnapshot::default();
             snap.device.session_state = ScanSessionState::Scanning;
+            snap.device.connected = true;
+            snap.device.driver_id = "creality-raptor".into();
             // Legacy values outside current UI ranges must not trigger writes on display.
             snap.device.reserve_pct = 0;
             let mut commands = vec![];
@@ -2197,6 +2202,7 @@ mod profile_sync_tests {
             assert_eq!(labels.first(), Some(&"Pause"));
             assert_eq!(labels.get(1), Some(&"Stop"));
             assert!(labels.contains(&"Scene objects"));
+            assert_eq!(labels.contains(&"RAPTOR"), tool == Tool::ScanDiagnostics);
             assert!(labels.contains(&title), "{tool:?}: {labels:?}");
             // The noise filter also has a Classic option. Check the profile row as a unit.
             assert_eq!(
